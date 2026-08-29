@@ -3,7 +3,11 @@
   "version": "0.1.0",
   "type": "module",
   "bin": { "token-stack": "bin/cli.js" },
-  "scripts": { "build": "tsc -p tsconfig.json" },
+  "files": ["dist", "bin"],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prepack": "npm run build"
+  },
   "dependencies": {
     "@token-stack/core": "*",
     "@token-stack/hook-opencode": "*"
