@@ -1,8 +1,13 @@
-import type { DoctorCheckResult } from "@token-stack/core"
+import type { DoctorCheckResult, Exec } from "@token-stack/core"
 import { access, readFile } from "node:fs/promises"
 import { constants } from "node:fs"
+import { execFile } from "node:child_process"
 import { createRequire } from "node:module"
-import { join } from "node:path"
+import { dirname, join, parse as parsePath } from "node:path"
+import { promisify } from "node:util"
+
+const execFileAsync = promisify(execFile)
+const defaultExec: Exec = (command, args) => execFileAsync(command, args)
 
 export async function findOpencodeConfigPath(cwd: string): Promise<string | undefined> {
   const candidate = join(cwd, "opencode.json")
@@ -42,13 +47,91 @@ export function compareVersions(a: string, b: string): number {
   return 0
 }
 
-export function resolveMeridianPackageJsonPath(fromDir: string): string | undefined {
+export const MERIDIAN_PACKAGE_NAME = "@rynfar/meridian"
+
+async function readPackageName(packageJsonPath: string): Promise<string | undefined> {
   try {
-    const require = createRequire(join(fromDir, "noop.js"))
-    return require.resolve("@rynfar/meridian/package.json")
+    const raw = await readFile(packageJsonPath, "utf8")
+    return (JSON.parse(raw) as { name?: string }).name
   } catch {
     return undefined
   }
+}
+
+/**
+ * Walk up from `startDir`, directory by directory, returning the first
+ * `package.json` whose `name` field equals `packageName`. This is how a package
+ * root is found from one of its inner files — `require.resolve` cannot be asked
+ * for `<pkg>/package.json` directly when the package's `exports` map has no
+ * `"./package.json"` subpath (Node then throws ERR_PACKAGE_PATH_NOT_EXPORTED).
+ */
+export async function findPackageJsonUpwards(startDir: string, packageName: string): Promise<string | undefined> {
+  let dir = startDir
+  const { root } = parsePath(startDir)
+  // Bounded by the filesystem root; `dirname("/") === "/"` terminates the loop.
+  for (;;) {
+    const candidate = join(dir, "package.json")
+    if ((await readPackageName(candidate)) === packageName) return candidate
+    if (dir === root) return undefined
+    const parent = dirname(dir)
+    if (parent === dir) return undefined
+    dir = parent
+  }
+}
+
+async function exists(path: string): Promise<boolean> {
+  try {
+    await access(path, constants.F_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Locate the installed `@rynfar/meridian`'s package.json.
+ *
+ * Strategy 1 — local resolution: resolve the package's *main entry* (covered by
+ * its `exports` map's `"."` export) from `fromDir`, then walk up to the package
+ * root. Resolving `"@rynfar/meridian/package.json"` directly does not work: the
+ * real package's `exports` map declares no `"./package.json"` subpath, so Node
+ * throws ERR_PACKAGE_PATH_NOT_EXPORTED every time.
+ *
+ * Strategy 2 — global resolution: `opencode-with-claude` is usually installed
+ * globally (`npm i -g`), so `fromDir`'s require cannot see it at all. Ask npm
+ * for its global root and look for meridian nested under the plugin, then at the
+ * global root itself.
+ */
+export async function resolveMeridianPackageJsonPath(
+  fromDir: string,
+  exec: Exec = defaultExec,
+): Promise<string | undefined> {
+  try {
+    const require = createRequire(join(fromDir, "noop.js"))
+    const entry = require.resolve(MERIDIAN_PACKAGE_NAME)
+    const found = await findPackageJsonUpwards(dirname(entry), MERIDIAN_PACKAGE_NAME)
+    if (found) return found
+  } catch {
+    // Not resolvable from fromDir — fall through to the global-install strategy.
+  }
+
+  let globalRoot: string
+  try {
+    const { stdout } = await exec("npm", ["root", "-g"])
+    globalRoot = stdout.trim()
+  } catch {
+    return undefined
+  }
+  if (globalRoot === "") return undefined
+
+  const candidates = [
+    join(globalRoot, "opencode-with-claude", "node_modules", "@rynfar", "meridian", "package.json"),
+    join(globalRoot, "@rynfar", "meridian", "package.json"),
+  ]
+  for (const candidate of candidates) {
+    if (await exists(candidate)) return candidate
+  }
+  return undefined
 }
 
 export async function resolveMeridianVersion(packageJsonPath: string): Promise<string | undefined> {

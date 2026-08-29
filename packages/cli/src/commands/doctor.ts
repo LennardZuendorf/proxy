@@ -17,18 +17,21 @@ export async function runDoctor(checks: DoctorCheck[]): Promise<{ ok: boolean; r
 
 export function defaultDoctorChecks(cwd: string): DoctorCheck[] {
   const info = buildConnectionInfo(DEFAULT_PORTS)
-  const meridianPkgPath = resolveMeridianPackageJsonPath(cwd)
   return [
     () => checkOpencodeConfigFound(cwd),
     () => checkHeadroomHealth(info.headroomBaseUrl),
     () => checkMeridianProfileActive(info.claude.baseUrl, VIA_HEADROOM_PROFILE_ID),
-    () =>
-      meridianPkgPath
+    async () => {
+      // Resolved lazily inside the check: locating meridian now touches the
+      // filesystem (and possibly `npm root -g`), so it must be awaited.
+      const meridianPkgPath = await resolveMeridianPackageJsonPath(cwd)
+      return meridianPkgPath
         ? checkMeridianVersion(meridianPkgPath)
-        : Promise.resolve({
+        : {
             name: "meridian-version",
             ok: false,
             message: "could not resolve @rynfar/meridian — is opencode-with-claude installed?",
-          }),
+          }
+    },
   ]
 }
