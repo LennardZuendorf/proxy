@@ -31,6 +31,30 @@ describe("withProviderRoute", () => {
       options: { baseURL: "http://127.0.0.1:8787/v1", headers: { "x-headroom-base-url": "https://openrouter.ai/api" } },
     })
   })
+
+  it("preserves sibling keys on the provider being rerouted (npm/models/name/api/env)", () => {
+    const config = {
+      provider: {
+        openai: {
+          npm: "@ai-sdk/openai-compatible",
+          name: "My Gateway",
+          api: "https://gateway.example/v1",
+          env: ["MY_GATEWAY_KEY"],
+          models: { "gpt-4o": { name: "GPT-4o" } },
+          options: { baseURL: "https://gateway.example/v1", apiKey: "keep-me" },
+        },
+      },
+    }
+    const result = withProviderRoute(config, "openai", { baseUrl: "http://127.0.0.1:8787/v1" })
+    expect(result.provider!.openai).toEqual({
+      npm: "@ai-sdk/openai-compatible",
+      name: "My Gateway",
+      api: "https://gateway.example/v1",
+      env: ["MY_GATEWAY_KEY"],
+      models: { "gpt-4o": { name: "GPT-4o" } },
+      options: { baseURL: "http://127.0.0.1:8787/v1", apiKey: "keep-me" },
+    })
+  })
 })
 
 describe("configureOpencode", () => {
@@ -79,5 +103,61 @@ describe("configureOpencode", () => {
     })
     const written = JSON.parse(await readFile(path, "utf8"))
     expect(written.provider.openrouter.options.headers).toEqual({ "x-headroom-base-url": "https://openrouter.ai/api" })
+  })
+
+  it("preserves sibling provider keys through a full read/merge/write round trip", async () => {
+    await writeFile(
+      path,
+      JSON.stringify({
+        provider: {
+          openai: {
+            npm: "@ai-sdk/openai-compatible",
+            name: "My Gateway",
+            models: { "gpt-4o": { name: "GPT-4o" } },
+          },
+        },
+      }),
+      "utf8",
+    )
+    await configureOpencode(path, { openai: { baseUrl: "http://127.0.0.1:8787/v1" } })
+    const written = JSON.parse(await readFile(path, "utf8"))
+    expect(written.provider.openai.npm).toBe("@ai-sdk/openai-compatible")
+    expect(written.provider.openai.name).toBe("My Gateway")
+    expect(written.provider.openai.models).toEqual({ "gpt-4o": { name: "GPT-4o" } })
+    expect(written.provider.openai.options.baseURL).toBe("http://127.0.0.1:8787/v1")
+  })
+
+  it("reads a JSONC opencode.json with // comments and trailing commas without throwing", async () => {
+    await writeFile(
+      path,
+      [
+        "{",
+        '  // the model I actually use',
+        '  "model": "anthropic/claude-sonnet-4-5",',
+        '  /* block comment */',
+        '  "provider": {',
+        '    "openai": { "name": "My Gateway" },',
+        "  },",
+        "}",
+      ].join("\n"),
+      "utf8",
+    )
+
+    await expect(
+      configureOpencode(path, { openai: { baseUrl: "http://127.0.0.1:8787/v1" } }),
+    ).resolves.toBeDefined()
+
+    const written = JSON.parse(await readFile(path, "utf8"))
+    expect(written.model).toBe("anthropic/claude-sonnet-4-5")
+    expect(written.plugin).toEqual(["opencode-with-claude"])
+    expect(written.provider.openai.name).toBe("My Gateway")
+    expect(written.provider.openai.options.baseURL).toBe("http://127.0.0.1:8787/v1")
+  })
+
+  it("throws a message naming the file when it is genuinely malformed", async () => {
+    await writeFile(path, "{ this is not json at all ", "utf8")
+    await expect(configureOpencode(path, { openai: { baseUrl: "http://127.0.0.1:8787/v1" } })).rejects.toThrow(
+      /could not parse/,
+    )
   })
 })

@@ -1,11 +1,27 @@
 import type { ProviderRoute } from "@token-stack/core"
 import { readFile, writeFile } from "node:fs/promises"
+import { parse as parseJsonc, type ParseError, printParseErrorCode } from "jsonc-parser"
 
+/**
+ * OpenCode's real `ProviderConfig` carries more than `options` — `api`, `name`,
+ * `env`, `id`, `npm`, `models` are all valid sibling keys. They are modelled
+ * loosely here (and kept open with an index signature) because this package only
+ * ever *reads through* them: `withProviderRoute` must preserve every key it does
+ * not own, not just the ones we happen to have typed.
+ */
 export interface OpencodeProviderConfig {
   options?: {
     baseURL?: string
     headers?: Record<string, string>
+    [key: string]: unknown
   }
+  api?: string
+  name?: string
+  env?: string[]
+  id?: string
+  npm?: string
+  models?: Record<string, unknown>
+  [key: string]: unknown
 }
 
 export interface OpencodeConfig {
@@ -16,14 +32,35 @@ export interface OpencodeConfig {
 
 const REQUIRED_PLUGIN = "opencode-with-claude"
 
+/**
+ * OpenCode itself reads `opencode.json` as JSONC — `//` comments and trailing
+ * commas are legal in a real user's file — so this must not use `JSON.parse`,
+ * which throws on both. Note the write path still re-serialises with
+ * `JSON.stringify`, so comments are lost on write; reading no longer crashes,
+ * which is the failure that left the Meridian profile and opencode.json out of
+ * sync when `up` blew up mid-run.
+ */
 export async function readOpencodeConfig(path: string): Promise<OpencodeConfig> {
+  let raw: string
   try {
-    const raw = await readFile(path, "utf8")
-    return JSON.parse(raw) as OpencodeConfig
+    raw = await readFile(path, "utf8")
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return {}
     throw error
   }
+  if (raw.trim() === "") return {}
+  const errors: ParseError[] = []
+  const parsed = parseJsonc(raw, errors, { allowTrailingComma: true, disallowComments: false }) as
+    | OpencodeConfig
+    | undefined
+  if (errors.length > 0) {
+    const detail = errors.map((e) => `${printParseErrorCode(e.error)} at offset ${e.offset}`).join(", ")
+    throw new Error(`could not parse ${path} as JSON/JSONC: ${detail}`)
+  }
+  if (parsed === undefined || parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`could not parse ${path}: expected a JSON object at the top level`)
+  }
+  return parsed
 }
 
 export function withRequiredPlugin(config: OpencodeConfig): OpencodeConfig {
@@ -39,7 +76,11 @@ export function withProviderRoute(config: OpencodeConfig, providerId: string, ro
     ...config,
     provider: {
       ...providers,
+      // Spread the whole existing provider entry, not just its `options`: a user
+      // may legitimately have `npm`, `models`, `name`, `api`, `env` … on it, and
+      // rebuilding the entry from scratch silently deleted all of them.
       [providerId]: {
+        ...existing,
         options: {
           ...existing?.options,
           baseURL: route.baseUrl,
