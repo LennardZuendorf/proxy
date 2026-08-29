@@ -27,17 +27,69 @@ export async function readProfiles(path: string): Promise<MeridianProfile[]> {
   }
 }
 
-export function mergeProfile(profiles: MeridianProfile[], profile: MeridianProfile): MeridianProfile[] {
-  const index = profiles.findIndex((p) => p.id === profile.id)
-  if (index === -1) return [...profiles, profile]
-  const next = [...profiles]
-  next[index] = profile
-  return next
+/**
+ * Merge `profile` into `profiles` and make sure it ends up FIRST.
+ *
+ * Meridian resolves its active profile by list order — with no explicit active
+ * selection, the first entry in profiles.json wins. Appending therefore produced
+ * an inert profile for anyone who already had a `personal`/`claude-max` entry:
+ * their Claude leg kept talking straight to api.anthropic.com and got zero
+ * compression, with nothing in the output to say so.
+ *
+ * An entry with the same id is replaced (not duplicated) and hoisted to the
+ * front, so re-running `up` is idempotent in both content and position.
+ */
+export function mergeProfileFirst(profiles: MeridianProfile[], profile: MeridianProfile): MeridianProfile[] {
+  const others = profiles.filter((p) => p.id !== profile.id)
+  return [profile, ...others]
 }
 
 export async function writeViaHeadroomProfile(path: string, headroomBaseUrl: string): Promise<void> {
   const existing = await readProfiles(path)
-  const merged = mergeProfile(existing, buildViaHeadroomProfile(headroomBaseUrl))
+  const merged = mergeProfileFirst(existing, buildViaHeadroomProfile(headroomBaseUrl))
   await mkdir(dirname(path), { recursive: true })
   await writeFile(path, `${JSON.stringify(merged, null, 2)}\n`, "utf8")
+}
+
+export type ProfileActivator = (
+  url: string,
+  init: { method: string; headers: Record<string, string>; body: string },
+) => Promise<{ ok: boolean; status: number }>
+
+const defaultActivator: ProfileActivator = (url, init) => fetch(url, init)
+
+export interface ProfileActivationResult {
+  activated: boolean
+  status?: number
+  error?: string
+}
+
+/**
+ * Best-effort activation of the via-headroom profile against a *running*
+ * Meridian. This is expected to fail on a fresh install — Meridian is normally
+ * only started later, when the user launches opencode via the
+ * `opencode-with-claude` plugin — which is exactly why the profile is also
+ * written first in profiles.json: that ordering is what makes it active when
+ * Meridian does start. Callers must treat a failure here as informational, not
+ * as an error.
+ *
+ * Note: this only ever speaks HTTP to an already-running Meridian. `core` still
+ * never spawns or manages a Meridian process (spec §4.1).
+ */
+export async function activateViaHeadroomProfile(
+  meridianBaseUrl: string,
+  activate: ProfileActivator = defaultActivator,
+): Promise<ProfileActivationResult> {
+  const url = `${meridianBaseUrl}/profiles/active`
+  try {
+    const res = await activate(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: VIA_HEADROOM_PROFILE_ID }),
+    })
+    if (res.ok) return { activated: true, status: res.status }
+    return { activated: false, status: res.status }
+  } catch (error) {
+    return { activated: false, error: (error as Error).message }
+  }
 }

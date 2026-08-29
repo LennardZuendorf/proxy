@@ -1,13 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
-import { mkdtemp, rm } from "node:fs/promises"
+import { mkdtemp, readFile, rm } from "node:fs/promises"
+import { writeSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
+  headroomLogPath,
   isProcessAlive,
   readPid,
   startHeadroom,
   stopHeadroom,
   type SpawnedProcessHandle,
+  type SpawnerOptions,
 } from "../../src/headroom/process.js"
 
 describe("headroom process lifecycle", () => {
@@ -29,6 +32,43 @@ describe("headroom process lifecycle", () => {
 
     expect(result.pid).toBe(4242)
     expect(await readPid(stateDir)).toBe(4242)
+  })
+
+  it("redirects the child's stdout/stderr into <stateDir>/headroom.log instead of discarding them", async () => {
+    let seen: SpawnerOptions | undefined
+    const spawnFn = (_command: string, _args: string[], options: SpawnerOptions) => {
+      seen = options
+      // Stand in for the child writing to the stdout descriptor it inherited.
+      writeSync(options.stdio[1] as number, "headroom: boom\n")
+      return { pid: 4242, unref: () => {} }
+    }
+
+    const result = await startHeadroom({ stateDir, env: {}, spawnFn })
+
+    const logFile = join(stateDir, "headroom.log")
+    expect(headroomLogPath(stateDir)).toBe(logFile)
+    expect(result.logFile).toBe(logFile)
+    expect(seen!.logFile).toBe(logFile)
+    expect(seen!.detached).toBe(true)
+    // stdin ignored; stdout and stderr are the *same* real descriptor.
+    expect(seen!.stdio[0]).toBe("ignore")
+    expect(typeof seen!.stdio[1]).toBe("number")
+    expect(seen!.stdio[1]).toBe(seen!.stdio[2])
+    // ...and that descriptor really is the log file.
+    expect(await readFile(logFile, "utf8")).toContain("headroom: boom")
+  })
+
+  it("appends to an existing headroom.log rather than truncating it", async () => {
+    const spawnFn = (_command: string, _args: string[], options: SpawnerOptions) => {
+      writeSync(options.stdio[1] as number, "run\n")
+      return { pid: 4242, unref: () => {} }
+    }
+
+    await startHeadroom({ stateDir, env: {}, spawnFn })
+    await stopHeadroom(stateDir)
+    await startHeadroom({ stateDir, env: {}, spawnFn })
+
+    expect(await readFile(join(stateDir, "headroom.log"), "utf8")).toBe("run\nrun\n")
   })
 
   it("refuses to start a second time while the recorded pid is alive", async () => {

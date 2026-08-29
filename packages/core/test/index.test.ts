@@ -10,6 +10,7 @@ describe("core package barrel", () => {
     expect(typeof core.stopHeadroom).toBe("function")
     expect(typeof core.readSavingsReport).toBe("function")
     expect(typeof core.writeViaHeadroomProfile).toBe("function")
+    expect(typeof core.activateViaHeadroomProfile).toBe("function")
     expect(core.VIA_HEADROOM_PROFILE_ID).toBe("via-headroom")
     expect(typeof core.checkHeadroomHealth).toBe("function")
     expect(typeof core.checkMeridianProfileActive).toBe("function")

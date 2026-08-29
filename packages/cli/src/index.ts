@@ -22,7 +22,7 @@ export async function dispatch(argv: string[], options: DispatchOptions): Promis
     return 0
   }
   if (command === "down") {
-    await runDown({ stateDir: options.stateDir })
+    await runDown({ stateDir: options.stateDir, cwd: options.cwd })
     return 0
   }
   if (command === "doctor") {
