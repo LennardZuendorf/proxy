@@ -152,11 +152,14 @@ future hook for a bare Claude Code CLI — one with no built-in Meridian
 manager of its own — would set `managesMeridianProcess: true` and let core do
 the job nothing else is doing.
 
-## Where this comes from
+## Rejected alternatives, briefly
 
-The full design rationale, including the profile/env precedence chain, the
-`/v1/design/*` bypass, and rejected alternatives (client-side compression,
-forking Headroom's Rust proxy), is in
-`docs/superpowers/specs/2026-08-29-opencode-token-saving-stack-design.md`
-(§3, §4, §4.1). This document restates the parts that matter for using and
-debugging the stack; the spec is the fuller record of why.
+- **Client-side compression** (an OpenCode plugin compressing tool output
+  in-process): rejected once it was clear Headroom's own proxy can already
+  serve every provider from one instance — no reason to duplicate that logic.
+- **Forking Headroom's Rust proxy** to raise the performance ceiling:
+  rejected. `headroom proxy` is always the Python FastAPI/uvicorn
+  implementation — the Rust crate is a single-upstream transparent front-end
+  with no `/v1/messages` route and none of the multi-provider logic this
+  stack depends on. The honest framing for this project is "one correctly
+  wired stack," not "high performance."

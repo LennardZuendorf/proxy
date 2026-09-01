@@ -22,7 +22,7 @@ const CHECK_NAME = "meridian-profile"
 
 const SPLIT_BRAIN_HINT =
   "a second Meridian instance may be running " +
-  "(see docs/superpowers/specs/2026-08-29-opencode-token-saving-stack-design.md §4.1)"
+  "(see docs/architecture.md § Meridian process ownership)"
 
 /**
  * Harness-specific remediation text to append to this check's failure
