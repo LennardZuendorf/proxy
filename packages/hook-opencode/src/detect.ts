@@ -1,4 +1,4 @@
-import type { DoctorCheckResult, Exec } from "@token-stack/core"
+import type { DoctorCheckResult, Exec } from "@proxy/core"
 import { access, readFile } from "node:fs/promises"
 import { constants } from "node:fs"
 import { execFile } from "node:child_process"
@@ -26,7 +26,7 @@ export async function checkOpencodeConfigFound(cwd: string): Promise<DoctorCheck
     : {
         name: "opencode-config",
         ok: false,
-        message: `no opencode.json found in ${cwd} — run "token-stack up" from your OpenCode project directory`,
+        message: `no opencode.json found in ${cwd} — run "proxy up" from your OpenCode project directory`,
       }
 }
 

@@ -1,4 +1,4 @@
-import { resolveStateDir, type DoctorCheckResult } from "@token-stack/core"
+import { resolveStateDir, type DoctorCheckResult } from "@proxy/core"
 import { defaultDoctorChecks, runDoctor, type DoctorCheck } from "./commands/doctor.js"
 import { runDown } from "./commands/down.js"
 import { runSavings } from "./commands/savings.js"
@@ -6,7 +6,7 @@ import { runUp } from "./commands/up.js"
 import { homedir } from "node:os"
 import { join } from "node:path"
 
-const USAGE = "Usage: token-stack <up|down|doctor|savings>"
+const USAGE = "Usage: proxy <up|down|doctor|savings>"
 
 export interface DispatchOptions {
   cwd: string

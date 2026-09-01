@@ -109,7 +109,7 @@ describe("writeViaHeadroomProfile", () => {
   let path: string
 
   beforeEach(async () => {
-    dir = await mkdtemp(join(tmpdir(), "token-stack-meridian-"))
+    dir = await mkdtemp(join(tmpdir(), "proxy-meridian-"))
     path = join(dir, "profiles.json")
   })
 

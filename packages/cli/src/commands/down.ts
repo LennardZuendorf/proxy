@@ -1,5 +1,5 @@
-import { isActive, readProfiles, stopHeadroom, VIA_HEADROOM_PROFILE_ID } from "@token-stack/core"
-import { opencodeHook } from "@token-stack/hook-opencode"
+import { isActive, readProfiles, stopHeadroom, VIA_HEADROOM_PROFILE_ID } from "@proxy/core"
+import { opencodeHook } from "@proxy/hook-opencode"
 
 export interface RunDownOptions {
   stateDir: string
@@ -24,7 +24,7 @@ export async function runDown(options: RunDownOptions): Promise<void> {
   if (isActive(profiles, VIA_HEADROOM_PROFILE_ID)) {
     log(
       `note: meridian's active profile ("${VIA_HEADROOM_PROFILE_ID}" in ${meridianProfilesPath}) still points at the ` +
-        `now-stopped headroom proxy — run "token-stack up" to restart it, or switch meridian's profile`,
+        `now-stopped headroom proxy — run "proxy up" to restart it, or switch meridian's profile`,
     )
   }
 

@@ -17,7 +17,7 @@ describe("headroom process lifecycle", () => {
   let stateDir: string
 
   beforeEach(async () => {
-    stateDir = await mkdtemp(join(tmpdir(), "token-stack-"))
+    stateDir = await mkdtemp(join(tmpdir(), "proxy-"))
   })
 
   afterEach(async () => {

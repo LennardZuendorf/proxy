@@ -8,7 +8,7 @@ describe("opencodeHook", () => {
   let cwd: string
 
   beforeEach(async () => {
-    cwd = await mkdtemp(join(tmpdir(), "token-stack-hook-"))
+    cwd = await mkdtemp(join(tmpdir(), "proxy-hook-"))
   })
 
   afterEach(async () => {

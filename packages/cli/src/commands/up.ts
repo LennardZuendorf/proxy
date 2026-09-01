@@ -11,8 +11,8 @@ import {
   type Fetcher,
   type ProcessSpawner,
   type ProfileActivator,
-} from "@token-stack/core"
-import { opencodeHook } from "@token-stack/hook-opencode"
+} from "@proxy/core"
+import { opencodeHook } from "@proxy/hook-opencode"
 
 /** Total time we give a freshly spawned headroom to start serving /health. */
 export const HEADROOM_HEALTH_ATTEMPTS = 8
@@ -82,7 +82,7 @@ export async function runUp(options: RunUpOptions): Promise<void> {
     }
     throw new Error(
       `a headroom process is already recorded (pid ${existingPid}) but is not answering ${info.headroomBaseUrl}/health — ` +
-        `run "token-stack down" first, then "token-stack up" again`,
+        `run "proxy down" first, then "proxy up" again`,
     )
   }
 

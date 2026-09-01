@@ -1,11 +1,11 @@
 {
-  "name": "opencode-token-stack",
+  "name": "proxy",
   "private": true,
   "type": "module",
   "workspaces": ["packages/*"],
   "engines": { "node": ">=20" },
   "scripts": {
-    "build": "npm run build -w @token-stack/core && npm run build -w @token-stack/hook-opencode && npm run build -w @token-stack/cli",
+    "build": "npm run build -w @proxy/core && npm run build -w @proxy/hook-opencode && npm run build -w @proxy/cli",
     "pretest": "npm run build",
     "test": "vitest run"
   },

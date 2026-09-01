@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import type { Exec } from "@token-stack/core"
+import type { Exec } from "@proxy/core"
 import { runSavings } from "../../src/commands/savings.js"
 
 const FIXTURE_REPORT = {

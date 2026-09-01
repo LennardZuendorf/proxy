@@ -1,4 +1,4 @@
-import { readSavingsReport, type Exec } from "@token-stack/core"
+import { readSavingsReport, type Exec } from "@proxy/core"
 
 export interface RunSavingsOptions {
   exec?: Exec

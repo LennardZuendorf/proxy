@@ -8,7 +8,7 @@ describe("readTextOrEmpty", () => {
   let dir: string
 
   beforeEach(async () => {
-    dir = await mkdtemp(join(tmpdir(), "token-stack-jsonc-"))
+    dir = await mkdtemp(join(tmpdir(), "proxy-jsonc-"))
   })
 
   afterEach(async () => {

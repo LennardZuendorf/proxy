@@ -1,5 +1,5 @@
 {
-  "name": "@token-stack/hook-opencode",
+  "name": "@proxy/hook-opencode",
   "version": "0.1.0",
   "type": "module",
   "main": "dist/index.js",
@@ -10,7 +10,7 @@
     "prepack": "npm run build"
   },
   "dependencies": {
-    "@token-stack/core": "*",
+    "@proxy/core": "*",
     "jsonc-parser": "^3.3.1"
   }
 }

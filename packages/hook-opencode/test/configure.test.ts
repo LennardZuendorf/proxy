@@ -62,7 +62,7 @@ describe("configureOpencode", () => {
   let path: string
 
   beforeEach(async () => {
-    dir = await mkdtemp(join(tmpdir(), "token-stack-opencode-"))
+    dir = await mkdtemp(join(tmpdir(), "proxy-opencode-"))
     path = join(dir, "opencode.json")
   })
 

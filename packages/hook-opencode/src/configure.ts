@@ -1,4 +1,4 @@
-import { readTextOrEmpty, updateJsonc, type JsonEdit, type ProviderRoute } from "@token-stack/core"
+import { readTextOrEmpty, updateJsonc, type JsonEdit, type ProviderRoute } from "@proxy/core"
 import { writeFile } from "node:fs/promises"
 import { parse as parseJsonc, type ParseError, printParseErrorCode } from "jsonc-parser"
 

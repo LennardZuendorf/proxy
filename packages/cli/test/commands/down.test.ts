@@ -10,11 +10,11 @@ describe("runDown", () => {
   let meridianProfilesPath: string
 
   beforeEach(async () => {
-    stateDir = await mkdtemp(join(tmpdir(), "token-stack-down-"))
-    cwd = await mkdtemp(join(tmpdir(), "token-stack-down-cwd-"))
+    stateDir = await mkdtemp(join(tmpdir(), "proxy-down-"))
+    cwd = await mkdtemp(join(tmpdir(), "proxy-down-cwd-"))
     // Deliberately not created: readProfiles treats a missing file as "no
     // profiles", which is the common case in tests that don't care about it.
-    meridianProfilesPath = join(await mkdtemp(join(tmpdir(), "token-stack-down-meridian-")), "profiles.json")
+    meridianProfilesPath = join(await mkdtemp(join(tmpdir(), "proxy-down-meridian-")), "profiles.json")
   })
 
   afterEach(async () => {
@@ -57,7 +57,7 @@ describe("runDown", () => {
     expect(note).toBeDefined()
     expect(note).toContain(join(cwd, "opencode.json"))
     expect(note).toContain("now-stopped headroom proxy")
-    expect(note).toContain("token-stack up")
+    expect(note).toContain("proxy up")
   })
 
   it("warns after a successful stop too, not only when nothing was running", async () => {

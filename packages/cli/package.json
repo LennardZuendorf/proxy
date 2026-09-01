@@ -1,15 +1,15 @@
 {
-  "name": "@token-stack/cli",
+  "name": "@proxy/cli",
   "version": "0.1.0",
   "type": "module",
-  "bin": { "token-stack": "bin/cli.js" },
+  "bin": { "proxy": "bin/cli.js" },
   "files": ["dist", "bin"],
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "prepack": "npm run build"
   },
   "dependencies": {
-    "@token-stack/core": "*",
-    "@token-stack/hook-opencode": "*"
+    "@proxy/core": "*",
+    "@proxy/hook-opencode": "*"
   }
 }

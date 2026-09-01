@@ -22,10 +22,10 @@ describe("runUp", () => {
   }
 
   beforeEach(async () => {
-    cwd = await mkdtemp(join(tmpdir(), "token-stack-up-cwd-"))
-    stateDir = await mkdtemp(join(tmpdir(), "token-stack-up-state-"))
-    meridianProfilesPath = join(await mkdtemp(join(tmpdir(), "token-stack-up-meridian-")), "profiles.json")
-    binDir = await mkdtemp(join(tmpdir(), "token-stack-up-bin-"))
+    cwd = await mkdtemp(join(tmpdir(), "proxy-up-cwd-"))
+    stateDir = await mkdtemp(join(tmpdir(), "proxy-up-state-"))
+    meridianProfilesPath = join(await mkdtemp(join(tmpdir(), "proxy-up-meridian-")), "profiles.json")
+    binDir = await mkdtemp(join(tmpdir(), "proxy-up-bin-"))
 
     // A fake `headroom` executable standing in for the real Python CLI: it
     // just sleeps, so startHeadroom's spawn call succeeds and the pid is real.
@@ -259,7 +259,7 @@ describe("runUp", () => {
       expect(lines.some((line) => line.includes("meridian is not running yet"))).toBe(true)
     })
 
-    it("throws a message pointing at \"token-stack down\" when the recorded process is alive but unhealthy", async () => {
+    it("throws a message pointing at \"proxy down\" when the recorded process is alive but unhealthy", async () => {
       await runUp({
         cwd,
         meridianProfilesPath,
@@ -286,7 +286,7 @@ describe("runUp", () => {
       }
 
       expect(thrown).toBeDefined()
-      expect(thrown!.message).toContain("token-stack down")
+      expect(thrown!.message).toContain("proxy down")
     })
   })
 })

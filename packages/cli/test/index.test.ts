@@ -6,7 +6,7 @@ describe("dispatch", () => {
     const logSpy = vi.spyOn(console, "error").mockImplementation(() => {})
     const code = await dispatch(["nonsense"], { cwd: "/tmp", stateDir: "/tmp/state", meridianProfilesPath: "/tmp/profiles.json" })
     expect(code).toBe(1)
-    expect(logSpy).toHaveBeenCalledWith(expect.stringContaining("Usage: token-stack <up|down|doctor|savings>"))
+    expect(logSpy).toHaveBeenCalledWith(expect.stringContaining("Usage: proxy <up|down|doctor|savings>"))
     logSpy.mockRestore()
   })
 

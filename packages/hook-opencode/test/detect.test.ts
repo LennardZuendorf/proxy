@@ -20,7 +20,7 @@ describe("findOpencodeConfigPath / checkOpencodeConfigFound", () => {
   let dir: string
 
   beforeEach(async () => {
-    dir = await mkdtemp(join(tmpdir(), "token-stack-detect-"))
+    dir = await mkdtemp(join(tmpdir(), "proxy-detect-"))
   })
 
   afterEach(async () => {
@@ -71,7 +71,7 @@ describe("resolveMeridianVersion / checkMeridianVersion", () => {
   let packageJsonPath: string
 
   beforeEach(async () => {
-    dir = await mkdtemp(join(tmpdir(), "token-stack-meridian-pkg-"))
+    dir = await mkdtemp(join(tmpdir(), "proxy-meridian-pkg-"))
     packageJsonPath = join(dir, "package.json")
   })
 
@@ -117,7 +117,7 @@ describe("findPackageJsonUpwards", () => {
   let dir: string
 
   beforeEach(async () => {
-    dir = await realpath(await mkdtemp(join(tmpdir(), "token-stack-walkup-")))
+    dir = await realpath(await mkdtemp(join(tmpdir(), "proxy-walkup-")))
   })
 
   afterEach(async () => {
@@ -156,7 +156,7 @@ describe("resolveMeridianPackageJsonPath", () => {
   }
 
   beforeEach(async () => {
-    dir = await realpath(await mkdtemp(join(tmpdir(), "token-stack-resolve-")))
+    dir = await realpath(await mkdtemp(join(tmpdir(), "proxy-resolve-")))
   })
 
   afterEach(async () => {

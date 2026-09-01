@@ -7,7 +7,7 @@ import {
   type DoctorCheck,
   type HarnessApplyContext,
   type HarnessHook,
-} from "@token-stack/core"
+} from "@proxy/core"
 import { configureOpencode } from "./configure.js"
 import { checkMeridianVersion, checkOpencodeConfigFound, findOpencodeConfigPath, resolveMeridianPackageJsonPath } from "./detect.js"
 import { join } from "node:path"
@@ -18,7 +18,7 @@ import { join } from "node:path"
  * never has to know this plugin or CLI command exist (see PR #1 review).
  */
 const MERIDIAN_PROFILE_REMEDIATION = {
-  inactive: 'Re-run "token-stack up", or select it in Meridian.',
+  inactive: 'Re-run "proxy up", or select it in Meridian.',
   unreachable: "Is opencode-with-claude running?",
 }
 
@@ -38,7 +38,7 @@ export const opencodeHook: HarnessHook = {
     if (!configPath) return
     ctx.log(
       `note: ${configPath} still routes its provider(s) through the now-stopped headroom proxy — ` +
-        `run "token-stack up" to restart it, or edit the file to point elsewhere`,
+        `run "proxy up" to restart it, or edit the file to point elsewhere`,
     )
   },
 

@@ -71,9 +71,9 @@ describe("checkMeridianProfileActive", () => {
       "http://127.0.0.1:3456",
       "via-headroom",
       fakeFetcher({ ok: true, status: 200, body: '[{"id":"personal"},{"id":"via-headroom"}]' }),
-      { inactive: 'Re-run "token-stack up".' },
+      { inactive: 'Re-run "proxy up".' },
     )
-    expect(withHint.message).toContain('Re-run "token-stack up".')
+    expect(withHint.message).toContain('Re-run "proxy up".')
   })
 
   it("is NOT ok when a top-level activeProfile names a different profile", async () => {

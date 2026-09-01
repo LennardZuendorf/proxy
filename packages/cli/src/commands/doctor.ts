@@ -1,5 +1,5 @@
-import { buildConnectionInfo, checkHeadroomHealth, DEFAULT_PORTS, type DoctorCheck, type DoctorCheckResult } from "@token-stack/core"
-import { opencodeHook } from "@token-stack/hook-opencode"
+import { buildConnectionInfo, checkHeadroomHealth, DEFAULT_PORTS, type DoctorCheck, type DoctorCheckResult } from "@proxy/core"
+import { opencodeHook } from "@proxy/hook-opencode"
 
 export type { DoctorCheck }
 
