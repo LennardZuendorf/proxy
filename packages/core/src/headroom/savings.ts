@@ -29,7 +29,21 @@ export type Exec = (command: string, args: string[]) => Promise<{ stdout: string
 
 const defaultExec: Exec = (command, args) => execFileAsync(command, args)
 
+/** The only `schema_version` this reader has ever been verified against. */
+export const SUPPORTED_SAVINGS_SCHEMA_VERSION = 1
+
 export async function readSavingsReport(exec: Exec = defaultExec): Promise<SavingsReport> {
   const { stdout } = await exec("headroom", ["savings", "--json"])
-  return JSON.parse(stdout) as SavingsReport
+  const parsed = JSON.parse(stdout) as SavingsReport
+  if (parsed.schema_version !== SUPPORTED_SAVINGS_SCHEMA_VERSION) {
+    // The type above declares every other field assuming this exact shape.
+    // Parsing on and returning it anyway for a version we've never verified
+    // is exactly the fail-open posture the architecture review flagged
+    // elsewhere in this codebase — fail loudly instead.
+    throw new Error(
+      `headroom savings --json returned schema_version ${parsed.schema_version}, expected ${SUPPORTED_SAVINGS_SCHEMA_VERSION} — ` +
+        "headroom's ledger format may have changed; this reader needs updating before its output can be trusted",
+    )
+  }
+  return parsed
 }

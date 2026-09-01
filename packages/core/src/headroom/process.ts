@@ -90,12 +90,53 @@ export async function startHeadroom(options: HeadroomProcessOptions): Promise<{ 
   }
 }
 
-export async function stopHeadroom(stateDir: string): Promise<{ stopped: boolean; pid?: number }> {
+export interface StopHeadroomOptions {
+  /** Injected in tests so polling doesn't actually sleep. */
+  delayFn?: (ms: number) => Promise<void>
+  pollAttempts?: number
+  pollIntervalMs?: number
+}
+
+const DEFAULT_STOP_POLL_ATTEMPTS = 5
+const DEFAULT_STOP_POLL_INTERVAL_MS = 100
+
+/**
+ * SIGTERM, then poll for real exit before declaring victory — the previous
+ * version sent SIGTERM and immediately deleted the pidfile, so `down` could
+ * report "stopped" for a process that hadn't actually exited yet, and a fast
+ * `down` → `up` cycle could have `up` start a second instance alongside a
+ * still-running one. Escalates to SIGKILL if the process outlives the poll
+ * budget, and always removes the pidfile in the end either way — a stuck
+ * headroom is a headroom-in-need-of-SIGKILL, not a permanently-inert record.
+ */
+export async function stopHeadroom(
+  stateDir: string,
+  options: StopHeadroomOptions = {},
+): Promise<{ stopped: boolean; pid?: number; forced?: boolean }> {
+  const {
+    delayFn = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms)),
+    pollAttempts = DEFAULT_STOP_POLL_ATTEMPTS,
+    pollIntervalMs = DEFAULT_STOP_POLL_INTERVAL_MS,
+  } = options
   const pid = await readPid(stateDir)
   if (pid === undefined) return { stopped: false }
+
+  let forced = false
   if (isProcessAlive(pid)) {
     process.kill(pid, "SIGTERM")
+    let exited = false
+    for (let attempt = 0; attempt < pollAttempts; attempt++) {
+      if (!isProcessAlive(pid)) {
+        exited = true
+        break
+      }
+      await delayFn(pollIntervalMs)
+    }
+    if (!exited && isProcessAlive(pid)) {
+      process.kill(pid, "SIGKILL")
+      forced = true
+    }
   }
   await rm(pidFilePath(stateDir), { force: true })
-  return { stopped: true, pid }
+  return { stopped: true, pid, forced }
 }

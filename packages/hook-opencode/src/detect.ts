@@ -36,9 +36,24 @@ export async function checkOpencodeConfigFound(cwd: string): Promise<DoctorCheck
 // or multi-second stalls on the user's real turn. See spec §5.
 export const MIN_SAFE_MERIDIAN_VERSION = "1.62.6"
 
+/**
+ * Numeric x.y.z triple, ignoring any prerelease/build metadata suffix
+ * (`-beta.1`, `+build5`) and treating any remaining non-numeric segment as 0
+ * rather than propagating NaN — `Math.sign(NaN)` is `NaN`, which previously
+ * made `compareVersions("1.63.0-beta.1", "1.62.6") >= 0` silently evaluate to
+ * `false` regardless of which version was actually newer.
+ */
+function numericTriple(version: string): number[] {
+  const core = version.split(/[-+]/, 1)[0]
+  return core.split(".").map((segment) => {
+    const n = Number(segment)
+    return Number.isNaN(n) ? 0 : n
+  })
+}
+
 export function compareVersions(a: string, b: string): number {
-  const pa = a.split(".").map(Number)
-  const pb = b.split(".").map(Number)
+  const pa = numericTriple(a)
+  const pb = numericTriple(b)
   const length = Math.max(pa.length, pb.length)
   for (let i = 0; i < length; i++) {
     const diff = (pa[i] ?? 0) - (pb[i] ?? 0)

@@ -22,6 +22,16 @@ export interface DoctorCheckResult {
   message: string
 }
 
+export type DoctorCheck = () => Promise<DoctorCheckResult>
+
+/**
+ * Reachable (unit-tested via `buildConnectionInfo`/`configureOpencode`'s
+ * `extra` param) but not wired to any CLI flag yet: `up`/`dispatch` never
+ * pass `extra` routes, and there's no argument parser that could. This is the
+ * contract's home for `x-headroom-base-url`-routed compat providers
+ * (OpenRouter etc.) — left in place rather than removed, but not a sign the
+ * feature is otherwise done (see PR #1 review).
+ */
 export function compatRoute(headroomBaseUrl: string, upstreamBaseUrl: string): ProviderRoute {
   return {
     baseUrl: `${headroomBaseUrl}/v1`,

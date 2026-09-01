@@ -63,6 +63,19 @@ describe("checkMeridianProfileActive", () => {
     expect(result.message).toContain('active: "personal"')
   })
 
+  it("appends the caller's remediation hint for the inactive case, absent by default", async () => {
+    const withoutHint = await check('[{"id":"personal"},{"id":"via-headroom"}]')
+    expect(withoutHint.message).not.toContain("Re-run")
+
+    const withHint = await checkMeridianProfileActive(
+      "http://127.0.0.1:3456",
+      "via-headroom",
+      fakeFetcher({ ok: true, status: 200, body: '[{"id":"personal"},{"id":"via-headroom"}]' }),
+      { inactive: 'Re-run "token-stack up".' },
+    )
+    expect(withHint.message).toContain('Re-run "token-stack up".')
+  })
+
   it("is NOT ok when a top-level activeProfile names a different profile", async () => {
     const result = await check('{"activeProfile":"personal","profiles":[{"id":"via-headroom"},{"id":"personal"}]}')
     expect(result.ok).toBe(false)
@@ -82,14 +95,30 @@ describe("checkMeridianProfileActive", () => {
     expect(result.message).toContain("second Meridian instance")
   })
 
-  it("falls back to a substring check when the body is not JSON at all", async () => {
-    const present = await check("profiles: via-headroom (api)")
-    expect(present.ok).toBe(true)
-    expect(present.message).toContain("could not confirm it is active")
+  it("fails closed (never ok:true) when the body is not JSON at all", async () => {
+    // Previously fell back to a substring match, which could report ok:true
+    // for a profile that was merely *listed*, hiding the silent-bypass case
+    // this check exists to catch. An unparseable response is never "active".
+    const withProfileNameInBody = await check("profiles: via-headroom (api)")
+    expect(withProfileNameInBody.ok).toBe(false)
+    expect(withProfileNameInBody.message).toContain("not valid JSON")
 
-    const absent = await check("profiles: personal (claude-max)")
-    expect(absent.ok).toBe(false)
-    expect(absent.message).toContain("second Meridian instance")
+    const withoutIt = await check("profiles: personal (claude-max)")
+    expect(withoutIt.ok).toBe(false)
+    expect(withoutIt.message).toContain("not valid JSON")
+  })
+
+  it("appends the caller's remediation hint when meridian is unreachable, absent by default", async () => {
+    const throwingFetcher: Fetcher = async () => {
+      throw new Error("ECONNREFUSED")
+    }
+    const withoutHint = await checkMeridianProfileActive("http://127.0.0.1:3456", "via-headroom", throwingFetcher)
+    expect(withoutHint.message).not.toContain("running?")
+
+    const withHint = await checkMeridianProfileActive("http://127.0.0.1:3456", "via-headroom", throwingFetcher, {
+      unreachable: "Is opencode-with-claude running?",
+    })
+    expect(withHint.message).toContain("Is opencode-with-claude running?")
   })
 
   it("is not ok when /profiles/list responds with an error status", async () => {

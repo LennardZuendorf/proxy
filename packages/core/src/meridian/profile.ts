@@ -1,5 +1,7 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { dirname } from "node:path"
+import { makeActive } from "./activation.js"
+import { readTextOrEmpty, updateJsonc } from "../jsonc.js"
 
 export interface MeridianProfile {
   id: string
@@ -31,24 +33,32 @@ export async function readProfiles(path: string): Promise<MeridianProfile[]> {
  * Merge `profile` into `profiles` and make sure it ends up FIRST.
  *
  * Meridian resolves its active profile by list order — with no explicit active
- * selection, the first entry in profiles.json wins. Appending therefore produced
- * an inert profile for anyone who already had a `personal`/`claude-max` entry:
- * their Claude leg kept talking straight to api.anthropic.com and got zero
- * compression, with nothing in the output to say so.
+ * selection, the first entry in profiles.json wins (see `./activation.ts`).
+ * Appending therefore produced an inert profile for anyone who already had a
+ * `personal`/`claude-max` entry: their Claude leg kept talking straight to
+ * api.anthropic.com and got zero compression, with nothing in the output to
+ * say so.
  *
  * An entry with the same id is replaced (not duplicated) and hoisted to the
- * front, so re-running `up` is idempotent in both content and position.
+ * front via `makeActive`, so re-running `up` is idempotent in both content and
+ * position.
  */
 export function mergeProfileFirst(profiles: MeridianProfile[], profile: MeridianProfile): MeridianProfile[] {
-  const others = profiles.filter((p) => p.id !== profile.id)
-  return [profile, ...others]
+  const upserted = profiles.some((p) => p.id === profile.id)
+    ? profiles.map((p) => (p.id === profile.id ? profile : p))
+    : [...profiles, profile]
+  return makeActive(upserted, profile.id)
 }
 
 export async function writeViaHeadroomProfile(path: string, headroomBaseUrl: string): Promise<void> {
   const existing = await readProfiles(path)
   const merged = mergeProfileFirst(existing, buildViaHeadroomProfile(headroomBaseUrl))
   await mkdir(dirname(path), { recursive: true })
-  await writeFile(path, `${JSON.stringify(merged, null, 2)}\n`, "utf8")
+  // Routed through the same updateJsonc primitive hook-opencode's configureOpencode
+  // uses (see ../jsonc.ts) rather than a second hand-rolled read-modify-write.
+  const rawBefore = await readTextOrEmpty(path)
+  const newText = updateJsonc(rawBefore, [{ path: [], value: merged }], "[]")
+  await writeFile(path, newText, "utf8")
 }
 
 export type ProfileActivator = (

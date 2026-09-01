@@ -56,6 +56,14 @@ describe("compareVersions", () => {
     expect(compareVersions("1.62.5", "1.62.6")).toBe(-1)
     expect(compareVersions("2.0.0", "1.99.99")).toBe(1)
   })
+
+  it("ignores prerelease/build metadata instead of producing NaN", () => {
+    // Previously: Number("0-beta") is NaN, Math.sign(NaN) is NaN, so this
+    // silently evaluated as neither newer nor older nor equal.
+    expect(compareVersions("1.63.0-beta.1", "1.62.6")).toBe(1)
+    expect(compareVersions("1.62.6+build5", "1.62.6")).toBe(0)
+    expect(compareVersions("1.62.5-rc.1", "1.62.6")).toBe(-1)
+  })
 })
 
 describe("resolveMeridianVersion / checkMeridianVersion", () => {
@@ -96,6 +104,12 @@ describe("resolveMeridianVersion / checkMeridianVersion", () => {
   it("fails when meridian's package.json cannot be found at all", async () => {
     const result = await checkMeridianVersion(join(dir, "missing.json"))
     expect(result.ok).toBe(false)
+  })
+
+  it("passes for a prerelease version at or above the minimum safe version", async () => {
+    await writeFile(packageJsonPath, JSON.stringify({ version: "1.63.0-beta.1" }), "utf8")
+    const result = await checkMeridianVersion(packageJsonPath)
+    expect(result.ok).toBe(true)
   })
 })
 

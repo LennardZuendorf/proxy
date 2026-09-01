@@ -22,7 +22,7 @@ export async function dispatch(argv: string[], options: DispatchOptions): Promis
     return 0
   }
   if (command === "down") {
-    await runDown({ stateDir: options.stateDir, cwd: options.cwd })
+    await runDown({ stateDir: options.stateDir, cwd: options.cwd, meridianProfilesPath: options.meridianProfilesPath })
     return 0
   }
   if (command === "doctor") {
@@ -41,7 +41,12 @@ export async function dispatch(argv: string[], options: DispatchOptions): Promis
   return 1
 }
 
-async function main(): Promise<void> {
+/**
+ * Deliberately NOT invoked at module scope: importing this module (as every
+ * test in this package does) must not run the real CLI against real
+ * `process.argv`/`process.exitCode`. `bin/cli.js` is the only caller.
+ */
+export async function main(): Promise<void> {
   const code = await dispatch(process.argv.slice(2), {
     cwd: process.cwd(),
     stateDir: resolveStateDir(),
@@ -49,5 +54,3 @@ async function main(): Promise<void> {
   })
   process.exitCode = code
 }
-
-main()

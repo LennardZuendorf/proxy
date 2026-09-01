@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { configureOpencode, withProviderRoute, withRequiredPlugin } from "../src/configure.js"
+import { configureOpencode, readOpencodeConfig, withProviderRoute, withRequiredPlugin } from "../src/configure.js"
 
 describe("withRequiredPlugin", () => {
   it("adds the plugin when absent", () => {
@@ -127,7 +127,7 @@ describe("configureOpencode", () => {
     expect(written.provider.openai.options.baseURL).toBe("http://127.0.0.1:8787/v1")
   })
 
-  it("reads a JSONC opencode.json with // comments and trailing commas without throwing", async () => {
+  it("reads a JSONC opencode.json with // comments and trailing commas, and preserves the comments on write", async () => {
     await writeFile(
       path,
       [
@@ -147,11 +147,15 @@ describe("configureOpencode", () => {
       configureOpencode(path, { openai: { baseUrl: "http://127.0.0.1:8787/v1" } }),
     ).resolves.toBeDefined()
 
-    const written = JSON.parse(await readFile(path, "utf8"))
+    const writtenRaw = await readFile(path, "utf8")
+    const written = await readOpencodeConfig(path)
     expect(written.model).toBe("anthropic/claude-sonnet-4-5")
     expect(written.plugin).toEqual(["opencode-with-claude"])
-    expect(written.provider.openai.name).toBe("My Gateway")
-    expect(written.provider.openai.options.baseURL).toBe("http://127.0.0.1:8787/v1")
+    expect(written.provider!.openai!.name).toBe("My Gateway")
+    expect(written.provider!.openai!.options!.baseURL).toBe("http://127.0.0.1:8787/v1")
+    // The comments this user had are no longer silently discarded on write.
+    expect(writtenRaw).toContain("// the model I actually use")
+    expect(writtenRaw).toContain("/* block comment */")
   })
 
   it("throws a message naming the file when it is genuinely malformed", async () => {

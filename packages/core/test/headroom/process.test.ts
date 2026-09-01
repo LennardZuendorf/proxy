@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
-import { mkdtemp, readFile, rm } from "node:fs/promises"
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { writeSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -87,24 +87,38 @@ describe("headroom process lifecycle", () => {
     expect(isProcessAlive(999_999_999)).toBe(false)
   })
 
-  it("stopHeadroom removes the pidfile and reports the pid it stopped", async () => {
+  it("stopHeadroom escalates to SIGKILL when the process outlives the poll budget", async () => {
     const spawnFn = () => ({ pid: process.pid, unref: () => {} })
     await startHeadroom({ stateDir, env: {}, spawnFn })
 
-    // Replace SIGTERM delivery with a no-op so the test doesn't kill the test runner:
+    // process.pid is the real, still-running test process — stopHeadroom can
+    // never observe it "exiting", so with a 1-attempt budget it always
+    // escalates. Intercept both signals so the test doesn't kill itself.
     const originalKill = process.kill.bind(process)
+    const signalsSent: Array<string | number | undefined> = []
     process.kill = ((pid: number, signal?: string | number) => {
-      if (pid === process.pid && signal === "SIGTERM") return true
+      if (pid === process.pid && (signal === "SIGTERM" || signal === "SIGKILL")) {
+        signalsSent.push(signal)
+        return true
+      }
       return originalKill(pid, signal)
     }) as typeof process.kill
 
     try {
-      const result = await stopHeadroom(stateDir)
-      expect(result).toEqual({ stopped: true, pid: process.pid })
+      const result = await stopHeadroom(stateDir, { pollAttempts: 1, pollIntervalMs: 0, delayFn: async () => {} })
+      expect(result).toEqual({ stopped: true, pid: process.pid, forced: true })
+      expect(signalsSent).toEqual(["SIGTERM", "SIGKILL"])
       expect(await readPid(stateDir)).toBeUndefined()
     } finally {
       process.kill = originalKill
     }
+  })
+
+  it("stopHeadroom cleans up the pidfile without signaling when the recorded process is already gone", async () => {
+    await writeFile(join(stateDir, "headroom.pid"), "999999999", "utf8")
+    const result = await stopHeadroom(stateDir)
+    expect(result).toEqual({ stopped: true, pid: 999_999_999, forced: false })
+    expect(await readPid(stateDir)).toBeUndefined()
   })
 
   it("stopHeadroom reports nothing to stop when no pidfile exists", async () => {

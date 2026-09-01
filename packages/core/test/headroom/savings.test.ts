@@ -30,4 +30,9 @@ describe("readSavingsReport", () => {
     expect(report.windows.last_7_days.savings_percent).toBe(30.0)
     expect(report.by_client[0].client).toBe("opencode")
   })
+
+  it("throws rather than returning an unverified schema_version's data", async () => {
+    const exec: Exec = async () => ({ stdout: JSON.stringify({ ...FIXTURE_REPORT, schema_version: 2 }) })
+    await expect(readSavingsReport(exec)).rejects.toThrow(/schema_version 2, expected 1/)
+  })
 })

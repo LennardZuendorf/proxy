@@ -7,10 +7,14 @@ import { runDown } from "../../src/commands/down.js"
 describe("runDown", () => {
   let stateDir: string
   let cwd: string
+  let meridianProfilesPath: string
 
   beforeEach(async () => {
     stateDir = await mkdtemp(join(tmpdir(), "token-stack-down-"))
     cwd = await mkdtemp(join(tmpdir(), "token-stack-down-cwd-"))
+    // Deliberately not created: readProfiles treats a missing file as "no
+    // profiles", which is the common case in tests that don't care about it.
+    meridianProfilesPath = join(await mkdtemp(join(tmpdir(), "token-stack-down-meridian-")), "profiles.json")
   })
 
   afterEach(async () => {
@@ -22,13 +26,13 @@ describe("runDown", () => {
     await writeFile(join(stateDir, "headroom.pid"), String(process.pid), "utf8")
     const originalKill = process.kill.bind(process)
     process.kill = ((pid: number, signal?: string | number) => {
-      if (pid === process.pid && signal === "SIGTERM") return true
+      if (pid === process.pid && (signal === "SIGTERM" || signal === "SIGKILL")) return true
       return originalKill(pid, signal)
     }) as typeof process.kill
 
     const lines: string[] = []
     try {
-      await runDown({ stateDir, cwd, log: (line) => lines.push(line) })
+      await runDown({ stateDir, cwd, meridianProfilesPath, log: (line) => lines.push(line) })
     } finally {
       process.kill = originalKill
     }
@@ -39,7 +43,7 @@ describe("runDown", () => {
 
   it("reports nothing to stop when headroom wasn't running", async () => {
     const lines: string[] = []
-    await runDown({ stateDir, cwd, log: (line) => lines.push(line) })
+    await runDown({ stateDir, cwd, meridianProfilesPath, log: (line) => lines.push(line) })
     expect(lines).toEqual(["headroom proxy was not running"])
   })
 
@@ -47,9 +51,9 @@ describe("runDown", () => {
     await writeFile(join(cwd, "opencode.json"), "{}", "utf8")
 
     const lines: string[] = []
-    await runDown({ stateDir, cwd, log: (line) => lines.push(line) })
+    await runDown({ stateDir, cwd, meridianProfilesPath, log: (line) => lines.push(line) })
 
-    const note = lines.find((line) => line.startsWith("note:"))
+    const note = lines.find((line) => line.startsWith("note:") && line.includes("opencode.json"))
     expect(note).toBeDefined()
     expect(note).toContain(join(cwd, "opencode.json"))
     expect(note).toContain("now-stopped headroom proxy")
@@ -61,13 +65,13 @@ describe("runDown", () => {
     await writeFile(join(stateDir, "headroom.pid"), String(process.pid), "utf8")
     const originalKill = process.kill.bind(process)
     process.kill = ((pid: number, signal?: string | number) => {
-      if (pid === process.pid && signal === "SIGTERM") return true
+      if (pid === process.pid && (signal === "SIGTERM" || signal === "SIGKILL")) return true
       return originalKill(pid, signal)
     }) as typeof process.kill
 
     const lines: string[] = []
     try {
-      await runDown({ stateDir, cwd, log: (line) => lines.push(line) })
+      await runDown({ stateDir, cwd, meridianProfilesPath, log: (line) => lines.push(line) })
     } finally {
       process.kill = originalKill
     }
@@ -78,7 +82,32 @@ describe("runDown", () => {
 
   it("stays silent about opencode.json when there is none in cwd", async () => {
     const lines: string[] = []
-    await runDown({ stateDir, cwd, log: (line) => lines.push(line) })
+    await runDown({ stateDir, cwd, meridianProfilesPath, log: (line) => lines.push(line) })
     expect(lines.some((line) => line.includes("opencode.json"))).toBe(false)
+  })
+
+  it("warns when meridian's active profile still points at the stopped headroom proxy", async () => {
+    await writeFile(
+      meridianProfilesPath,
+      JSON.stringify([{ id: "via-headroom", type: "api", baseUrl: "http://127.0.0.1:8787" }]),
+      "utf8",
+    )
+
+    const lines: string[] = []
+    await runDown({ stateDir, cwd, meridianProfilesPath, log: (line) => lines.push(line) })
+
+    const note = lines.find((line) => line.includes("meridian"))
+    expect(note).toBeDefined()
+    expect(note).toContain("via-headroom")
+    expect(note).toContain(meridianProfilesPath)
+  })
+
+  it("stays silent about meridian when via-headroom is not the active profile", async () => {
+    await writeFile(meridianProfilesPath, JSON.stringify([{ id: "personal", type: "claude-max" }]), "utf8")
+
+    const lines: string[] = []
+    await runDown({ stateDir, cwd, meridianProfilesPath, log: (line) => lines.push(line) })
+
+    expect(lines.some((line) => line.toLowerCase().includes("meridian"))).toBe(false)
   })
 })

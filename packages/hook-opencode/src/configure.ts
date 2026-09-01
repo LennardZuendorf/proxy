@@ -1,5 +1,5 @@
-import type { ProviderRoute } from "@token-stack/core"
-import { readFile, writeFile } from "node:fs/promises"
+import { readTextOrEmpty, updateJsonc, type JsonEdit, type ProviderRoute } from "@token-stack/core"
+import { writeFile } from "node:fs/promises"
 import { parse as parseJsonc, type ParseError, printParseErrorCode } from "jsonc-parser"
 
 /**
@@ -35,19 +35,9 @@ const REQUIRED_PLUGIN = "opencode-with-claude"
 /**
  * OpenCode itself reads `opencode.json` as JSONC — `//` comments and trailing
  * commas are legal in a real user's file — so this must not use `JSON.parse`,
- * which throws on both. Note the write path still re-serialises with
- * `JSON.stringify`, so comments are lost on write; reading no longer crashes,
- * which is the failure that left the Meridian profile and opencode.json out of
- * sync when `up` blew up mid-run.
+ * which throws on both.
  */
-export async function readOpencodeConfig(path: string): Promise<OpencodeConfig> {
-  let raw: string
-  try {
-    raw = await readFile(path, "utf8")
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {}
-    throw error
-  }
+function parseOpencodeConfigText(raw: string, path: string): OpencodeConfig {
   if (raw.trim() === "") return {}
   const errors: ParseError[] = []
   const parsed = parseJsonc(raw, errors, { allowTrailingComma: true, disallowComments: false }) as
@@ -61,6 +51,11 @@ export async function readOpencodeConfig(path: string): Promise<OpencodeConfig> 
     throw new Error(`could not parse ${path}: expected a JSON object at the top level`)
   }
   return parsed
+}
+
+export async function readOpencodeConfig(path: string): Promise<OpencodeConfig> {
+  const raw = await readTextOrEmpty(path)
+  return parseOpencodeConfigText(raw, path)
 }
 
 export function withRequiredPlugin(config: OpencodeConfig): OpencodeConfig {
@@ -91,6 +86,7 @@ export function withProviderRoute(config: OpencodeConfig, providerId: string, ro
   }
 }
 
+/** Full-document write. Kept for callers that want to write an already-built config outright. */
 export async function writeOpencodeConfig(path: string, config: OpencodeConfig): Promise<void> {
   await writeFile(path, `${JSON.stringify(config, null, 2)}\n`, "utf8")
 }
@@ -99,12 +95,25 @@ export async function configureOpencode(
   path: string,
   routes: { openai: ProviderRoute; extra?: Record<string, ProviderRoute> },
 ): Promise<OpencodeConfig> {
-  let config = await readOpencodeConfig(path)
+  const rawBefore = await readTextOrEmpty(path)
+  let config = parseOpencodeConfigText(rawBefore, path)
   config = withRequiredPlugin(config)
   config = withProviderRoute(config, "openai", routes.openai)
-  for (const [providerId, route] of Object.entries(routes.extra ?? {})) {
-    config = withProviderRoute(config, providerId, route)
-  }
-  await writeOpencodeConfig(path, config)
+  const extraIds = Object.keys(routes.extra ?? {})
+  for (const id of extraIds) config = withProviderRoute(config, id, routes.extra![id])
+
+  // Apply only the paths this tool actually owns as targeted JSONC edits onto
+  // the ORIGINAL text, via the same `updateJsonc` primitive
+  // `writeViaHeadroomProfile` (core) uses — rather than re-serializing the
+  // whole document, which previously discarded every comment and any
+  // formatting the user had anywhere in the file, not just in the touched
+  // provider entries (see PR #1 review).
+  const edits: JsonEdit[] = [
+    { path: ["plugin"], value: config.plugin },
+    { path: ["provider", "openai"], value: config.provider!.openai },
+    ...extraIds.map((id): JsonEdit => ({ path: ["provider", id], value: config.provider![id] })),
+  ]
+  const newText = updateJsonc(rawBefore, edits)
+  await writeFile(path, newText.endsWith("\n") ? newText : `${newText}\n`, "utf8")
   return config
 }

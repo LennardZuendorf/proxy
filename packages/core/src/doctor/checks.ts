@@ -1,4 +1,5 @@
 import type { DoctorCheckResult } from "../types.js"
+import { parseActiveFromListPayload } from "../meridian/activation.js"
 
 export type Fetcher = (url: string) => Promise<{ ok: boolean; status: number; text(): Promise<string> }>
 
@@ -23,68 +24,25 @@ const SPLIT_BRAIN_HINT =
   "a second Meridian instance may be running " +
   "(see docs/superpowers/specs/2026-08-29-opencode-token-saving-stack-design.md §4.1)"
 
-interface ProfileEntry {
-  id?: string
-  isActive?: boolean
-  active?: boolean
-}
-
-interface ActiveResolution {
-  present: boolean
-  active: boolean
-  activeId?: string
-}
-
 /**
- * Work out, from Meridian's /profiles/list payload, whether `expectedProfileId`
- * is not merely *listed* but actually *active*. Two real signals exist:
- *
- *  - a top-level `activeProfile` field on an object-shaped response, or
- *  - a per-profile `isActive` / `active` boolean on an array-shaped one.
- *
- * When an array carries no explicit active marker at all, Meridian's own
- * fallback applies: the first profile in the list wins. So index 0 matching the
- * expected id is treated as active — that is the realistic default shape.
+ * Harness-specific remediation text to append to this check's failure
+ * messages. `core` knows nothing about any particular harness (OpenCode,
+ * a future bare-Claude-Code hook, ...) — the caller supplies its own hints so
+ * that knowledge lives with the harness hook that actually knows the fix,
+ * not hardcoded here (see PR #1 review).
  */
-export function resolveActiveProfile(payload: unknown, expectedProfileId: string): ActiveResolution {
-  const entriesOf = (value: unknown): ProfileEntry[] =>
-    Array.isArray(value) ? (value.filter((e) => e !== null && typeof e === "object") as ProfileEntry[]) : []
-
-  let entries: ProfileEntry[] = []
-  let declaredActiveId: string | undefined
-
-  if (Array.isArray(payload)) {
-    entries = entriesOf(payload)
-  } else if (payload !== null && typeof payload === "object") {
-    const obj = payload as { activeProfile?: unknown; profiles?: unknown }
-    entries = entriesOf(obj.profiles)
-    const declared = obj.activeProfile
-    if (typeof declared === "string") declaredActiveId = declared
-    else if (declared !== null && typeof declared === "object" && typeof (declared as ProfileEntry).id === "string") {
-      declaredActiveId = (declared as ProfileEntry).id
-    }
-  }
-
-  const present = declaredActiveId === expectedProfileId || entries.some((e) => e.id === expectedProfileId)
-
-  if (declaredActiveId !== undefined) {
-    return { present, active: declaredActiveId === expectedProfileId, activeId: declaredActiveId }
-  }
-
-  const explicitlyActive = entries.find((e) => e.isActive === true || e.active === true)
-  if (explicitlyActive) {
-    return { present, active: explicitlyActive.id === expectedProfileId, activeId: explicitlyActive.id }
-  }
-
-  // No explicit marker anywhere: Meridian falls back to list order.
-  const first = entries[0]
-  return { present, active: first?.id === expectedProfileId, activeId: first?.id }
+export interface MeridianProfileRemediation {
+  /** Appended when the profile is listed but not active. */
+  inactive?: string
+  /** Appended when Meridian couldn't be reached at all. */
+  unreachable?: string
 }
 
 export async function checkMeridianProfileActive(
   meridianBaseUrl: string,
   expectedProfileId: string,
   fetchFn: Fetcher = defaultFetch,
+  remediation?: MeridianProfileRemediation,
 ): Promise<DoctorCheckResult> {
   const url = `${meridianBaseUrl}/profiles/list`
   try {
@@ -98,37 +56,31 @@ export async function checkMeridianProfileActive(
     try {
       payload = JSON.parse(body)
     } catch {
-      // Defensive fallback: if Meridian's response is not JSON at all (a shape
-      // we have no live access to verify), degrade to the old substring check
-      // rather than reporting a false failure. This path cannot distinguish
-      // "listed" from "active", so it deliberately says only "present".
-      if (body.includes(expectedProfileId)) {
-        return {
-          name: CHECK_NAME,
-          ok: true,
-          message: `profile "${expectedProfileId}" present at ${meridianBaseUrl} (unparseable /profiles/list body — could not confirm it is active)`,
-        }
-      }
+      // An unparseable response can't be distinguished from "listed and
+      // active" — reporting ok:true here previously (a substring match on the
+      // raw body) could hide exactly the silent-bypass case this check
+      // exists to catch. Fail closed instead.
       return {
         name: CHECK_NAME,
         ok: false,
-        message: `profile "${expectedProfileId}" not found at ${meridianBaseUrl} — ${SPLIT_BRAIN_HINT}`,
+        message: `meridian's /profiles/list response at ${meridianBaseUrl} was not valid JSON — cannot confirm "${expectedProfileId}" is active`,
       }
     }
 
-    const { present, active, activeId } = resolveActiveProfile(payload, expectedProfileId)
+    const { present, active, activeId } = parseActiveFromListPayload(payload, expectedProfileId)
 
     if (active) {
       return { name: CHECK_NAME, ok: true, message: `profile "${expectedProfileId}" is active at ${meridianBaseUrl}` }
     }
     if (present) {
+      const hint = remediation?.inactive ? ` ${remediation.inactive}` : ""
       return {
         name: CHECK_NAME,
         ok: false,
         message:
           `profile "${expectedProfileId}" exists but is not the active profile ` +
           `(active: ${activeId === undefined ? "unknown" : `"${activeId}"`}) at ${meridianBaseUrl} — ` +
-          `the Claude leg is bypassing Headroom. Re-run "token-stack up", or select it in Meridian.`,
+          `the Claude leg is bypassing Headroom.${hint}`,
       }
     }
     return {
@@ -137,10 +89,11 @@ export async function checkMeridianProfileActive(
       message: `profile "${expectedProfileId}" not found at ${meridianBaseUrl} — ${SPLIT_BRAIN_HINT}`,
     }
   } catch (error) {
+    const hint = remediation?.unreachable ? ` ${remediation.unreachable}` : ""
     return {
       name: CHECK_NAME,
       ok: false,
-      message: `meridian unreachable at ${meridianBaseUrl}: ${(error as Error).message} — is opencode-with-claude running?`,
+      message: `meridian unreachable at ${meridianBaseUrl}: ${(error as Error).message}${hint}`,
     }
   }
 }

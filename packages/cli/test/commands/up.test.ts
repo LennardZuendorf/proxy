@@ -175,6 +175,32 @@ describe("runUp", () => {
       expect(lines.some((line) => line.includes("serving on http://127.0.0.1:8787"))).toBe(true)
     })
 
+    it("throws immediately if the spawned headroom process exits before ever answering health", async () => {
+      const spawnFn = () => ({ pid: 999_999_999, unref: () => {} }) // guaranteed not to be a real, alive pid
+      const lines: string[] = []
+
+      let thrown: Error | undefined
+      try {
+        await runUp({
+          cwd,
+          meridianProfilesPath,
+          stateDir,
+          log: (line) => lines.push(line),
+          fetchFn: unhealthyFetch,
+          activateFn: meridianDown,
+          delayFn: noDelay,
+          spawnFn,
+        })
+      } catch (error) {
+        thrown = error as Error
+      }
+
+      expect(thrown).toBeDefined()
+      expect(thrown!.message).toContain("exited before answering")
+      expect(thrown!.message).toContain("999999999")
+      expect(lines.some((line) => line.includes("headroom proxy started"))).toBe(false)
+    })
+
     it("throws instead of reporting success when headroom never serves", async () => {
       const lines: string[] = []
 
@@ -198,6 +224,69 @@ describe("runUp", () => {
       // ...and it points at the log file rather than leaving no trace.
       expect(thrown!.message).toContain(join(stateDir, "headroom.log"))
       expect(lines.some((line) => line.includes("headroom proxy started"))).toBe(false)
+    })
+  })
+
+  describe("re-running while a previous headroom is still up", () => {
+    it("does not throw, skips spawning a second process, and still activates the profile", async () => {
+      await runUp({
+        cwd,
+        meridianProfilesPath,
+        stateDir,
+        log: () => {},
+        fetchFn: healthyFetch,
+        activateFn: meridianDown,
+        delayFn: noDelay,
+      })
+      const firstPid = Number.parseInt(await readFile(join(stateDir, "headroom.pid"), "utf8"), 10)
+
+      const lines: string[] = []
+      await expect(
+        runUp({
+          cwd,
+          meridianProfilesPath,
+          stateDir,
+          log: (line) => lines.push(line),
+          fetchFn: healthyFetch,
+          activateFn: meridianDown,
+          delayFn: noDelay,
+        }),
+      ).resolves.toBeUndefined()
+
+      const pidAfter = Number.parseInt(await readFile(join(stateDir, "headroom.pid"), "utf8"), 10)
+      expect(pidAfter).toBe(firstPid) // unchanged — no second process was spawned
+      expect(lines.some((line) => line.includes("already running") && line.includes("healthy"))).toBe(true)
+      expect(lines.some((line) => line.includes("meridian is not running yet"))).toBe(true)
+    })
+
+    it("throws a message pointing at \"token-stack down\" when the recorded process is alive but unhealthy", async () => {
+      await runUp({
+        cwd,
+        meridianProfilesPath,
+        stateDir,
+        log: () => {},
+        fetchFn: healthyFetch,
+        activateFn: meridianDown,
+        delayFn: noDelay,
+      })
+
+      let thrown: Error | undefined
+      try {
+        await runUp({
+          cwd,
+          meridianProfilesPath,
+          stateDir,
+          log: () => {},
+          fetchFn: unhealthyFetch,
+          activateFn: meridianDown,
+          delayFn: noDelay,
+        })
+      } catch (error) {
+        thrown = error as Error
+      }
+
+      expect(thrown).toBeDefined()
+      expect(thrown!.message).toContain("token-stack down")
     })
   })
 })
