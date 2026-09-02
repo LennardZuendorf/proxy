@@ -1,0 +1,149 @@
+# Troubleshooting
+
+Start with `proxy doctor`. It runs every check described below and prints a
+pass/fail line for each. If doctor is clean and something still looks wrong,
+check the Headroom log next.
+
+> **Verification status.** The checks below are accurate to the current code
+> (`packages/core/src/doctor/checks.ts`, `packages/hook-opencode/src/detect.ts`).
+> A full manual run of this stack — real Headroom, real Meridian, real OpenCode,
+> a live Claude Max session — has not been performed against this code yet.
+> Treat behavior described here as "this is what the code does," not "this has
+> been confirmed working end to end."
+
+## Finding the log
+
+Headroom's own stdout/stderr is redirected to a log file at start time (it is
+not printed to your terminal, since `proxy up` detaches the process):
+
+```
+<state dir>/headroom.log
+```
+
+The state directory is `$XDG_STATE_HOME/proxy` if `XDG_STATE_HOME` is set in
+your environment, otherwise `~/.local/state/proxy`
+(`packages/core/src/state/paths.ts`). The same directory also holds
+`headroom.pid`, the pidfile `proxy up`/`proxy down` use to track the running
+process.
+
+If `proxy up` reports Headroom failed to start, or `proxy doctor`'s
+`headroom-health` check fails, read the tail of `headroom.log` first — a
+startup crash (missing `headroom` binary, a bad `HEADROOM_PORT`, a Python
+dependency problem) shows up there even though the CLI itself only sees "no
+pid assigned" or a failed `/health` request.
+
+## What `proxy doctor` checks
+
+Doctor runs four checks today: one harness-agnostic (Headroom's own health)
+and three specific to the OpenCode hook (config presence, Meridian profile
+activation, Meridian version). A future harness hook would bring its own
+checks alongside these, not replace them.
+
+### `headroom-health`
+
+Sends `GET /health` to the local Headroom instance
+(`http://127.0.0.1:8787/health` by default) and reports the HTTP status.
+
+- **Fails with "unreachable"**: Headroom isn't running, or is listening on a
+  different port than `proxy` expects. Check `headroom.log` for a crash, and
+  confirm nothing else is bound to the configured port.
+- **Fails with a non-2xx status**: Headroom is up but unhealthy — check
+  `headroom.log` for the specific error; this is Headroom's own health
+  response, not something `proxy` can diagnose further.
+
+### `opencode-config`
+
+Looks for `opencode.json` in the current working directory.
+
+- **Fails**: no `opencode.json` was found. Run `proxy up` from your OpenCode
+  project directory — `proxy up` is what writes this file's `openai`
+  provider block, and doctor is confirming that write actually landed
+  somewhere OpenCode will read it from.
+
+### `meridian-profile`
+
+Calls Meridian's own `/profiles/list` endpoint and confirms the
+`via-headroom` profile (the one `proxy` writes into `profiles.json`) is not
+just present but the *active* profile.
+
+- **Fails with "unreachable"**: Meridian isn't running. Since `hook-opencode`
+  deliberately does not manage Meridian's process (see
+  `docs/architecture.md`, "Meridian process ownership is a hook decision"),
+  this almost always means `opencode-with-claude` — the plugin that owns
+  Meridian's lifecycle for OpenCode — isn't active. Confirm the plugin is
+  installed and enabled in `opencode.json`.
+- **Fails with "not found"**: `profiles.json` doesn't have a `via-headroom`
+  entry at all, or Meridian isn't reading the file `proxy` wrote to. The
+  doctor message points at spec §4.1 here on purpose: the most likely cause
+  is a **second Meridian instance** — `opencode-with-claude`'s own Meridian
+  manager fell back to a random port (because something else was already
+  bound to `:3456`) and spawned an instance that never saw the profile
+  `proxy` wrote. Note that today's check infers this from the profile being
+  missing; it does not independently probe for a second listener on the
+  port, so treat the split-brain read as the *likely* explanation, not a
+  confirmed one — check `ps` / `lsof` for a second `meridian` process if you
+  need to be sure.
+- **Fails with "exists but is not active"**: the profile is there, but
+  something else is selected in Meridian right now — the Claude leg is
+  reaching Anthropic directly, bypassing Headroom, with no compression
+  applied and no error to signal it. Re-run `proxy up`, or select
+  `via-headroom` in Meridian yourself.
+
+### `meridian-version`
+
+Resolves the installed `@rynfar/meridian` package (walking up from a local
+`require.resolve`, then falling back to `npm root -g` and the paths
+`opencode-with-claude` installs it under) and compares its version against
+`1.62.6`.
+
+- **Fails with "could not resolve"**: `@rynfar/meridian` couldn't be found at
+  all — `opencode-with-claude` is probably not installed.
+- **Fails with a version below `1.62.6`**: see the next section — this is the
+  check that exists specifically to catch an unpatched Meridian before it
+  causes intermittent, hard-to-reproduce failures on the Claude leg. Run
+  `npm install -g opencode-with-claude@latest` and re-check.
+
+## The Meridian `session_turn_conflict` bug class
+
+**Symptom**: intermittent tool-call failures and multi-second stalls, on the
+Claude leg specifically (OpenAI/OpenRouter/compat legs don't go through
+Meridian and are unaffected). A real turn can wait several seconds and then
+come back as an HTTP 400 with body `session_turn_conflict`.
+
+**Root cause**: OpenCode runs its own internal one-shot agents — `title`,
+`summary`, `compaction` — under the *same session id* as the user's real
+conversation. Meridian serializes turns behind a per-session lease. Before
+the fix, both the internal agent's turn and the user's real turn shared one
+lease and one lineage: whichever one wins the race commits its own
+single-message lineage, and the other is then evaluated against that
+lineage and rejected as `unrelated-history` — which is what surfaces as
+`session_turn_conflict`. It's a race, so it's intermittent by nature: it
+depends on whether a title/summary agent happens to fire around the same
+time as your real turn.
+
+**The fix**: landed upstream in `@rynfar/meridian`, scoping the session key
+by the `x-opencode-agent-mode` header — a header only the
+`opencode-with-claude` plugin sends, distinguishing OpenCode's internal
+agents from the user's real conversation even though both carry the same
+session id. `1.62.6` is the first version with the fix
+(`packages/hook-opencode/src/detect.ts`, `MIN_SAFE_MERIDIAN_VERSION`).
+
+**Why doctor pins the version rather than just documenting it**: this is one
+instance of a recurring bug class in Meridian's passthrough tool-call
+plumbing, not a one-off. It's also the kind of failure that's easy to
+misdiagnose as flaky infrastructure, a slow model, or a OpenCode bug, because
+nothing about the symptom (an occasional slow or failing turn) points at
+Meridian specifically. The `meridian-version` check exists so `proxy doctor`
+can rule this class of failure in or out with one deterministic check,
+instead of you finding it by reading Meridian's changelog after the fact.
+If you're hitting intermittent tool-call failures on the Claude leg and
+haven't run `proxy doctor` yet, run it first — it's a much faster path to
+an answer than reproducing the race by hand.
+
+If doctor reports `meridian-version` failing, upgrading
+`opencode-with-claude` (which pulls in the fixed `@rynfar/meridian`) and
+restarting the OpenCode session resolves it. If doctor passes this check and
+you're still seeing the symptom, it's worth filing upstream — the design
+notes this as an actively maintained but recurring bug class in Meridian, not
+one this project can patch around (`proxy` deliberately does not fork or
+patch either tool it wraps).
