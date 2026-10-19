@@ -1,9 +1,35 @@
-import { describe, expect, it } from "vitest"
-import { checkHeadroomHealth, checkMeridianProfileActive, type Fetcher } from "../../src/doctor/checks.js"
+import { afterEach, describe, expect, it } from "vitest"
+import { checkHeadroomBinary, checkHeadroomHealth, checkMeridianProfileActive, type Fetcher } from "../../src/doctor/checks.js"
+import { chmod } from "node:fs/promises"
+import { mkdtemp, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 
 function fakeFetcher(response: { ok: boolean; status: number; body: string }): Fetcher {
   return async () => ({ ok: response.ok, status: response.status, text: async () => response.body })
 }
+
+describe("checkHeadroomBinary", () => {
+  let directory: string | undefined
+  afterEach(async () => {
+    if (directory) await rm(directory, { recursive: true, force: true })
+    directory = undefined
+  })
+
+  it("reports the resolved executable path", async () => {
+    directory = await mkdtemp(join(tmpdir(), "proxy-headroom-bin-"))
+    const binary = join(directory, "headroom")
+    await writeFile(binary, "#!/bin/sh\nexit 0\n", "utf8")
+    await chmod(binary, 0o755)
+    const result = await checkHeadroomBinary({ PATH: directory })
+    expect(result).toEqual({ name: "headroom-binary", ok: true, message: `headroom found at ${binary}` })
+  })
+
+  it("reports when the executable is absent", async () => {
+    const result = await checkHeadroomBinary({ PATH: "" })
+    expect(result).toEqual({ name: "headroom-binary", ok: false, message: "headroom not found on PATH — install headroom-ai" })
+  })
+})
 
 describe("checkHeadroomHealth", () => {
   it("is ok when /health responds successfully", async () => {
