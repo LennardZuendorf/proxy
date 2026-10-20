@@ -18,8 +18,9 @@ lifecycle, config generation, and health diagnostics across both.
 
 ## Prerequisites
 
-- `headroom` on `PATH` (a Python tool; install with `pipx install headroom` or `pip
-  install headroom`)
+- `headroom` on `PATH` (provided by the context-compression package; install with
+  `pipx install headroom-ai`, `uv tool install headroom-ai`, or
+  `pip install headroom-ai`)
 - `npm install -g opencode-with-claude` — the OpenCode plugin that owns Meridian's
   process lifecycle (spawns it, health-checks it, kills it on exit)
 - [OpenCode](https://opencode.ai) itself installed
@@ -36,6 +37,18 @@ npm link --workspace packages/cli
 ```
 
 This links the `proxy` command globally.
+
+## Development
+
+```bash
+npm ci
+npm run typecheck   # tsc over the three packages, then a no-emit pass over src + tests
+npm test            # vitest — 18 files, 125 tests
+```
+
+CI (`.github/workflows/ci.yml`) runs those gates on Node 20 and 22 for every PR and for
+pushes to `main`. The test files are part of the typecheck program: vitest transpiles
+without typechecking, so without that second pass nothing would verify them.
 
 ## Quickstart
 
@@ -102,7 +115,6 @@ deliberately brief.
   `/profiles/list` and `/profiles/active` handling in this codebase was written by
   reading Meridian's source, not by exercising a live Meridian server. It may not match
   actual runtime behavior.
-- **No CI is configured in this repo.**
 - **Never run end to end.** As noted above, the full stack (Headroom + Meridian +
   OpenCode + a live Claude Max session) has not actually been run together against this
   code.

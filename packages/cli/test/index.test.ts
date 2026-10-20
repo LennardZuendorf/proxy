@@ -22,7 +22,7 @@ describe("dispatch", () => {
       cwd: "/tmp",
       stateDir: "/tmp/state",
       meridianProfilesPath: "/tmp/profiles.json",
-      // @ts-expect-error test-only override, see Step 3 for the real signature
+      // test-only override of the doctor check set; real signature lives in src/index.ts
       checksOverride: [async () => ({ name: "fake", ok: true, message: "fine" })],
     })
     expect(code).toBe(0)
