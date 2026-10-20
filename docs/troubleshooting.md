@@ -26,18 +26,21 @@ your environment, otherwise `~/.local/state/proxy`
 `headroom.pid`, the pidfile `proxy up`/`proxy down` use to track the running
 process.
 
-If `proxy up` reports Headroom failed to start, or `proxy doctor`'s
-`headroom-health` check fails, read the tail of `headroom.log` first — a
-startup crash (missing `headroom` binary, a bad `HEADROOM_PORT`, a Python
-dependency problem) shows up there even though the CLI itself only sees "no
-pid assigned" or a failed `/health` request.
+If `proxy up` reports that it could not spawn `headroom`, the message includes
+the `headroom.log` path. A missing executable is reported directly and does
+not write anything to that log. Install the context-compression package with
+`pipx install headroom-ai`, `uv tool install headroom-ai`, or
+`pip install headroom-ai`; it provides the
+`headroom` command. For Python startup errors after the executable starts,
+read the tail of `headroom.log`. `proxy doctor` also checks that `headroom` is
+present on `PATH` and that its health endpoint responds.
 
 ## What `proxy doctor` checks
 
-Doctor runs four checks today: one harness-agnostic (Headroom's own health)
-and three specific to the OpenCode hook (config presence, Meridian profile
-activation, Meridian version). A future harness hook would bring its own
-checks alongside these, not replace them.
+Doctor runs five checks today: two harness-agnostic checks (Headroom's binary
+and health) and three specific to the OpenCode hook (config routing, Meridian
+profile activation, Meridian version). A future harness hook would bring its
+own checks alongside these, not replace them.
 
 ### `headroom-health`
 
@@ -53,12 +56,19 @@ Sends `GET /health` to the local Headroom instance
 
 ### `opencode-config`
 
-Looks for `opencode.json` in the current working directory.
+Checks that `opencode.json` in the current working directory routes
+`provider.openai.options.baseURL` to `http://127.0.0.1:8787/v1` and includes
+`opencode-with-claude` in `plugin[]`.
 
-- **Fails**: no `opencode.json` was found. Run `proxy up` from your OpenCode
+- **Fails**: the file is missing or either owned setting is wrong. Run `proxy up` from your OpenCode
   project directory — `proxy up` is what writes this file's `openai`
-  provider block, and doctor is confirming that write actually landed
-  somewhere OpenCode will read it from.
+  provider block and required plugin entry, and doctor confirms those values.
+
+### `headroom-binary`
+
+Checks whether an executable named `headroom` is available on `PATH` and
+reports its resolved path. Install it with `pipx install headroom-ai`,
+`uv tool install headroom-ai`, or `pip install headroom-ai` if it is missing.
 
 ### `meridian-profile`
 

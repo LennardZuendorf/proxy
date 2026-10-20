@@ -6,6 +6,8 @@ import { join } from "node:path"
 export interface SpawnedProcessHandle {
   pid?: number
   unref(): void
+  once?(event: "error", listener: (error: NodeJS.ErrnoException) => void): this
+  once?(event: "spawn", listener: () => void): this
 }
 
 export interface SpawnerOptions {
@@ -78,9 +80,11 @@ export async function startHeadroom(options: HeadroomProcessOptions): Promise<{ 
       stdio: ["ignore", logFd, logFd],
       logFile,
     })
-    if (child.pid === undefined) {
-      throw new Error(`failed to spawn headroom: no pid assigned (see ${logFile})`)
-    }
+    if (child.pid === undefined && child.once) await new Promise<void>((resolve, reject) => {
+      child.once!("error", (error) => reject(new Error(`failed to spawn headroom: ${error.message} (see ${logFile})`)))
+      child.once!("spawn", resolve)
+    })
+    if (child.pid === undefined) throw new Error(`failed to spawn headroom: no pid assigned (see ${logFile})`)
     child.unref()
     await writeFile(pidFilePath(stateDir), String(child.pid), "utf8")
     return { pid: child.pid, logFile }

@@ -30,7 +30,7 @@ export interface OpencodeConfig {
   [key: string]: unknown
 }
 
-const REQUIRED_PLUGIN = "opencode-with-claude"
+export const REQUIRED_PLUGIN = "opencode-with-claude"
 
 /**
  * OpenCode itself reads `opencode.json` as JSONC — `//` comments and trailing

@@ -1,9 +1,26 @@
 import type { DoctorCheckResult } from "../types.js"
 import { parseActiveFromListPayload } from "../meridian/activation.js"
+import { access } from "node:fs/promises"
+import { constants } from "node:fs"
+import { delimiter, join } from "node:path"
 
 export type Fetcher = (url: string) => Promise<{ ok: boolean; status: number; text(): Promise<string> }>
 
 const defaultFetch: Fetcher = (url) => fetch(url)
+
+export async function checkHeadroomBinary(env: NodeJS.ProcessEnv = process.env): Promise<DoctorCheckResult> {
+  for (const directory of (env.PATH ?? "").split(delimiter)) {
+    if (!directory) continue
+    const candidate = join(directory, "headroom")
+    try {
+      await access(candidate, constants.X_OK)
+      return { name: "headroom-binary", ok: true, message: `headroom found at ${candidate}` }
+    } catch {
+      // Continue through PATH until an executable is found.
+    }
+  }
+  return { name: "headroom-binary", ok: false, message: "headroom not found on PATH — install headroom-ai" }
+}
 
 export async function checkHeadroomHealth(
   headroomBaseUrl: string,

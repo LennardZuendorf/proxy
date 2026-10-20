@@ -5,6 +5,8 @@ import { execFile } from "node:child_process"
 import { createRequire } from "node:module"
 import { dirname, join, parse as parsePath } from "node:path"
 import { promisify } from "node:util"
+import { REQUIRED_PLUGIN, readOpencodeConfig } from "./configure.js"
+import { buildConnectionInfo, DEFAULT_PORTS } from "@proxy/core"
 
 const execFileAsync = promisify(execFile)
 const defaultExec: Exec = (command, args) => execFileAsync(command, args)
@@ -21,15 +23,33 @@ export async function findOpencodeConfigPath(cwd: string): Promise<string | unde
 
 export async function checkOpencodeConfigFound(cwd: string): Promise<DoctorCheckResult> {
   const path = await findOpencodeConfigPath(cwd)
-  return path
-    ? { name: "opencode-config", ok: true, message: `found ${path}` }
-    : {
-        name: "opencode-config",
-        ok: false,
-        message: `no opencode.json found in ${cwd} — run "proxy up" from your OpenCode project directory`,
-      }
+  if (!path) {
+    return {
+      name: "opencode-config",
+      ok: false,
+      message: `no opencode.json found in ${cwd} — run "proxy up" from your OpenCode project directory`,
+    }
+  }
+  let config
+  try {
+    config = await readOpencodeConfig(path)
+  } catch (error) {
+    return { name: "opencode-config", ok: false, message: `could not read ${path}: ${(error as Error).message}` }
+  }
+  const expectedBaseUrl = buildConnectionInfo(DEFAULT_PORTS).openai.baseUrl
+  const actualBaseUrl = config.provider?.openai?.options?.baseURL
+  if (actualBaseUrl !== expectedBaseUrl) {
+    return {
+      name: "opencode-config",
+      ok: false,
+      message: `provider.openai.options.baseURL is ${String(actualBaseUrl)}; expected ${expectedBaseUrl}`,
+    }
+  }
+  if (!config.plugin?.includes(REQUIRED_PLUGIN)) {
+    return { name: "opencode-config", ok: false, message: `plugin[] is missing ${REQUIRED_PLUGIN}` }
+  }
+  return { name: "opencode-config", ok: true, message: `found correctly routed ${path}` }
 }
-
 // Fixed in @rynfar/meridian 1.62.6 (rynfar/meridian#848): OpenCode's internal
 // title/summary/compaction agents share the user's session id, and before this
 // fix they shared one turn lease too, causing HTTP 400 session_turn_conflict
