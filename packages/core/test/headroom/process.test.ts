@@ -34,6 +34,26 @@ describe("headroom process lifecycle", () => {
     expect(await readPid(stateDir)).toBe(4242)
   })
 
+  it("reports an ENOENT spawn error with the binary and log path", async () => {
+    const spawnFn = () => {
+      const listeners: Record<string, (...args: never[]) => void> = {}
+      const handle: SpawnedProcessHandle = {
+        pid: undefined,
+        unref: () => {},
+        once(event, listener) {
+          listeners[event] = listener as (...args: never[]) => void
+          return this
+        },
+      }
+      queueMicrotask(() => listeners.error?.(Object.assign(new Error("spawn headroom ENOENT"), { code: "ENOENT" }) as never))
+      return handle
+    }
+
+    await expect(startHeadroom({ stateDir, env: {}, spawnFn })).rejects.toThrow(
+      `failed to spawn headroom: spawn headroom ENOENT (see ${join(stateDir, "headroom.log")})`,
+    )
+  })
+
   it("redirects the child's stdout/stderr into <stateDir>/headroom.log instead of discarding them", async () => {
     let seen: SpawnerOptions | undefined
     const spawnFn = (_command: string, _args: string[], options: SpawnerOptions) => {

@@ -36,10 +36,31 @@ describe("findOpencodeConfigPath / checkOpencodeConfigFound", () => {
     expect(await findOpencodeConfigPath(dir)).toBeUndefined()
   })
 
-  it("checkOpencodeConfigFound is ok when opencode.json exists", async () => {
-    await writeFile(join(dir, "opencode.json"), "{}", "utf8")
+  it("checkOpencodeConfigFound passes for the owned route and plugin", async () => {
+    await writeFile(join(dir, "opencode.json"), JSON.stringify({
+      plugin: ["opencode-with-claude"],
+      provider: { openai: { options: { baseURL: "http://127.0.0.1:8787/v1" } } },
+    }), "utf8")
     const result = await checkOpencodeConfigFound(dir)
     expect(result.ok).toBe(true)
+  })
+
+  it("reports an incorrect OpenAI baseURL", async () => {
+    await writeFile(join(dir, "opencode.json"), JSON.stringify({
+      plugin: ["opencode-with-claude"], provider: { openai: { options: { baseURL: "https://example.com/v1" } } },
+    }), "utf8")
+    const result = await checkOpencodeConfigFound(dir)
+    expect(result.ok).toBe(false)
+    expect(result.message).toContain("provider.openai.options.baseURL")
+  })
+
+  it("reports a missing opencode-with-claude plugin", async () => {
+    await writeFile(join(dir, "opencode.json"), JSON.stringify({
+      plugin: [], provider: { openai: { options: { baseURL: "http://127.0.0.1:8787/v1" } } },
+    }), "utf8")
+    const result = await checkOpencodeConfigFound(dir)
+    expect(result.ok).toBe(false)
+    expect(result.message).toContain("opencode-with-claude")
   })
 
   it("checkOpencodeConfigFound fails with guidance when it doesn't exist", async () => {
@@ -48,7 +69,6 @@ describe("findOpencodeConfigPath / checkOpencodeConfigFound", () => {
     expect(result.message).toContain("opencode.json")
   })
 })
-
 describe("compareVersions", () => {
   it("orders semver-shaped triples numerically", () => {
     expect(compareVersions("1.62.7", "1.62.6")).toBe(1)
