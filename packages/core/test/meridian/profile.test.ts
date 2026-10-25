@@ -6,6 +6,7 @@ import {
   activateViaHeadroomProfile,
   buildViaHeadroomProfile,
   mergeProfileFirst,
+  readProfiles,
   VIA_HEADROOM_PROFILE_ID,
   writeViaHeadroomProfile,
   type ProfileActivator,
@@ -139,5 +140,66 @@ describe("writeViaHeadroomProfile", () => {
     await writeViaHeadroomProfile(path, "http://127.0.0.1:8787")
     const written = JSON.parse(await readFile(path, "utf8"))
     expect(written.map((p: { id: string }) => p.id)).toEqual(["via-headroom", "personal"])
+  })
+
+  it("refuses to replace an object-shaped profiles.json, leaving every byte intact", async () => {
+    const before = `{\n  "profiles": [{ "id": "personal", "type": "claude-max" }]\n}\n`
+    await writeFile(path, before, "utf8")
+
+    await expect(writeViaHeadroomProfile(path, "http://127.0.0.1:8787")).rejects.toThrow(/must be a JSON array/)
+
+    // The whole point: every user profile survives, because nothing was written.
+    expect(await readFile(path, "utf8")).toBe(before)
+  })
+
+  it("refuses to replace an unparseable profiles.json, leaving every byte intact", async () => {
+    const before = `[{"id": "personal"},\n]\n`
+    await writeFile(path, before, "utf8")
+
+    await expect(writeViaHeadroomProfile(path, "http://127.0.0.1:8787")).rejects.toThrow(/could not parse/)
+    await expect(writeViaHeadroomProfile(path, "http://127.0.0.1:8787")).rejects.toThrow(path)
+
+    expect(await readFile(path, "utf8")).toBe(before)
+  })
+})
+
+describe("readProfiles", () => {
+  let dir: string
+  let path: string
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), "proxy-meridian-read-"))
+    path = join(dir, "profiles.json")
+  })
+
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true })
+  })
+
+  it("returns an empty list when the file does not exist yet", async () => {
+    expect(await readProfiles(path)).toEqual([])
+  })
+
+  it("rejects an object-shaped file with an actionable error instead of returning []", async () => {
+    await writeFile(path, `{\n  "profiles": [{ "id": "personal" }]\n}\n`, "utf8")
+
+    // Returning [] here is what made the writer replace every profile with a
+    // single entry without a word (issue #3).
+    await expect(readProfiles(path)).rejects.toThrow(/must be a JSON array/)
+    await expect(readProfiles(path)).rejects.toThrow(path)
+    await expect(readProfiles(path)).rejects.toThrow(/proxy will not modify/i)
+  })
+
+  it("rejects a malformed file with the parse detail and the path, not a raw SyntaxError", async () => {
+    await writeFile(path, `[{"id": "personal"},]\n`, "utf8")
+
+    const error = await readProfiles(path).then(
+      () => undefined,
+      (caught: Error) => caught,
+    )
+    expect(error).toBeDefined()
+    expect(error!.message).toContain("could not parse")
+    expect(error!.message).toContain(path)
+    expect(error!.message).toMatch(/must be a JSON array/)
   })
 })

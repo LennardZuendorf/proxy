@@ -1,8 +1,38 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { runDown } from "../../src/commands/down.js"
+
+/**
+ * `down` must read profiles.json BEFORE stopping headroom (issue #3). The only
+ * externally observable trace of that ordering is the pidfile, which
+ * `stopHeadroom` deletes — so the read records whether it was still there when
+ * it ran. Delegates to the real implementation, so every other test in this
+ * file behaves exactly as before.
+ */
+const readObservation = vi.hoisted(() => ({ stateDir: "", pidfilePresentAtRead: undefined as boolean | undefined }))
+
+vi.mock("@proxy/core", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@proxy/core")>()
+  return {
+    ...actual,
+    readProfiles: async (path: string) => {
+      // Dynamic imports: this factory runs during module loading, before the
+      // file's own static imports are guaranteed to be initialized.
+      const { readFile: read } = await import("node:fs/promises")
+      const { join: joinPath } = await import("node:path")
+      readObservation.pidfilePresentAtRead = await read(
+        joinPath(readObservation.stateDir, "headroom.pid"),
+        "utf8",
+      ).then(
+        () => true,
+        () => false,
+      )
+      return actual.readProfiles(path)
+    },
+  }
+})
 
 describe("runDown", () => {
   let stateDir: string
@@ -15,6 +45,8 @@ describe("runDown", () => {
     // Deliberately not created: readProfiles treats a missing file as "no
     // profiles", which is the common case in tests that don't care about it.
     meridianProfilesPath = join(await mkdtemp(join(tmpdir(), "proxy-down-meridian-")), "profiles.json")
+    readObservation.stateDir = stateDir
+    readObservation.pidfilePresentAtRead = undefined
   })
 
   afterEach(async () => {
@@ -109,5 +141,62 @@ describe("runDown", () => {
     await runDown({ stateDir, cwd, meridianProfilesPath, log: (line) => lines.push(line) })
 
     expect(lines.some((line) => line.toLowerCase().includes("meridian"))).toBe(false)
+  })
+
+  describe("read-before-stop ordering and read failures", () => {
+    it("reads profiles before stopping headroom", async () => {
+      await writeFile(join(stateDir, "headroom.pid"), String(process.pid), "utf8")
+      const originalKill = process.kill.bind(process)
+      process.kill = ((pid: number, signal?: string | number) => {
+        if (pid === process.pid && (signal === "SIGTERM" || signal === "SIGKILL")) return true
+        return originalKill(pid, signal)
+      }) as typeof process.kill
+
+      try {
+        await runDown({ stateDir, cwd, meridianProfilesPath, log: () => {} })
+      } finally {
+        process.kill = originalKill
+      }
+
+      // The pidfile was still in place while profiles.json was being read,
+      // i.e. headroom had not been stopped yet.
+      expect(readObservation.pidfilePresentAtRead).toBe(true)
+    })
+
+    it("still stops headroom, and reports why, when profiles.json cannot be parsed", async () => {
+      const malformed = `[{"id": "personal"},\n]\n`
+      await writeFile(meridianProfilesPath, malformed, "utf8")
+      await writeFile(join(cwd, "opencode.json"), "{}", "utf8")
+      await writeFile(join(stateDir, "headroom.pid"), String(process.pid), "utf8")
+      const originalKill = process.kill.bind(process)
+      process.kill = ((pid: number, signal?: string | number) => {
+        if (pid === process.pid && (signal === "SIGTERM" || signal === "SIGKILL")) return true
+        return originalKill(pid, signal)
+      }) as typeof process.kill
+
+      const lines: string[] = []
+      try {
+        // A malformed advisory file must not turn `down` into a crash *after*
+        // headroom was already stopped.
+        await expect(runDown({ stateDir, cwd, meridianProfilesPath, log: (line) => lines.push(line) })).resolves.toBeUndefined()
+      } finally {
+        process.kill = originalKill
+      }
+
+      expect(lines[0]).toContain(`stopped (pid ${process.pid})`)
+      await expect(readFile(join(stateDir, "headroom.pid"), "utf8")).rejects.toThrow()
+
+      const warning = lines.find((line) => line.startsWith("warning:") && line.includes("could not read"))
+      expect(warning).toBeDefined()
+      expect(warning).toContain(meridianProfilesPath)
+      expect(warning).toContain("could not parse")
+      expect(warning).toMatch(/must be a JSON array/)
+
+      // The harness advisory note (hook onDown) still ran.
+      expect(lines.some((line) => line.startsWith("note:") && line.includes("opencode.json"))).toBe(true)
+
+      // And the file was not touched.
+      expect(await readFile(meridianProfilesPath, "utf8")).toBe(malformed)
+    })
   })
 })

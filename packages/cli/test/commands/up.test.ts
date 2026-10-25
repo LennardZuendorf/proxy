@@ -289,4 +289,116 @@ describe("runUp", () => {
       expect(thrown!.message).toContain("proxy down")
     })
   })
+
+  describe("a failed start leaves the user's config alone", () => {
+    it("leaves both config files byte-for-byte untouched when headroom never becomes healthy", async () => {
+      const profilesBefore = `${JSON.stringify([{ id: "personal", type: "claude-max" }], null, 2)}\n`
+      await writeFile(meridianProfilesPath, profilesBefore, "utf8")
+      const opencodeBefore = `{\n  // my own comments and formatting, keep them\n  "theme": "dark"\n}\n`
+      await writeFile(join(cwd, "opencode.json"), opencodeBefore, "utf8")
+
+      let thrown: Error | undefined
+      try {
+        await runUp({
+          cwd,
+          meridianProfilesPath,
+          stateDir,
+          log: () => {},
+          fetchFn: unhealthyFetch,
+          activateFn: meridianDown,
+          delayFn: noDelay,
+        })
+      } catch (error) {
+        thrown = error as Error
+      }
+
+      expect(thrown).toBeDefined()
+      expect(thrown!.message).toContain("never answered")
+      expect(await readFile(meridianProfilesPath, "utf8")).toBe(profilesBefore)
+      expect(await readFile(join(cwd, "opencode.json"), "utf8")).toBe(opencodeBefore)
+    })
+
+    it("removes the pidfile it wrote when the start fails, so the next up is not blocked", async () => {
+      await expect(
+        runUp({
+          cwd,
+          meridianProfilesPath,
+          stateDir,
+          log: () => {},
+          fetchFn: unhealthyFetch,
+          activateFn: meridianDown,
+          delayFn: noDelay,
+        }),
+      ).rejects.toThrow(/never answered/)
+
+      await expect(readFile(join(stateDir, "headroom.pid"), "utf8")).rejects.toThrow()
+
+      // The retry must not be refused with "run proxy down first".
+      await expect(
+        runUp({
+          cwd,
+          meridianProfilesPath,
+          stateDir,
+          log: () => {},
+          fetchFn: healthyFetch,
+          activateFn: meridianDown,
+          delayFn: noDelay,
+        }),
+      ).resolves.toBeUndefined()
+    })
+
+    it("does not leave profiles.json mutated when opencode.json cannot be written", async () => {
+      const profilesBefore = `${JSON.stringify([{ id: "personal", type: "claude-max" }], null, 2)}\n`
+      await writeFile(meridianProfilesPath, profilesBefore, "utf8")
+      const opencodeBefore = "{ this is not jsonc"
+      await writeFile(join(cwd, "opencode.json"), opencodeBefore, "utf8")
+
+      await expect(
+        runUp({
+          cwd,
+          meridianProfilesPath,
+          stateDir,
+          log: () => {},
+          fetchFn: healthyFetch,
+          activateFn: meridianDown,
+          delayFn: noDelay,
+        }),
+      ).rejects.toThrow(/could not parse/)
+
+      // The pair is rolled back together: the profile is not left rewritten
+      // while the harness config still points somewhere else.
+      expect(await readFile(meridianProfilesPath, "utf8")).toBe(profilesBefore)
+      expect(await readFile(join(cwd, "opencode.json"), "utf8")).toBe(opencodeBefore)
+    })
+
+    it("fails with an actionable error before touching anything when profiles.json is not a JSON array", async () => {
+      const profilesBefore = `{\n  "profiles": [{ "id": "personal", "type": "claude-max" }]\n}\n`
+      await writeFile(meridianProfilesPath, profilesBefore, "utf8")
+
+      let thrown: Error | undefined
+      try {
+        await runUp({
+          cwd,
+          meridianProfilesPath,
+          stateDir,
+          log: () => {},
+          fetchFn: healthyFetch,
+          activateFn: meridianDown,
+          delayFn: noDelay,
+        })
+      } catch (error) {
+        thrown = error as Error
+      }
+
+      expect(thrown).toBeDefined()
+      expect(thrown!.message).toContain(meridianProfilesPath)
+      expect(thrown!.message).toMatch(/must be a JSON array/)
+      expect(thrown!.message).toMatch(/proxy will not modify/i)
+      expect(await readFile(meridianProfilesPath, "utf8")).toBe(profilesBefore)
+
+      // Nothing else was touched either: no spawn, no opencode.json, no pidfile.
+      await expect(readFile(join(cwd, "opencode.json"), "utf8")).rejects.toThrow()
+      await expect(readFile(join(stateDir, "headroom.pid"), "utf8")).rejects.toThrow()
+    })
+  })
 })

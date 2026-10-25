@@ -14,19 +14,60 @@ export interface MeridianProfile {
 
 export const VIA_HEADROOM_PROFILE_ID = "via-headroom"
 
+/** Remediation tail every profiles.json read error ends with. */
+const PROFILES_EXPECTATION =
+  'Meridian\'s profiles file must be a JSON array of profile objects, e.g. [{"id": "personal", "type": "claude-max"}]'
+
+function describeJsonValue(value: unknown): string {
+  if (value === null) return "null"
+  if (Array.isArray(value)) return "an array"
+  if (typeof value === "object") return "an object"
+  return `a ${typeof value}`
+}
+
 export function buildViaHeadroomProfile(headroomBaseUrl: string): MeridianProfile {
   return { id: VIA_HEADROOM_PROFILE_ID, type: "api", baseUrl: headroomBaseUrl }
 }
 
+/**
+ * Read Meridian's profiles.json.
+ *
+ * Anything that is not a JSON array of profiles used to come back as `[]`, and
+ * the writer then replaced the file with a single `via-headroom` entry —
+ * silently discarding every profile the user had. A malformed file threw a raw
+ * `JSON.parse` SyntaxError instead. Both cases now throw an explicit,
+ * actionable error that carries the path and does NOT mean "empty": callers
+ * (the writer, `proxy up`, `proxy down`) must never treat it as an empty list,
+ * so the file is left byte-for-byte as it was. Only a missing file is "no
+ * profiles yet".
+ */
 export async function readProfiles(path: string): Promise<MeridianProfile[]> {
+  let raw: string
   try {
-    const raw = await readFile(path, "utf8")
-    const parsed = JSON.parse(raw)
-    return Array.isArray(parsed) ? parsed : []
+    raw = await readFile(path, "utf8")
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return []
     throw error
   }
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch (error) {
+    throw new Error(
+      `could not parse ${path} as JSON (${(error as Error).message}) — proxy will not modify the file. ` +
+        `${PROFILES_EXPECTATION}; fix it (or restore it from a backup) and re-run "proxy up".`,
+    )
+  }
+
+  if (!Array.isArray(parsed)) {
+    throw new Error(
+      `${path} contains ${describeJsonValue(parsed)} where Meridian expects a JSON array — proxy will not modify the file. ` +
+        `${PROFILES_EXPECTATION}; fix it and re-run "proxy up".`,
+    )
+  }
+
+  return parsed as MeridianProfile[]
 }
 
 /**
