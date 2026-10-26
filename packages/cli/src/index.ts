@@ -42,29 +42,15 @@ export async function dispatch(argv: string[], options: DispatchOptions): Promis
 }
 
 /**
- * Resolve a command to an exit code. Errors thrown by the commands are already
- * written as one actionable line for a human ("PROXY_HEADROOM_PORT=abc is not
- * a TCP port — set it to an integer between 1 and 65535"); printing them as a
- * stack trace would bury that and look like a crash. Exit code 1 either way.
- */
-export async function runCli(argv: string[], options: DispatchOptions): Promise<number> {
-  try {
-    return await dispatch(argv, options)
-  } catch (error) {
-    console.error(`proxy: ${(error as Error).message}`)
-    return 1
-  }
-}
-
-/**
  * Deliberately NOT invoked at module scope: importing this module (as every
  * test in this package does) must not run the real CLI against real
  * `process.argv`/`process.exitCode`. `bin/cli.js` is the only caller.
  */
 export async function main(): Promise<void> {
-  process.exitCode = await runCli(process.argv.slice(2), {
+  const code = await dispatch(process.argv.slice(2), {
     cwd: process.cwd(),
     stateDir: resolveStateDir(),
     meridianProfilesPath: join(homedir(), ".config", "meridian", "profiles.json"),
   })
+  process.exitCode = code
 }
