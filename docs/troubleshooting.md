@@ -66,7 +66,8 @@ own checks alongside these, not replace them.
 ### `headroom-health`
 
 Sends `GET /health` to the local Headroom instance
-(`http://127.0.0.1:8787/health` by default) and reports the HTTP status.
+(`http://127.0.0.1:8787/health` by default, or the `PROXY_HEADROOM_PORT` /
+`HEADROOM_PORT` override — see the README's Ports section) and reports the HTTP status.
 
 - **Fails with "unreachable"**: Headroom isn't running, or is listening on a
   different port than `proxy` expects. Check `headroom.log` for a crash, and
@@ -74,12 +75,15 @@ Sends `GET /health` to the local Headroom instance
 - **Fails with a non-2xx status**: Headroom is up but unhealthy — check
   `headroom.log` for the specific error; this is Headroom's own health
   response, not something `proxy` can diagnose further.
+- **Fails with `EADDRINUSE` in the log / `up` never reaches health on that host**:
+  something else owns the port (on the home server it is `srv-hermes-webui` on 8787).
+  Move the stack instead of the service: `PROXY_HEADROOM_PORT=9000 proxy up`.
 
 ### `opencode-config`
 
 Checks that `opencode.json` in the current working directory routes
-`provider.openai.options.baseURL` to `http://127.0.0.1:8787/v1` and includes
-`opencode-with-claude` in `plugin[]`.
+`provider.openai.options.baseURL` to `http://127.0.0.1:8787/v1` (or the
+resolved port override) and includes `opencode-with-claude` in `plugin[]`.
 
 - **Fails**: the file is missing or either owned setting is wrong. Run `proxy up` from your OpenCode
   project directory — `proxy up` is what writes this file's `openai`

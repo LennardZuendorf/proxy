@@ -99,6 +99,150 @@ describe("runUp", () => {
     expect(profiles.map((p: { id: string }) => p.id)).toEqual(["via-headroom", "personal"])
   })
 
+  describe("port overrides (issue #4)", () => {
+    const savedEnv: Record<string, string | undefined> = {}
+
+    /**
+     * The fake headroom is spawned detached, so its write can land after `up`
+     * returns; poll briefly rather than asserting on a race.
+     */
+    const waitForFile = async (path: string): Promise<string> => {
+      for (let attempt = 0; attempt < 100; attempt++) {
+        try {
+          return await readFile(path, "utf8")
+        } catch {
+          await new Promise((resolve) => setTimeout(resolve, 20))
+        }
+      }
+      throw new Error(`${path} was never written`)
+    }
+
+    // The override is read from the real environment, so every case here has to
+    // put it back — a leaked PROXY_HEADROOM_PORT would silently move every later
+    // test's stack off 8787.
+    const setEnv = (vars: Record<string, string | undefined>): void => {
+      for (const [name, value] of Object.entries(vars)) {
+        if (!(name in savedEnv)) savedEnv[name] = process.env[name]
+        if (value === undefined) delete process.env[name]
+        else process.env[name] = value
+      }
+    }
+
+    afterEach(() => {
+      for (const [name, value] of Object.entries(savedEnv)) {
+        if (value === undefined) delete process.env[name]
+        else process.env[name] = value
+        delete savedEnv[name]
+      }
+    })
+
+    it("actually uses a non-default PROXY_HEADROOM_PORT end to end", async () => {
+      setEnv({ PROXY_HEADROOM_PORT: "9000", PROXY_MERIDIAN_PORT: "4000" })
+      // Record what the spawned headroom was actually told to bind: the config
+      // files are only half the proof, the child's environment is the other half.
+      const recordedPortPath = join(binDir, "spawned-headroom-port")
+      const fakeHeadroomPath = join(binDir, "headroom")
+      await writeFile(fakeHeadroomPath, `#!/bin/sh\nprintf '%s' "$HEADROOM_PORT" > '${recordedPortPath}'\nsleep 60\n`, "utf8")
+      await chmod(fakeHeadroomPath, 0o755)
+      const urls: string[] = []
+      const activations: string[] = []
+      const lines: string[] = []
+
+      await runUp({
+        cwd,
+        meridianProfilesPath,
+        stateDir,
+        log: (line) => lines.push(line),
+        fetchFn: async (url) => {
+          urls.push(url)
+          return { ok: true, status: 200, text: async () => "" }
+        },
+        activateFn: async (url) => {
+          activations.push(url)
+          return { ok: true, status: 200 }
+        },
+        delayFn: noDelay,
+      })
+
+      // The port is polled, not assumed: a stack on 9000 that `up` health-checks
+      // at 8787 would report a false failure (or, worse, a false success).
+      expect(urls).toEqual(["http://127.0.0.1:9000/health"])
+      expect(await waitForFile(recordedPortPath)).toBe("9000")
+      const profiles = JSON.parse(await readFile(meridianProfilesPath, "utf8"))
+      // Field-wise, not whole-object: the port is this test's subject, and the
+      // profile shape also carries `isActive` on the active-profile branch.
+      expect(profiles).toHaveLength(1)
+      expect(profiles[0]).toMatchObject({ id: "via-headroom", type: "api", baseUrl: "http://127.0.0.1:9000" })
+      const opencodeConfig = JSON.parse(await readFile(join(cwd, "opencode.json"), "utf8"))
+      expect(opencodeConfig.provider.openai.options.baseURL).toBe("http://127.0.0.1:9000/v1")
+      expect(activations).toEqual(["http://127.0.0.1:4000/profiles/active"])
+      expect(lines.some((line) => line.includes("serving on http://127.0.0.1:9000"))).toBe(true)
+    })
+
+    it("honours an inherited HEADROOM_PORT, which `up` used to overwrite", async () => {
+      setEnv({ HEADROOM_PORT: "9000", PROXY_HEADROOM_PORT: undefined })
+
+      await runUp({
+        cwd,
+        meridianProfilesPath,
+        stateDir,
+        log: () => {},
+        fetchFn: healthyFetch,
+        activateFn: meridianDown,
+        delayFn: noDelay,
+      })
+
+      const profiles = JSON.parse(await readFile(meridianProfilesPath, "utf8"))
+      expect(profiles[0].baseUrl).toBe("http://127.0.0.1:9000")
+    })
+
+    it("takes an explicit ports override and leaves process.env alone", async () => {
+      const urls: string[] = []
+
+      await runUp({
+        cwd,
+        meridianProfilesPath,
+        stateDir,
+        ports: { headroom: 9002, meridian: 4001 },
+        log: () => {},
+        fetchFn: async (url) => {
+          urls.push(url)
+          return { ok: true, status: 200, text: async () => "" }
+        },
+        activateFn: meridianDown,
+        delayFn: noDelay,
+      })
+
+      expect(urls).toEqual(["http://127.0.0.1:9002/health"])
+      const profiles = JSON.parse(await readFile(meridianProfilesPath, "utf8"))
+      expect(profiles[0].baseUrl).toBe("http://127.0.0.1:9002")
+    })
+
+    it("fails before spawning or writing anything when the override is malformed", async () => {
+      setEnv({ PROXY_HEADROOM_PORT: "eighty-seven-eighty-seven" })
+      const spawnFn = () => {
+        throw new Error("up must not spawn headroom with an unresolvable port")
+      }
+
+      await expect(
+        runUp({
+          cwd,
+          meridianProfilesPath,
+          stateDir,
+          log: () => {},
+          fetchFn: healthyFetch,
+          activateFn: meridianDown,
+          delayFn: noDelay,
+          spawnFn,
+        }),
+      ).rejects.toThrow(/PROXY_HEADROOM_PORT/)
+
+      // Neither the user's config nor a pidfile was touched.
+      await expect(readFile(meridianProfilesPath, "utf8")).rejects.toThrow()
+      await expect(readFile(join(stateDir, "headroom.pid"), "utf8")).rejects.toThrow()
+    })
+  })
+
   describe("meridian profile activation", () => {
     it("POSTs the activation request and reports success when meridian is running", async () => {
       const calls: Array<{ url: string; init: { method: string; body: string } }> = []
