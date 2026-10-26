@@ -39,8 +39,9 @@ export async function runDown(options: RunDownOptions): Promise<void> {
     )
   } else if (profiles && isActive(profiles, VIA_HEADROOM_PROFILE_ID)) {
     // Advisory only: `down` deliberately does not revert profiles.json. `up`
-    // hoists "via-headroom" to the front of the list (spec: list order decides
-    // Meridian's active profile), so it stays active globally even after
+    // makes "via-headroom" active both by list order and by the isActive flag
+    // (one rule: flag when present, order otherwise — see
+    // core/src/meridian/activation.ts), so it stays active globally even after
     // `down` — every subsequent Claude Max call would connection-refuse
     // against the now-stopped proxy with nothing in the output to explain why.
     log(

@@ -10,6 +10,10 @@ export interface MeridianProfile {
   apiKey?: string
   baseUrl?: string
   oauthToken?: string
+  /** Meridian's own active-profile flag; `proxy up` sets it on via-headroom. */
+  isActive?: boolean
+  /** Older spelling of `isActive`, honoured when reading. */
+  active?: boolean
 }
 
 export const VIA_HEADROOM_PROFILE_ID = "via-headroom"
@@ -71,18 +75,19 @@ export async function readProfiles(path: string): Promise<MeridianProfile[]> {
 }
 
 /**
- * Merge `profile` into `profiles` and make sure it ends up FIRST.
+ * Merge `profile` into `profiles` and make it the active one, in both signals
+ * Meridian might read.
  *
- * Meridian resolves its active profile by list order — with no explicit active
- * selection, the first entry in profiles.json wins (see `./activation.ts`).
- * Appending therefore produced an inert profile for anyone who already had a
- * `personal`/`claude-max` entry: their Claude leg kept talking straight to
- * api.anthropic.com and got zero compression, with nothing in the output to
- * say so.
+ * Meridian resolves its active profile by an explicit `isActive` flag when one
+ * is present and by list order otherwise (see `./activation.ts`). This used to
+ * hoist only, which left a file like `[{"id":"personal","isActive":true}]`
+ * self-contradictory after the merge: `personal` still carried the flag, so a
+ * Meridian that honours it kept the Claude leg pointed straight at
+ * api.anthropic.com — zero compression — while every check reported success.
  *
- * An entry with the same id is replaced (not duplicated) and hoisted to the
- * front via `makeActive`, so re-running `up` is idempotent in both content and
- * position.
+ * `makeActive` therefore both hoists the entry and normalises the flags: ours
+ * is `isActive: true`, every other entry loses `isActive` / `active`. Idempotent
+ * in content and position, so re-running `up` is safe.
  */
 export function mergeProfileFirst(profiles: MeridianProfile[], profile: MeridianProfile): MeridianProfile[] {
   const upserted = profiles.some((p) => p.id === profile.id)

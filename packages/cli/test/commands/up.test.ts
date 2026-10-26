@@ -71,7 +71,9 @@ describe("runUp", () => {
     })
 
     const profiles = JSON.parse(await readFile(meridianProfilesPath, "utf8"))
-    expect(profiles).toEqual([{ id: "via-headroom", type: "api", baseUrl: "http://127.0.0.1:8787" }])
+    // `isActive: true` is part of the written shape: up must satisfy both
+    // readings of "active" (flag and order) — see core/src/meridian/activation.ts.
+    expect(profiles).toEqual([{ id: "via-headroom", type: "api", baseUrl: "http://127.0.0.1:8787", isActive: true }])
 
     const opencodeConfig = JSON.parse(await readFile(join(cwd, "opencode.json"), "utf8"))
     expect(opencodeConfig.plugin).toEqual(["opencode-with-claude"])

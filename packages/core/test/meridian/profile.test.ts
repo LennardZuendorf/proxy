@@ -20,15 +20,35 @@ describe("buildViaHeadroomProfile", () => {
 })
 
 describe("mergeProfileFirst", () => {
-  it("puts a new profile at index 0 of an empty list", () => {
-    expect(mergeProfileFirst([], { id: "via-headroom", type: "api" })).toEqual([{ id: "via-headroom", type: "api" }])
+  it("puts a new profile at index 0 of an empty list, flagged active", () => {
+    expect(mergeProfileFirst([], { id: "via-headroom", type: "api" })).toEqual([
+      { id: "via-headroom", type: "api", isActive: true },
+    ])
   })
 
   it("puts a new profile FIRST, not last, when unrelated profiles already exist", () => {
     // Meridian's fallback is first-wins, so appending would leave via-headroom inert.
     const result = mergeProfileFirst([{ id: "personal", type: "claude-max" }], { id: "via-headroom", type: "api" })
-    expect(result).toEqual([{ id: "via-headroom", type: "api" }, { id: "personal", type: "claude-max" }])
+    expect(result).toEqual([{ id: "via-headroom", type: "api", isActive: true }, { id: "personal", type: "claude-max" }])
     expect(result[0].id).toBe("via-headroom")
+  })
+
+  it("clears a foreign isActive flag, so order and flag cannot point at different profiles", () => {
+    // The ledger scenario: if Meridian honours `isActive` and the user's
+    // `personal` entry carries it, a hoist-only merge keeps every Claude call
+    // bypassing Headroom while doctor's order check says everything is fine.
+    const result = mergeProfileFirst(
+      [
+        { id: "personal", type: "claude-max", isActive: true },
+        { id: "work", type: "api" },
+      ],
+      { id: "via-headroom", type: "api", baseUrl: "http://127.0.0.1:8787" },
+    )
+    expect(result).toEqual([
+      { id: "via-headroom", type: "api", baseUrl: "http://127.0.0.1:8787", isActive: true },
+      { id: "personal", type: "claude-max" },
+      { id: "work", type: "api" },
+    ])
   })
 
   it("replaces an existing profile with the same id rather than duplicating it", () => {
@@ -36,7 +56,7 @@ describe("mergeProfileFirst", () => {
       [{ id: "via-headroom", type: "api", baseUrl: "http://old" }],
       { id: "via-headroom", type: "api", baseUrl: "http://new" },
     )
-    expect(result).toEqual([{ id: "via-headroom", type: "api", baseUrl: "http://new" }])
+    expect(result).toEqual([{ id: "via-headroom", type: "api", baseUrl: "http://new", isActive: true }])
   })
 
   it("moves an existing via-headroom entry to index 0 when it was not already first", () => {
@@ -49,7 +69,7 @@ describe("mergeProfileFirst", () => {
       { id: "via-headroom", type: "api", baseUrl: "http://new" },
     )
     expect(result).toEqual([
-      { id: "via-headroom", type: "api", baseUrl: "http://new" },
+      { id: "via-headroom", type: "api", baseUrl: "http://new", isActive: true },
       { id: "personal", type: "claude-max" },
       { id: "work", type: "api" },
     ])
@@ -121,7 +141,7 @@ describe("writeViaHeadroomProfile", () => {
   it("creates profiles.json when it doesn't exist", async () => {
     await writeViaHeadroomProfile(path, "http://127.0.0.1:8787")
     const written = JSON.parse(await readFile(path, "utf8"))
-    expect(written).toEqual([{ id: "via-headroom", type: "api", baseUrl: "http://127.0.0.1:8787" }])
+    expect(written).toEqual([{ id: "via-headroom", type: "api", baseUrl: "http://127.0.0.1:8787", isActive: true }])
   })
 
   it("preserves unrelated existing profiles but writes via-headroom first", async () => {
@@ -129,7 +149,17 @@ describe("writeViaHeadroomProfile", () => {
     await writeViaHeadroomProfile(path, "http://127.0.0.1:8787")
     const written = JSON.parse(await readFile(path, "utf8"))
     expect(written).toEqual([
-      { id: "via-headroom", type: "api", baseUrl: "http://127.0.0.1:8787" },
+      { id: "via-headroom", type: "api", baseUrl: "http://127.0.0.1:8787", isActive: true },
+      { id: "personal", type: "claude-max" },
+    ])
+  })
+
+  it("clears a foreign isActive flag in the file it writes", async () => {
+    await writeFile(path, JSON.stringify([{ id: "personal", type: "claude-max", isActive: true }]), "utf8")
+    await writeViaHeadroomProfile(path, "http://127.0.0.1:8787")
+    const written = JSON.parse(await readFile(path, "utf8"))
+    expect(written).toEqual([
+      { id: "via-headroom", type: "api", baseUrl: "http://127.0.0.1:8787", isActive: true },
       { id: "personal", type: "claude-max" },
     ])
   })

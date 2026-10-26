@@ -143,6 +143,36 @@ describe("runDown", () => {
     expect(lines.some((line) => line.toLowerCase().includes("meridian"))).toBe(false)
   })
 
+  it("stays silent when a foreign isActive flag makes another profile active, even if listed second", async () => {
+    // One rule for `up`, `down` and `doctor`: the flag wins over list order.
+    // Before that, `down` warned about a profile that was not actually active.
+    await writeFile(
+      meridianProfilesPath,
+      JSON.stringify([{ id: "via-headroom", type: "api" }, { id: "personal", type: "claude-max", isActive: true }]),
+      "utf8",
+    )
+
+    const lines: string[] = []
+    await runDown({ stateDir, cwd, meridianProfilesPath, log: (line) => lines.push(line) })
+
+    expect(lines.some((line) => line.toLowerCase().includes("meridian"))).toBe(false)
+  })
+
+  it("warns when via-headroom carries the isActive flag even if it is not listed first", async () => {
+    await writeFile(
+      meridianProfilesPath,
+      JSON.stringify([{ id: "personal", type: "claude-max" }, { id: "via-headroom", type: "api", isActive: true }]),
+      "utf8",
+    )
+
+    const lines: string[] = []
+    await runDown({ stateDir, cwd, meridianProfilesPath, log: (line) => lines.push(line) })
+
+    const note = lines.find((line) => line.includes("meridian"))
+    expect(note).toBeDefined()
+    expect(note).toContain("via-headroom")
+  })
+
   describe("read-before-stop ordering and read failures", () => {
     it("reads profiles before stopping headroom", async () => {
       await writeFile(join(stateDir, "headroom.pid"), String(process.pid), "utf8")
