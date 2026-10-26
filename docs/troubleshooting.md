@@ -35,6 +35,27 @@ not write anything to that log. Install the context-compression package with
 read the tail of `headroom.log`. `proxy doctor` also checks that `headroom` is
 present on `PATH` and that its health endpoint responds.
 
+## Reading a `proxy` failure
+
+An expected failure — headroom not installed, `/health` never answering,
+a malformed `profiles.json`, a stale pidfile — prints one actionable line to
+stderr and exits `1`:
+
+```
+proxy: failed to spawn headroom: spawn headroom ENOENT (see ~/.local/state/proxy/headroom.log)
+```
+
+No stack trace accompanies it: the message already says what to do. If you need
+the stack (to report a bug, or to see which call site raised), re-run with:
+
+```
+PROXY_DEBUG=1 proxy up
+```
+
+A failure that is *not* expected — a `TypeError` or anything else that is the
+bug rather than a user mistake — always keeps its stack, with or without
+`PROXY_DEBUG`. Code: `failureLines`/`main` in `packages/cli/src/index.ts`.
+
 ## What `proxy doctor` checks
 
 Doctor runs five checks today: two harness-agnostic checks (Headroom's binary
