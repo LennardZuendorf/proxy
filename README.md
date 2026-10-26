@@ -88,6 +88,33 @@ Run from your OpenCode project directory. In order:
 harness hook defines (currently the OpenCode hook), and prints an `ok`/`fail` line per
 check.
 
+### Ports
+
+The stack listens on `127.0.0.1:8787` (Headroom) and `127.0.0.1:3456` (Meridian) by
+default. Override either when one of them is already taken:
+
+| Variable | Port it moves | Default |
+| --- | --- | --- |
+| `PROXY_HEADROOM_PORT` | Headroom proxy | `8787` |
+| `HEADROOM_PORT` | Headroom proxy (honoured, so Headroom's own variable works) | `8787` |
+| `PROXY_MERIDIAN_PORT` | Meridian | `3456` |
+
+`PROXY_HEADROOM_PORT` wins over `HEADROOM_PORT` when both are set. `up` and `doctor`
+resolve the same variables, so a moved stack is written *and* checked at the new port —
+`doctor` will not report a correctly-routed config as broken.
+
+```bash
+PROXY_HEADROOM_PORT=9000 proxy up      # 8787 already taken? move it
+```
+
+A value that is not an integer between 1 and 65535 is an error, not a fallback to the
+default: silently binding 8787 is exactly the collision the override exists to avoid. An
+empty value (`PROXY_HEADROOM_PORT=`) counts as unset.
+
+**Migration:** nothing to do. The defaults are unchanged, so an existing install on
+8787/3456 behaves exactly as before; `proxy up` rewrites the same URLs it always wrote.
+Only set an override if the default port is unavailable on your machine.
+
 ## Architecture in brief
 
 The codebase is split into three packages:

@@ -3,16 +3,17 @@ import {
   buildConnectionInfo,
   buildHeadroomEnv,
   checkHeadroomHealth,
-  DEFAULT_PORTS,
   isProcessAlive,
   readPid,
   readProfiles,
+  resolvePorts,
   startHeadroom,
   stopHeadroom,
   writeViaHeadroomProfile,
   type Fetcher,
   type ProcessSpawner,
   type ProfileActivator,
+  type StackPorts,
 } from "@proxy/core"
 import { opencodeHook } from "@proxy/hook-opencode"
 import { readFile, rm, writeFile } from "node:fs/promises"
@@ -26,6 +27,8 @@ export interface RunUpOptions {
   cwd: string
   meridianProfilesPath: string
   stateDir: string
+  /** Resolved stack ports. Defaults to `resolvePorts()`, i.e. the environment. */
+  ports?: StackPorts
   log?: (line: string) => void
   /** Injected in tests so the health poll doesn't hit the network. */
   fetchFn?: Fetcher
@@ -74,13 +77,14 @@ export async function runUp(options: RunUpOptions): Promise<void> {
     cwd,
     meridianProfilesPath,
     stateDir,
+    ports: portsOption,
     log = console.log,
     fetchFn,
     activateFn,
     delayFn = defaultDelay,
     spawnFn,
   } = options
-  const ports = DEFAULT_PORTS
+  const ports = portsOption ?? resolvePorts()
   const info = buildConnectionInfo(ports)
 
   // Validate the user's profiles file before anything else: a non-array or
@@ -107,10 +111,10 @@ export async function runUp(options: RunUpOptions): Promise<void> {
   /**
    * Write both config files, only ever called once headroom is confirmed
    * serving. A failed start used to leave opencode.json pointing at a dead
-   * 127.0.0.1:8787, breaking the user's editor — worse than not running `up`
-   * at all. If either write fails the *pair* is rolled back from the snapshots,
-   * so profiles.json is never left rewritten while opencode.json still points
-   * somewhere else.
+   * 127.0.0.1:8787 (the default port), breaking the user's editor — worse than
+   * not running `up` at all. If either write fails the *pair* is rolled back
+   * from the snapshots, so profiles.json is never left rewritten while
+   * opencode.json still points somewhere else.
    *
    * `join(cwd, "opencode.json")` is the path the opencode hook writes; keeping
    * the two list entries together is what makes the rollback a pair operation.
