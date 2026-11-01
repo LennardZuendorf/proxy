@@ -29,8 +29,14 @@ export async function runDown(options: RunDownOptions): Promise<void> {
     profileReadError = error as Error
   }
 
-  const { stopped, pid } = await stopHeadroom(stateDir)
-  log(stopped ? `headroom proxy stopped (pid ${pid})` : "headroom proxy was not running")
+  const { stopped, pid, alreadyDead } = await stopHeadroom(stateDir)
+  log(
+    stopped
+      ? `headroom proxy stopped (pid ${pid})`
+      : alreadyDead
+        ? `headroom proxy was not running (pid ${pid} was already gone) — removed its stale pidfile`
+        : "headroom proxy was not running",
+  )
 
   if (profileReadError) {
     log(

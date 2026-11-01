@@ -2,7 +2,18 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { runUp } from "../../src/commands/up.js"
+import { runUp as runUpCheckingPortOwnership, type RunUpOptions } from "../../src/commands/up.js"
+
+/**
+ * Every test in this file fakes the network (`fetchFn`), the activation and the
+ * spawn, so "headroom is serving" is whatever the injected fetcher says — the
+ * port attribution has to be faked for the same reason, or the suite would
+ * depend on what happens to listen on 8787 of the machine running it (issue
+ * #16's fix genuinely refuses a foreign owner; see
+ * `up-port-collision.test.ts` for that path exercised for real).
+ */
+const runUp = (options: RunUpOptions): Promise<void> =>
+  runUpCheckingPortOwnership({ identifyFn: () => ({ status: "ours", pid: process.pid }), ...options })
 
 describe("runUp", () => {
   let cwd: string

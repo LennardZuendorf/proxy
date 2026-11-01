@@ -75,6 +75,14 @@ Sends `GET /health` to the local Headroom instance
 - **Fails with a non-2xx status**: Headroom is up but unhealthy — check
   `headroom.log` for the specific error; this is Headroom's own health
   response, not something `proxy` can diagnose further.
+- **Fails with "something other than headroom answered 200"**: the port is
+  answering, but the process that owns the listening socket is not the headroom
+  the pidfile records (its pid is named in the message). This is the
+  `srv-hermes-webui`-on-8787 case ([issue #16](https://github.com/LennardZuendorf/proxy/issues/16)):
+  `up` used to accept that `200`, rewrite both config files at the other
+  service, and exit 0 while headroom died of `EADDRINUSE`. Now both `up` and
+  `doctor` fail, name the pid that holds the port, and point at
+  `PROXY_HEADROOM_PORT`.
 - **Fails with `EADDRINUSE` in the log / `up` never reaches health on that host**:
   something else owns the port (on the home server it is `srv-hermes-webui` on 8787).
   Move the stack instead of the service: `PROXY_HEADROOM_PORT=9000 proxy up`.

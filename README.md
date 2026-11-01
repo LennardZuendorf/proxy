@@ -78,7 +78,11 @@ Run from your OpenCode project directory. In order:
 3. Checks for an already-running, healthy `headroom` process recorded from a previous
    `up`; if one is healthy, reuses it. Otherwise spawns `headroom proxy` and polls its
    `/health` endpoint (up to 8 attempts, 250ms apart) until it responds, and fails with
-   a pointer to the log file if it never comes up.
+   a pointer to the log file if it never comes up. A `200` is not enough on its own: the
+   listening socket must belong to the headroom this run started (or a process it
+   spawned), because anything can answer on a port that is already taken — see
+   [issue #16](https://github.com/LennardZuendorf/proxy/issues/16). A port held by
+   something else is a failure, and neither config file is written.
 4. Once Headroom is confirmed healthy, activates the `via-headroom` Meridian profile
    over HTTP. If Meridian isn't running yet, this is a no-op — the profile was already
    written first, so Meridian picks it up automatically once it starts (it's normally
@@ -86,7 +90,8 @@ Run from your OpenCode project directory. In order:
 
 `proxy doctor` re-checks Headroom's `/health` endpoint plus whatever checks the active
 harness hook defines (currently the OpenCode hook), and prints an `ok`/`fail` line per
-check.
+check. Its health check applies the same rule: when a pidfile records a live headroom,
+a `200` from any other process on that port is a `fail`, not an `ok`.
 
 ### Ports
 

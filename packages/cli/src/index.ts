@@ -26,7 +26,7 @@ export async function dispatch(argv: string[], options: DispatchOptions): Promis
     return 0
   }
   if (command === "doctor") {
-    const checks = options.checksOverride ?? defaultDoctorChecks(options.cwd)
+    const checks = options.checksOverride ?? defaultDoctorChecks(options.cwd, undefined, options.stateDir)
     const report = await runDoctor(checks)
     for (const result of report.results as DoctorCheckResult[]) {
       console.log(`[${result.ok ? "ok" : "fail"}] ${result.name}: ${result.message}`)

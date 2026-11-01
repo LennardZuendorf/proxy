@@ -79,6 +79,22 @@ describe("runDown", () => {
     expect(lines).toEqual(["headroom proxy was not running"])
   })
 
+  it("does not claim it stopped a pid that was already gone (issue #16)", async () => {
+    // A prior run that died on startup leaves a pidfile behind; `down` used to
+    // print "headroom proxy stopped (pid 999999999)" for a dead pid.
+    await writeFile(join(stateDir, "headroom.pid"), "999999999", "utf8")
+
+    const lines: string[] = []
+    await runDown({ stateDir, cwd, meridianProfilesPath, log: (line) => lines.push(line) })
+
+    expect(lines[0]).toContain("was not running")
+    expect(lines[0]).toContain("999999999")
+    expect(lines[0]).toContain("stale pidfile")
+    expect(lines.some((line) => line.includes("stopped (pid"))).toBe(false)
+    // The stale record is still cleaned up, so the next `up` is not blocked.
+    await expect(readFile(join(stateDir, "headroom.pid"), "utf8")).rejects.toThrow()
+  })
+
   it("warns that opencode.json still routes through the stopped proxy when it exists", async () => {
     await writeFile(join(cwd, "opencode.json"), "{}", "utf8")
 

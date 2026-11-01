@@ -3,6 +3,7 @@ import {
   buildConnectionInfo,
   buildHeadroomEnv,
   checkHeadroomHealth,
+  classifyListener,
   isProcessAlive,
   readPid,
   readProfiles,
@@ -11,6 +12,7 @@ import {
   stopHeadroom,
   writeViaHeadroomProfile,
   type Fetcher,
+  type ListenerAttribution,
   type ProcessSpawner,
   type ProfileActivator,
   type StackPorts,
@@ -38,6 +40,12 @@ export interface RunUpOptions {
   delayFn?: (ms: number) => Promise<void>
   /** Injected in tests so startHeadroom doesn't spawn a real process. */
   spawnFn?: ProcessSpawner
+  /**
+   * Injected in tests so the readiness check doesn't depend on the listening
+   * sockets of the machine running the suite. Defaults to `classifyListener`
+   * against the resolved headroom port.
+   */
+  identifyFn?: (childPid: number) => ListenerAttribution
 }
 
 const defaultDelay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
@@ -83,9 +91,43 @@ export async function runUp(options: RunUpOptions): Promise<void> {
     activateFn,
     delayFn = defaultDelay,
     spawnFn,
+    identifyFn,
   } = options
   const ports = portsOption ?? resolvePorts()
   const info = buildConnectionInfo(ports)
+
+  /**
+   * Which process is actually serving the headroom port? A 200 proves *a*
+   * responder exists — it says nothing about whether it is the headroom we just
+   * started (issue #16: `srv-hermes-webui` answered the poll on 8787, so `up`
+   * rewrote both config files at a different service while the spawned headroom
+   * sat dead in its log with `EADDRINUSE`).
+   *
+   * `classifyListener` answers that from the listening socket: our child, a
+   * process it spawned, someone else, or "cannot tell" on a platform where we
+   * may not inspect `/proc`. A classification failure is reported as "unknown",
+   * never as "foreign" — a broken probe must not fail a healthy start.
+   */
+  const identify = (expectedPid: number): ListenerAttribution => {
+    if (identifyFn !== undefined) return identifyFn(expectedPid)
+    try {
+      return classifyListener(ports.headroom, expectedPid)
+    } catch {
+      return { status: "unknown" }
+    }
+  }
+
+  /**
+   * The message a user gets when the port belongs to something else. It names
+   * the occupant and the escape hatch (issue #4's override), because on this
+   * kind of host the fix is to move the stack, not to fight the other service.
+   */
+  const foreignPortMessage = (
+    expectedPid: number,
+    attribution: Extract<ListenerAttribution, { status: "foreign" }>,
+  ): string =>
+    `port ${ports.headroom} is owned by pid ${attribution.pid ?? "an unidentified process"}, which is not the headroom we expected (pid ${expectedPid}) — ` +
+    `something else is already serving there. Stop it, or move the stack instead: PROXY_HEADROOM_PORT=<free port> proxy up`
 
   // Validate the user's profiles file before anything else: a non-array or
   // unparseable file must abort `up` with the actionable error `readProfiles`
@@ -139,8 +181,12 @@ export async function runUp(options: RunUpOptions): Promise<void> {
    * is exactly the trap (issue #3) a failed start must not set.
    */
   const stopSpawnedHeadroom = async (pid: number): Promise<void> => {
-    await stopHeadroom(stateDir, { delayFn })
-    log(`stopped headroom (pid ${pid}) and removed its pidfile — the next "proxy up" starts clean`)
+    const { stopped } = await stopHeadroom(stateDir, { delayFn })
+    log(
+      stopped
+        ? `stopped headroom (pid ${pid}) and removed its pidfile — the next "proxy up" starts clean`
+        : `headroom (pid ${pid}) was not running — removed the stale pidfile, so the next "proxy up" starts clean`,
+    )
   }
 
   const failStart = async (pid: number, message: string): Promise<never> => {
@@ -156,6 +202,11 @@ export async function runUp(options: RunUpOptions): Promise<void> {
   if (existingPid !== undefined && isProcessAlive(existingPid)) {
     const alreadyHealthy = await checkHeadroomHealth(info.headroomBaseUrl, fetchFn)
     if (alreadyHealthy.ok) {
+      // Same rule as the fresh-start poll: a 200 from a foreign process must not
+      // be mistaken for our recorded headroom (issue #16). Nothing has been
+      // written yet, so this failure leaves the user's configs alone.
+      const attribution = identify(existingPid)
+      if (attribution.status === "foreign") throw new Error(foreignPortMessage(existingPid, attribution))
       log(`headroom proxy already running (pid ${existingPid}) and healthy at ${info.headroomBaseUrl}`)
       // Still (re)write the config: a re-run is how a user repairs an
       // opencode.json they edited by hand. Nothing is spawned here, so a
@@ -185,6 +236,26 @@ export async function runUp(options: RunUpOptions): Promise<void> {
     }
     const health = await checkHeadroomHealth(info.headroomBaseUrl, fetchFn)
     if (health.ok) {
+      // The 200 could have come from anything listening on the port (issue #16).
+      // Prove the responder is our headroom before a single config byte is
+      // written: either the listening socket belongs to our child, or — when the
+      // OS will not tell us who owns it — the child must still be alive after
+      // the responder has had time to answer again. A headroom that lost the
+      // port to something else dies immediately with EADDRINUSE, so this second
+      // check closes the race on platforms without /proc.
+      const attribution = identify(pid)
+      if (attribution.status === "foreign") {
+        return await failStart(pid, foreignPortMessage(pid, attribution))
+      }
+      if (attribution.status === "unknown") {
+        await delayFn(HEADROOM_HEALTH_INTERVAL_MS)
+        if (!isProcessAlive(pid)) {
+          return await failStart(
+            pid,
+            `headroom (pid ${pid}) exited during the readiness poll — something else answered ${info.headroomBaseUrl}/health before it did; check ${logFile}`,
+          )
+        }
+      }
       try {
         await writeConfigs()
       } catch (error) {
