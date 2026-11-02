@@ -29,11 +29,15 @@ process.
 If `proxy up` reports that it could not spawn `headroom`, the message includes
 the `headroom.log` path. A missing executable is reported directly and does
 not write anything to that log. Install the context-compression package with
-`pipx install headroom-ai`, `uv tool install headroom-ai`, or
-`pip install headroom-ai`; it provides the
-`headroom` command. For Python startup errors after the executable starts,
-read the tail of `headroom.log`. `proxy doctor` also checks that `headroom` is
-present on `PATH` and that its health endpoint responds.
+`pipx install 'headroom-ai[proxy]'`, `uv tool install 'headroom-ai[proxy]'`, or
+`pip install 'headroom-ai[proxy]'`; it provides the
+`headroom` command. The `[proxy]` extra is not optional for this tool: without
+it `headroom proxy` starts, prints `Proxy dependencies not installed. Run: pip
+install headroom-ai[proxy]` (`No module named 'fastapi'`) and exits, so
+`proxy up` fails with "exited before answering /health". For Python startup
+errors after the executable starts, read the tail of `headroom.log`. `proxy
+doctor` also checks that `headroom` is present on `PATH` and that its health
+endpoint responds.
 
 ## Reading a `proxy` failure
 
@@ -100,8 +104,9 @@ resolved port override) and includes `opencode-with-claude` in `plugin[]`.
 ### `headroom-binary`
 
 Checks whether an executable named `headroom` is available on `PATH` and
-reports its resolved path. Install it with `pipx install headroom-ai`,
-`uv tool install headroom-ai`, or `pip install headroom-ai` if it is missing.
+reports its resolved path. Install it with `pipx install 'headroom-ai[proxy]'`,
+`uv tool install 'headroom-ai[proxy]'`, or `pip install 'headroom-ai[proxy]'`
+if it is missing — the `[proxy]` extra is what `headroom proxy` needs.
 
 ### `meridian-profile`
 

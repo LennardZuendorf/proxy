@@ -19,8 +19,10 @@ lifecycle, config generation, and health diagnostics across both.
 ## Prerequisites
 
 - `headroom` on `PATH` (provided by the context-compression package; install with
-  `pipx install headroom-ai`, `uv tool install headroom-ai`, or
-  `pip install headroom-ai`)
+  `pipx install 'headroom-ai[proxy]'`, `uv tool install 'headroom-ai[proxy]'`, or
+  `pip install 'headroom-ai[proxy]'` — the `[proxy]` extra is what provides
+  `headroom proxy`. Without it `headroom proxy` exits immediately with
+  `Proxy dependencies not installed`)
 - `npm install -g opencode-with-claude` — the OpenCode plugin that owns Meridian's
   process lifecycle (spawns it, health-checks it, kills it on exit)
 - [OpenCode](https://opencode.ai) itself installed

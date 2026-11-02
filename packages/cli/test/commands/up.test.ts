@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { runUp as runUpCheckingPortOwnership, type RunUpOptions } from "../../src/commands/up.js"
+import { runUp as runUpCheckingPortOwnership, HEADROOM_HEALTH_ATTEMPTS, HEADROOM_HEALTH_INTERVAL_MS, type RunUpOptions } from "../../src/commands/up.js"
 
 /**
  * Every test in this file fakes the network (`fetchFn`), the activation and the
@@ -305,6 +305,34 @@ describe("runUp", () => {
   })
 
   describe("headroom health verification", () => {
+    it("waits long enough for a real headroom cold start before giving up", () => {
+      // Measured against the real binary, not a stand-in: headroom-ai 0.42.0
+      // answers /health 8.3s after spawn with its models already downloaded,
+      // and later still on the very first start. The old 8 x 250ms = 2s
+      // budget could not be met by any real headroom, so every `up` against a
+      // real install failed and stopped the headroom it had just spawned.
+      const budgetMs = HEADROOM_HEALTH_ATTEMPTS * HEADROOM_HEALTH_INTERVAL_MS
+      expect(budgetMs).toBeGreaterThanOrEqual(30_000)
+    })
+
+    it("says it is waiting after the first miss, so a slow start is not silence", async () => {
+      const lines: string[] = []
+
+      await expect(
+        runUp({
+          cwd,
+          meridianProfilesPath,
+          stateDir,
+          log: (line) => lines.push(line),
+          fetchFn: unhealthyFetch,
+          activateFn: meridianDown,
+          delayFn: noDelay,
+        }),
+      ).rejects.toThrow(/never answered/)
+
+      expect(lines.some((line) => line.includes("waiting up to") && line.includes("/health"))).toBe(true)
+    })
+
     it("only claims success once /health answers", async () => {
       let calls = 0
       const eventuallyHealthy = async () => {

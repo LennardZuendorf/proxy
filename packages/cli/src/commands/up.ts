@@ -21,8 +21,19 @@ import { opencodeHook } from "@proxy/hook-opencode"
 import { readFile, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 
-/** Total time we give a freshly spawned headroom to start serving /health. */
-export const HEADROOM_HEALTH_ATTEMPTS = 8
+/**
+ * Total time we give a freshly spawned headroom to start serving /health.
+ *
+ * Measured against the real thing, not a stand-in: `headroom-ai==0.42.0` on this
+ * host answers /health 8.3s after spawn, and that is with its models already
+ * downloaded. The budget used to be 8 x 250ms = 2s, which no real headroom can
+ * meet — every `up` on a real install failed with "never answered /health",
+ * stopped a healthy-becoming headroom, and exited 1. A cold first start is
+ * slower still (it fetches and loads its ONNX/Kompress models), so the wait is
+ * a minute: long enough for a cold start, short enough that a genuinely broken
+ * install still fails inside one human's patience.
+ */
+export const HEADROOM_HEALTH_ATTEMPTS = 240
 export const HEADROOM_HEALTH_INTERVAL_MS = 250
 
 export interface RunUpOptions {
@@ -265,6 +276,14 @@ export async function runUp(options: RunUpOptions): Promise<void> {
       log(`headroom proxy started (pid ${pid}) and serving on ${info.headroomBaseUrl}`)
       await activateProfile()
       return
+    }
+    // A minute of silence reads as a hang, so say once that we are still
+    // waiting — after the first miss, not before, so a fast start stays quiet.
+    if (attempt === 1) {
+      log(
+        `waiting up to ${(HEADROOM_HEALTH_ATTEMPTS * HEADROOM_HEALTH_INTERVAL_MS) / 1000}s for headroom to answer ` +
+          `${info.headroomBaseUrl}/health — a cold start loads its models`,
+      )
     }
     if (attempt < HEADROOM_HEALTH_ATTEMPTS) await delayFn(HEADROOM_HEALTH_INTERVAL_MS)
   }
