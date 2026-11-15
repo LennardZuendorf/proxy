@@ -10,38 +10,84 @@ export interface MeridianProfile {
   apiKey?: string
   baseUrl?: string
   oauthToken?: string
+  /** Meridian's own active-profile flag; `proxy up` sets it on via-headroom. */
+  isActive?: boolean
+  /** Older spelling of `isActive`, honoured when reading. */
+  active?: boolean
 }
 
 export const VIA_HEADROOM_PROFILE_ID = "via-headroom"
+
+/** Remediation tail every profiles.json read error ends with. */
+const PROFILES_EXPECTATION =
+  'Meridian\'s profiles file must be a JSON array of profile objects, e.g. [{"id": "personal", "type": "claude-max"}]'
+
+function describeJsonValue(value: unknown): string {
+  if (value === null) return "null"
+  if (Array.isArray(value)) return "an array"
+  if (typeof value === "object") return "an object"
+  return `a ${typeof value}`
+}
 
 export function buildViaHeadroomProfile(headroomBaseUrl: string): MeridianProfile {
   return { id: VIA_HEADROOM_PROFILE_ID, type: "api", baseUrl: headroomBaseUrl }
 }
 
+/**
+ * Read Meridian's profiles.json.
+ *
+ * Anything that is not a JSON array of profiles used to come back as `[]`, and
+ * the writer then replaced the file with a single `via-headroom` entry —
+ * silently discarding every profile the user had. A malformed file threw a raw
+ * `JSON.parse` SyntaxError instead. Both cases now throw an explicit,
+ * actionable error that carries the path and does NOT mean "empty": callers
+ * (the writer, `proxy up`, `proxy down`) must never treat it as an empty list,
+ * so the file is left byte-for-byte as it was. Only a missing file is "no
+ * profiles yet".
+ */
 export async function readProfiles(path: string): Promise<MeridianProfile[]> {
+  let raw: string
   try {
-    const raw = await readFile(path, "utf8")
-    const parsed = JSON.parse(raw)
-    return Array.isArray(parsed) ? parsed : []
+    raw = await readFile(path, "utf8")
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return []
     throw error
   }
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch (error) {
+    throw new Error(
+      `could not parse ${path} as JSON (${(error as Error).message}) — proxy will not modify the file. ` +
+        `${PROFILES_EXPECTATION}; fix it (or restore it from a backup) and re-run "proxy up".`,
+    )
+  }
+
+  if (!Array.isArray(parsed)) {
+    throw new Error(
+      `${path} contains ${describeJsonValue(parsed)} where Meridian expects a JSON array — proxy will not modify the file. ` +
+        `${PROFILES_EXPECTATION}; fix it and re-run "proxy up".`,
+    )
+  }
+
+  return parsed as MeridianProfile[]
 }
 
 /**
- * Merge `profile` into `profiles` and make sure it ends up FIRST.
+ * Merge `profile` into `profiles` and make it the active one, in both signals
+ * Meridian might read.
  *
- * Meridian resolves its active profile by list order — with no explicit active
- * selection, the first entry in profiles.json wins (see `./activation.ts`).
- * Appending therefore produced an inert profile for anyone who already had a
- * `personal`/`claude-max` entry: their Claude leg kept talking straight to
- * api.anthropic.com and got zero compression, with nothing in the output to
- * say so.
+ * Meridian resolves its active profile by an explicit `isActive` flag when one
+ * is present and by list order otherwise (see `./activation.ts`). This used to
+ * hoist only, which left a file like `[{"id":"personal","isActive":true}]`
+ * self-contradictory after the merge: `personal` still carried the flag, so a
+ * Meridian that honours it kept the Claude leg pointed straight at
+ * api.anthropic.com — zero compression — while every check reported success.
  *
- * An entry with the same id is replaced (not duplicated) and hoisted to the
- * front via `makeActive`, so re-running `up` is idempotent in both content and
- * position.
+ * `makeActive` therefore both hoists the entry and normalises the flags: ours
+ * is `isActive: true`, every other entry loses `isActive` / `active`. Idempotent
+ * in content and position, so re-running `up` is safe.
  */
 export function mergeProfileFirst(profiles: MeridianProfile[], profile: MeridianProfile): MeridianProfile[] {
   const upserted = profiles.some((p) => p.id === profile.id)

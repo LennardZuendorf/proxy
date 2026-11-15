@@ -1,11 +1,12 @@
 import {
   buildConnectionInfo,
   checkMeridianProfileActive,
-  DEFAULT_PORTS,
+  resolvePorts,
   VIA_HEADROOM_PROFILE_ID,
   type ConnectionInfo,
   type DoctorCheck,
   type HarnessApplyContext,
+  type HarnessCheckContext,
   type HarnessHook,
 } from "@proxy/core"
 import { configureOpencode } from "./configure.js"
@@ -42,10 +43,12 @@ export const opencodeHook: HarnessHook = {
     )
   },
 
-  checks(ctx: { cwd: string }): DoctorCheck[] {
-    const info = buildConnectionInfo(DEFAULT_PORTS)
+  checks(ctx: HarnessCheckContext): DoctorCheck[] {
+    // Same port source as `up`: a non-default PROXY_HEADROOM_PORT must be the
+    // port this check probes, or doctor would report a healthy stack as broken.
+    const info = buildConnectionInfo(ctx.ports ?? resolvePorts())
     return [
-      () => checkOpencodeConfigFound(ctx.cwd),
+      () => checkOpencodeConfigFound(ctx.cwd, ctx.ports),
       () => checkMeridianProfileActive(info.claude.baseUrl, VIA_HEADROOM_PROFILE_ID, undefined, MERIDIAN_PROFILE_REMEDIATION),
       async () => {
         // Resolved lazily inside the check: locating meridian now touches the

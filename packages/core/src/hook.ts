@@ -1,8 +1,18 @@
-import type { ConnectionInfo, DoctorCheck } from "./types.js"
+import type { ConnectionInfo, DoctorCheck, StackPorts } from "./types.js"
 
 export interface HarnessApplyContext {
   cwd: string
   log: (line: string) => void
+}
+
+/**
+ * Context for a harness's own doctor checks. `ports` is optional so a hook can
+ * be used directly; when absent the hook falls back to `resolvePorts()`, the
+ * same single source `up` writes from.
+ */
+export interface HarnessCheckContext {
+  cwd: string
+  ports?: StackPorts
 }
 
 /**
@@ -23,5 +33,5 @@ export interface HarnessHook {
   /** Warn (via `ctx.log`) about anything this harness's own config still points at, after `down`. */
   onDown?(ctx: HarnessApplyContext): Promise<void>
   /** This harness's own doctor checks (config presence, version pins, ...). */
-  checks(ctx: { cwd: string }): DoctorCheck[]
+  checks(ctx: HarnessCheckContext): DoctorCheck[]
 }

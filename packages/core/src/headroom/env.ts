@@ -8,6 +8,10 @@ export interface HeadroomEnvOptions {
 
 export function buildHeadroomEnv(options: HeadroomEnvOptions): NodeJS.ProcessEnv {
   const { ports, baseEnv = process.env, anthropicTargetApiUrl } = options
+  // HEADROOM_PORT is set from the *resolved* ports, never blindly inherited:
+  // the child must bind exactly the port the rest of the stack points at.
+  // `resolvePorts` is what honours an inherited `HEADROOM_PORT`, so resolving
+  // first is what makes the inherited value take effect (issue #4).
   const env: NodeJS.ProcessEnv = {
     ...baseEnv,
     HEADROOM_PORT: String(ports.headroom),

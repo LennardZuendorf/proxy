@@ -29,11 +29,36 @@ process.
 If `proxy up` reports that it could not spawn `headroom`, the message includes
 the `headroom.log` path. A missing executable is reported directly and does
 not write anything to that log. Install the context-compression package with
-`pipx install headroom-ai`, `uv tool install headroom-ai`, or
-`pip install headroom-ai`; it provides the
-`headroom` command. For Python startup errors after the executable starts,
-read the tail of `headroom.log`. `proxy doctor` also checks that `headroom` is
-present on `PATH` and that its health endpoint responds.
+`pipx install 'headroom-ai[proxy]'`, `uv tool install 'headroom-ai[proxy]'`, or
+`pip install 'headroom-ai[proxy]'`; it provides the
+`headroom` command. The `[proxy]` extra is not optional for this tool: without
+it `headroom proxy` starts, prints `Proxy dependencies not installed. Run: pip
+install headroom-ai[proxy]` (`No module named 'fastapi'`) and exits, so
+`proxy up` fails with "exited before answering /health". For Python startup
+errors after the executable starts, read the tail of `headroom.log`. `proxy
+doctor` also checks that `headroom` is present on `PATH` and that its health
+endpoint responds.
+
+## Reading a `proxy` failure
+
+An expected failure — headroom not installed, `/health` never answering,
+a malformed `profiles.json`, a stale pidfile — prints one actionable line to
+stderr and exits `1`:
+
+```
+proxy: failed to spawn headroom: spawn headroom ENOENT (see ~/.local/state/proxy/headroom.log)
+```
+
+No stack trace accompanies it: the message already says what to do. If you need
+the stack (to report a bug, or to see which call site raised), re-run with:
+
+```
+PROXY_DEBUG=1 proxy up
+```
+
+A failure that is *not* expected — a `TypeError` or anything else that is the
+bug rather than a user mistake — always keeps its stack, with or without
+`PROXY_DEBUG`. Code: `failureLines`/`main` in `packages/cli/src/index.ts`.
 
 ## What `proxy doctor` checks
 
@@ -45,7 +70,8 @@ own checks alongside these, not replace them.
 ### `headroom-health`
 
 Sends `GET /health` to the local Headroom instance
-(`http://127.0.0.1:8787/health` by default) and reports the HTTP status.
+(`http://127.0.0.1:8787/health` by default, or the `PROXY_HEADROOM_PORT` /
+`HEADROOM_PORT` override — see the README's Ports section) and reports the HTTP status.
 
 - **Fails with "unreachable"**: Headroom isn't running, or is listening on a
   different port than `proxy` expects. Check `headroom.log` for a crash, and
@@ -53,12 +79,23 @@ Sends `GET /health` to the local Headroom instance
 - **Fails with a non-2xx status**: Headroom is up but unhealthy — check
   `headroom.log` for the specific error; this is Headroom's own health
   response, not something `proxy` can diagnose further.
+- **Fails with "something other than headroom answered 200"**: the port is
+  answering, but the process that owns the listening socket is not the headroom
+  the pidfile records (its pid is named in the message). This is the
+  `srv-hermes-webui`-on-8787 case ([issue #16](https://github.com/LennardZuendorf/proxy/issues/16)):
+  `up` used to accept that `200`, rewrite both config files at the other
+  service, and exit 0 while headroom died of `EADDRINUSE`. Now both `up` and
+  `doctor` fail, name the pid that holds the port, and point at
+  `PROXY_HEADROOM_PORT`.
+- **Fails with `EADDRINUSE` in the log / `up` never reaches health on that host**:
+  something else owns the port (on the home server it is `srv-hermes-webui` on 8787).
+  Move the stack instead of the service: `PROXY_HEADROOM_PORT=9000 proxy up`.
 
 ### `opencode-config`
 
 Checks that `opencode.json` in the current working directory routes
-`provider.openai.options.baseURL` to `http://127.0.0.1:8787/v1` and includes
-`opencode-with-claude` in `plugin[]`.
+`provider.openai.options.baseURL` to `http://127.0.0.1:8787/v1` (or the
+resolved port override) and includes `opencode-with-claude` in `plugin[]`.
 
 - **Fails**: the file is missing or either owned setting is wrong. Run `proxy up` from your OpenCode
   project directory — `proxy up` is what writes this file's `openai`
@@ -67,8 +104,9 @@ Checks that `opencode.json` in the current working directory routes
 ### `headroom-binary`
 
 Checks whether an executable named `headroom` is available on `PATH` and
-reports its resolved path. Install it with `pipx install headroom-ai`,
-`uv tool install headroom-ai`, or `pip install headroom-ai` if it is missing.
+reports its resolved path. Install it with `pipx install 'headroom-ai[proxy]'`,
+`uv tool install 'headroom-ai[proxy]'`, or `pip install 'headroom-ai[proxy]'`
+if it is missing — the `[proxy]` extra is what `headroom proxy` needs.
 
 ### `meridian-profile`
 

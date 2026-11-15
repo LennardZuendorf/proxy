@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it } from "vitest"
 import { checkHeadroomBinary, checkHeadroomHealth, checkMeridianProfileActive, type Fetcher } from "../../src/doctor/checks.js"
 import { chmod } from "node:fs/promises"
 import { mkdtemp, rm, writeFile } from "node:fs/promises"
+import { createServer } from "node:http"
+import type { AddressInfo } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -49,6 +51,67 @@ describe("checkHeadroomHealth", () => {
     const result = await checkHeadroomHealth("http://127.0.0.1:8787", throwingFetcher)
     expect(result.ok).toBe(false)
     expect(result.message).toContain("ECONNREFUSED")
+  })
+
+  describe("when told which pid should own the port (issue #16)", () => {
+    it("is ok when the recorded headroom really holds the port", async () => {
+      if (process.platform !== "linux") return
+      const server = createServer((_request, response) => response.end('{"status":"ok"}'))
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
+      const port = (server.address() as AddressInfo).port
+      try {
+        const result = await checkHeadroomHealth(
+          `http://127.0.0.1:${port}`,
+          fakeFetcher({ ok: true, status: 200, body: "{}" }),
+          { pid: process.pid },
+        )
+        expect(result.ok).toBe(true)
+        expect(result.message).toContain(`(pid ${process.pid})`)
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()))
+      }
+    })
+
+    it("is not ok when something else answers 200 on the port", async () => {
+      // The issue's misleading `[ok] headroom-health`: the port belonged to
+      // srv-hermes-webui while the recorded headroom was dead.
+      if (process.platform !== "linux") return
+      const server = createServer((_request, response) => response.end("ok"))
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
+      const port = (server.address() as AddressInfo).port
+      try {
+        const result = await checkHeadroomHealth(
+          `http://127.0.0.1:${port}`,
+          fakeFetcher({ ok: true, status: 200, body: "{}" }),
+          { pid: 999_999_999 },
+        )
+        expect(result.ok).toBe(false)
+        expect(result.message).toContain(`port ${port}`)
+        expect(result.message).toMatch(/held by pid \d+/)
+        expect(result.message).toContain("PROXY_HEADROOM_PORT")
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()))
+      }
+    })
+
+    it("stays ok — with a caveat — when the socket cannot be attributed at all", async () => {
+      // Nothing listening on this port (it was free a moment ago), so the probe
+      // cannot attribute the 200 to anyone. That is the non-Linux fallback too:
+      // it must degrade, not fail a healthy stack.
+      const free = createServer()
+      await new Promise<void>((resolve) => free.listen(0, "127.0.0.1", resolve))
+      const port = (free.address() as AddressInfo).port
+      await new Promise<void>((resolve) => free.close(() => resolve()))
+
+      const result = await checkHeadroomHealth(
+        `http://127.0.0.1:${port}`,
+        fakeFetcher({ ok: true, status: 200, body: "{}" }),
+        { pid: 4242 },
+      )
+
+      expect(result.ok).toBe(true)
+      expect(result.message).toContain("could not confirm the responder is pid 4242")
+    })
   })
 })
 
