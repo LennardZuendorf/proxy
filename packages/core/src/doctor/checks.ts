@@ -1,5 +1,6 @@
 import type { DoctorCheckResult } from "../types.js"
 import { parseActiveFromListPayload } from "../meridian/activation.js"
+import { classifyListener } from "../headroom/listener.js"
 import { access } from "node:fs/promises"
 import { constants } from "node:fs"
 import { delimiter, join } from "node:path"
@@ -7,6 +8,28 @@ import { delimiter, join } from "node:path"
 export type Fetcher = (url: string) => Promise<{ ok: boolean; status: number; text(): Promise<string> }>
 
 const defaultFetch: Fetcher = (url) => fetch(url)
+
+/**
+ * What `doctor` believes is serving the headroom port. When a pidfile records a
+ * live headroom, a 200 from anything else on that port is a failure, not an
+ * "[ok]" (issue #16: `doctor` reported `[ok] headroom-health` while the port
+ * belonged to `srv-hermes-webui` and headroom was not running at all).
+ */
+export interface HeadroomHealthExpectation {
+  /** The pid that should own the port — the responder must be it, or a process it spawned. */
+  pid: number
+  /** Port to inspect; derived from the base URL when omitted. */
+  port?: number
+}
+
+function portFromBaseUrl(baseUrl: string): number | undefined {
+  try {
+    const port = new URL(baseUrl).port
+    return port === "" ? undefined : Number(port)
+  } catch {
+    return undefined
+  }
+}
 
 export async function checkHeadroomBinary(env: NodeJS.ProcessEnv = process.env): Promise<DoctorCheckResult> {
   for (const directory of (env.PATH ?? "").split(delimiter)) {
@@ -25,11 +48,37 @@ export async function checkHeadroomBinary(env: NodeJS.ProcessEnv = process.env):
 export async function checkHeadroomHealth(
   headroomBaseUrl: string,
   fetchFn: Fetcher = defaultFetch,
+  expected?: HeadroomHealthExpectation,
 ): Promise<DoctorCheckResult> {
   const url = `${headroomBaseUrl}/health`
   try {
     const res = await fetchFn(url)
-    return { name: "headroom-health", ok: res.ok, message: `headroom responded ${res.status} at ${url}` }
+    if (!res.ok) {
+      return { name: "headroom-health", ok: res.ok, message: `headroom responded ${res.status} at ${url}` }
+    }
+    const port = expected === undefined ? undefined : (expected.port ?? portFromBaseUrl(headroomBaseUrl))
+    if (expected === undefined || port === undefined) {
+      return { name: "headroom-health", ok: res.ok, message: `headroom responded ${res.status} at ${url}` }
+    }
+    // A 200 only proves a responder exists. Attribute it before calling this
+    // healthy: the port must belong to the headroom we expect, or to a process
+    // it spawned (a worker holding the socket is still ours).
+    const attribution = classifyListener(port, expected.pid)
+    if (attribution.status === "foreign") {
+      return {
+        name: "headroom-health",
+        ok: false,
+        message:
+          `something other than headroom answered ${res.status} at ${url} — port ${port} is held by pid ` +
+          `${attribution.pid ?? "an unidentified process"}, not by the recorded headroom (pid ${expected.pid}) — ` +
+          `run "proxy down" then "proxy up", or move the stack with PROXY_HEADROOM_PORT`,
+      }
+    }
+    const who =
+      attribution.status === "ours"
+        ? ` (pid ${attribution.pid})`
+        : ` (could not confirm the responder is pid ${expected.pid} on this platform)`
+    return { name: "headroom-health", ok: true, message: `headroom responded ${res.status} at ${url}${who}` }
   } catch (error) {
     return { name: "headroom-health", ok: false, message: `headroom unreachable at ${url}: ${(error as Error).message}` }
   }

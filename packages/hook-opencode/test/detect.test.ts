@@ -54,6 +54,22 @@ describe("findOpencodeConfigPath / checkOpencodeConfigFound", () => {
     expect(result.message).toContain("provider.openai.options.baseURL")
   })
 
+  it("checks against the resolved ports, not the defaults (issue #4)", async () => {
+    // A config written by `up` for a port override must pass `doctor`; checking
+    // it against 8787 would report a correctly-routed stack as broken.
+    await writeFile(join(dir, "opencode.json"), JSON.stringify({
+      plugin: ["opencode-with-claude"],
+      provider: { openai: { options: { baseURL: "http://127.0.0.1:9000/v1" } } },
+    }), "utf8")
+
+    const overridden = await checkOpencodeConfigFound(dir, { headroom: 9000, meridian: 4000 })
+    expect(overridden.ok).toBe(true)
+
+    const asDefault = await checkOpencodeConfigFound(dir)
+    expect(asDefault.ok).toBe(false)
+    expect(asDefault.message).toContain("expected http://127.0.0.1:8787/v1")
+  })
+
   it("reports a missing opencode-with-claude plugin", async () => {
     await writeFile(join(dir, "opencode.json"), JSON.stringify({
       plugin: [], provider: { openai: { options: { baseURL: "http://127.0.0.1:8787/v1" } } },

@@ -61,6 +61,14 @@ provider "openai"           ->                   Headroom :8787 -> api.openai.co
 provider "openrouter"/compat->                   Headroom :8787 -> <upstream>  (x-headroom-base-url)
 ```
 
+`:8787` and `:3456` are the *defaults*, not constants: `resolvePorts()`
+(`packages/core/src/types.ts`) reads `PROXY_HEADROOM_PORT` / `HEADROOM_PORT` /
+`PROXY_MERIDIAN_PORT` and every caller — `up`, `doctor`, the harness hook —
+resolves ports from that one function, so what `up` writes into the user's
+config is exactly what `doctor` later checks (issue #4). The port is also what
+`buildHeadroomEnv` gives the spawned Headroom, so a moved stack binds and is
+advertised at the same place.
+
 The OpenAI/OpenRouter/compat legs go straight to Headroom, using the same
 mechanism Headroom's own OpenCode plugin already established:
 `options.baseURL` pointed at Headroom, plus an `x-headroom-base-url` header

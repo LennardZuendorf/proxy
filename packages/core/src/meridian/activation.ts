@@ -12,25 +12,56 @@ export interface MeridianActiveResolution {
 
 /**
  * Meridian's own "which profile is active" model, factored into one place so
- * the config writer (`makeActive`, used by `mergeProfileFirst`) and the
- * HTTP-response reader (`parseActiveFromListPayload`, used by
- * `checkMeridianProfileActive`) are provably using the same rule for the
- * shape that carries no explicit marker: with none, Meridian falls back to
- * *list order* — the first entry wins. Before this module existed, the writer
- * and reader each hand-rolled that same assumption separately, with nothing
- * to catch them drifting apart (see PR #1 review).
+ * the config writer (`makeActive`, used by `mergeProfileFirst`), the advisory
+ * reader (`isActive`, used by `proxy down`) and the HTTP-response reader
+ * (`parseActiveFromListPayload`, used by `checkMeridianProfileActive`) are
+ * provably using the same rule. Before this module existed, the writer and
+ * reader each hand-rolled the assumption separately, with nothing to catch
+ * them drifting apart (see PR #1 review).
+ *
+ * The rule: an explicit marker wins. A profile flagged `isActive: true` (or
+ * `active: true`) is the active one even when it is not first, because that is
+ * what Meridian reports in its own `/profiles/list` payload. With no marker at
+ * all — the shape older Meridian builds write, and the only shape `proxy up`
+ * used to produce — the fallback is *list order*: the first entry wins.
+ * An all-`false` list counts as "no selection" and also falls back to order,
+ * so a file can never resolve to "nothing is active".
  */
-export function isActive(entries: ProfileEntry[], id: string): boolean {
-  return entries[0]?.id === id
+export function resolveActiveId(entries: ProfileEntry[]): string | undefined {
+  const flagged = entries.find((entry) => entry.isActive === true || entry.active === true)
+  return (flagged ?? entries[0])?.id
 }
 
-/** Reorders `profiles` so the entry with `id` is first. No-op if absent or already first. */
-export function makeActive<T extends { id?: string }>(profiles: T[], id: string): T[] {
-  const index = profiles.findIndex((p) => p.id === id)
-  if (index <= 0) return profiles
-  const target = profiles[index]
-  const rest = profiles.filter((_, i) => i !== index)
-  return [target, ...rest]
+/** True when `id` is the profile `resolveActiveId` picks for `entries`. */
+export function isActive(entries: ProfileEntry[], id: string): boolean {
+  return resolveActiveId(entries) === id
+}
+
+/**
+ * Make `id` the active profile, in both signals Meridian might read.
+ *
+ * The entry with `id` is moved to the front (list order, the fallback rule)
+ * **and** marked `isActive: true`, while every other entry loses its
+ * `isActive` / `active` flag. Writing both is deliberate: `proxy up` must be
+ * correct whether Meridian honours the flag or only list order, and a foreign
+ * `isActive: true` left in place would otherwise contradict the hoist — the
+ * exact silent-bypass state this module exists to prevent.
+ *
+ * No-op (same array) when the id is absent; otherwise a new array is returned
+ * even if the entry is already first, because its flags may still be wrong.
+ */
+export function makeActive<T extends ProfileEntry>(profiles: T[], id: string): T[] {
+  const index = profiles.findIndex((profile) => profile.id === id)
+  if (index < 0) return profiles
+
+  const ordered = index === 0 ? [...profiles] : [profiles[index], ...profiles.filter((_, i) => i !== index)]
+
+  return ordered.map((entry, position) => {
+    const withoutFlags = { ...entry }
+    delete withoutFlags.isActive
+    delete withoutFlags.active
+    return position === 0 ? { ...withoutFlags, isActive: true } : withoutFlags
+  })
 }
 
 function entriesOf(value: unknown): ProfileEntry[] {
@@ -44,9 +75,9 @@ function entriesOf(value: unknown): ProfileEntry[] {
  *  - a top-level `activeProfile` field on an object-shaped response, or
  *  - a per-profile `isActive` / `active` boolean on an array-shaped one.
  *
- * With neither present, this falls back to the same list-order rule `isActive`
- * above encodes for the writer — never to a looser "found somewhere in the
- * raw body" guess, which could report a merely-listed-but-inactive profile as
+ * With neither present, this falls back to the same rule `resolveActiveId`
+ * applies to profiles.json — never to a looser "found somewhere in the raw
+ * body" guess, which could report a merely-listed-but-inactive profile as
  * active and hide exactly the misrouting doctor exists to catch.
  */
 export function parseActiveFromListPayload(payload: unknown, expectedProfileId: string): MeridianActiveResolution {
@@ -71,10 +102,6 @@ export function parseActiveFromListPayload(payload: unknown, expectedProfileId: 
     return { present, active: declaredActiveId === expectedProfileId, activeId: declaredActiveId }
   }
 
-  const explicitlyActive = entries.find((e) => e.isActive === true || e.active === true)
-  if (explicitlyActive) {
-    return { present, active: explicitlyActive.id === expectedProfileId, activeId: explicitlyActive.id }
-  }
-
-  return { present, active: isActive(entries, expectedProfileId), activeId: entries[0]?.id }
+  const activeId = resolveActiveId(entries)
+  return { present, active: activeId === expectedProfileId, activeId }
 }

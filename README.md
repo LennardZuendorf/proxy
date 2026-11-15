@@ -19,8 +19,10 @@ lifecycle, config generation, and health diagnostics across both.
 ## Prerequisites
 
 - `headroom` on `PATH` (provided by the context-compression package; install with
-  `pipx install headroom-ai`, `uv tool install headroom-ai`, or
-  `pip install headroom-ai`)
+  `pipx install 'headroom-ai[proxy]'`, `uv tool install 'headroom-ai[proxy]'`, or
+  `pip install 'headroom-ai[proxy]'` — the `[proxy]` extra is what provides
+  `headroom proxy`. Without it `headroom proxy` exits immediately with
+  `Proxy dependencies not installed`)
 - `npm install -g opencode-with-claude` — the OpenCode plugin that owns Meridian's
   process lifecycle (spawns it, health-checks it, kills it on exit)
 - [OpenCode](https://opencode.ai) itself installed
@@ -78,7 +80,11 @@ Run from your OpenCode project directory. In order:
 3. Checks for an already-running, healthy `headroom` process recorded from a previous
    `up`; if one is healthy, reuses it. Otherwise spawns `headroom proxy` and polls its
    `/health` endpoint (up to 8 attempts, 250ms apart) until it responds, and fails with
-   a pointer to the log file if it never comes up.
+   a pointer to the log file if it never comes up. A `200` is not enough on its own: the
+   listening socket must belong to the headroom this run started (or a process it
+   spawned), because anything can answer on a port that is already taken — see
+   [issue #16](https://github.com/LennardZuendorf/proxy/issues/16). A port held by
+   something else is a failure, and neither config file is written.
 4. Once Headroom is confirmed healthy, activates the `via-headroom` Meridian profile
    over HTTP. If Meridian isn't running yet, this is a no-op — the profile was already
    written first, so Meridian picks it up automatically once it starts (it's normally
@@ -86,7 +92,35 @@ Run from your OpenCode project directory. In order:
 
 `proxy doctor` re-checks Headroom's `/health` endpoint plus whatever checks the active
 harness hook defines (currently the OpenCode hook), and prints an `ok`/`fail` line per
-check.
+check. Its health check applies the same rule: when a pidfile records a live headroom,
+a `200` from any other process on that port is a `fail`, not an `ok`.
+
+### Ports
+
+The stack listens on `127.0.0.1:8787` (Headroom) and `127.0.0.1:3456` (Meridian) by
+default. Override either when one of them is already taken:
+
+| Variable | Port it moves | Default |
+| --- | --- | --- |
+| `PROXY_HEADROOM_PORT` | Headroom proxy | `8787` |
+| `HEADROOM_PORT` | Headroom proxy (honoured, so Headroom's own variable works) | `8787` |
+| `PROXY_MERIDIAN_PORT` | Meridian | `3456` |
+
+`PROXY_HEADROOM_PORT` wins over `HEADROOM_PORT` when both are set. `up` and `doctor`
+resolve the same variables, so a moved stack is written *and* checked at the new port —
+`doctor` will not report a correctly-routed config as broken.
+
+```bash
+PROXY_HEADROOM_PORT=9000 proxy up      # 8787 already taken? move it
+```
+
+A value that is not an integer between 1 and 65535 is an error, not a fallback to the
+default: silently binding 8787 is exactly the collision the override exists to avoid. An
+empty value (`PROXY_HEADROOM_PORT=`) counts as unset.
+
+**Migration:** nothing to do. The defaults are unchanged, so an existing install on
+8787/3456 behaves exactly as before; `proxy up` rewrites the same URLs it always wrote.
+Only set an override if the default port is unavailable on your machine.
 
 ## Architecture in brief
 

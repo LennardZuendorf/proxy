@@ -134,10 +134,12 @@ describe("headroom process lifecycle", () => {
     }
   })
 
-  it("stopHeadroom cleans up the pidfile without signaling when the recorded process is already gone", async () => {
+  it("stopHeadroom cleans up the pidfile without signaling and reports that it was not running when the recorded process is already gone", async () => {
     await writeFile(join(stateDir, "headroom.pid"), "999999999", "utf8")
     const result = await stopHeadroom(stateDir)
-    expect(result).toEqual({ stopped: true, pid: 999_999_999, forced: false })
+    // `stopped: true` here used to make `down` print "headroom proxy stopped
+    // (pid 999999999)" for a process that was never alive (issue #16).
+    expect(result).toEqual({ stopped: false, pid: 999_999_999, alreadyDead: true })
     expect(await readPid(stateDir)).toBeUndefined()
   })
 

@@ -101,6 +101,19 @@ export interface StopHeadroomOptions {
   pollIntervalMs?: number
 }
 
+export interface StopHeadroomResult {
+  /**
+   * True only when a *live* process was signalled. A pidfile pointing at a pid
+   * that is already gone is cleaned up and reported as "was not running" — the
+   * old code said `stopped (pid N)` for a process that never ran (issue #16).
+   */
+  stopped: boolean
+  pid?: number
+  forced?: boolean
+  /** A pidfile existed, but its pid was already gone. */
+  alreadyDead?: boolean
+}
+
 const DEFAULT_STOP_POLL_ATTEMPTS = 5
 const DEFAULT_STOP_POLL_INTERVAL_MS = 100
 
@@ -116,7 +129,7 @@ const DEFAULT_STOP_POLL_INTERVAL_MS = 100
 export async function stopHeadroom(
   stateDir: string,
   options: StopHeadroomOptions = {},
-): Promise<{ stopped: boolean; pid?: number; forced?: boolean }> {
+): Promise<StopHeadroomResult> {
   const {
     delayFn = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms)),
     pollAttempts = DEFAULT_STOP_POLL_ATTEMPTS,
@@ -125,21 +138,27 @@ export async function stopHeadroom(
   const pid = await readPid(stateDir)
   if (pid === undefined) return { stopped: false }
 
+  // A recorded pid that is already gone is a stale record, not a stop we
+  // performed: signalling nothing and then claiming "stopped (pid N)" is how
+  // `down` used to report a headroom that had died on its own (issue #16).
+  if (!isProcessAlive(pid)) {
+    await rm(pidFilePath(stateDir), { force: true })
+    return { stopped: false, pid, alreadyDead: true }
+  }
+
   let forced = false
-  if (isProcessAlive(pid)) {
-    process.kill(pid, "SIGTERM")
-    let exited = false
-    for (let attempt = 0; attempt < pollAttempts; attempt++) {
-      if (!isProcessAlive(pid)) {
-        exited = true
-        break
-      }
-      await delayFn(pollIntervalMs)
+  process.kill(pid, "SIGTERM")
+  let exited = false
+  for (let attempt = 0; attempt < pollAttempts; attempt++) {
+    if (!isProcessAlive(pid)) {
+      exited = true
+      break
     }
-    if (!exited && isProcessAlive(pid)) {
-      process.kill(pid, "SIGKILL")
-      forced = true
-    }
+    await delayFn(pollIntervalMs)
+  }
+  if (!exited && isProcessAlive(pid)) {
+    process.kill(pid, "SIGKILL")
+    forced = true
   }
   await rm(pidFilePath(stateDir), { force: true })
   return { stopped: true, pid, forced }
