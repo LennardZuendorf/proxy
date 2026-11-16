@@ -210,9 +210,13 @@ export function describeProcess(pid: number, options: ProcessDescriptionOptions 
 /**
  * Is `pid` a headroom process? Asked only when no pidfile records one, to tell
  * "headroom is serving but this stack does not know about it" from "the port
- * belongs to somebody else". Name matching is acceptable *here* because the
- * answer is never used to call a *foreign* pid ours: it can only turn a failure
- * into a caveat, and a false negative just fails closed.
+ * belongs to somebody else".
+ *
+ * The match is exact on purpose: this answer *does* gate an `[ok]` in the
+ * no-record branch, so a process that merely mentions the word — a config file
+ * such as `/etc/headroom.yml`, a client binary like `headroom-client` — must not
+ * be mistaken for the server. Erring the other way is cheap: a false negative
+ * leaves the failure standing, which is the safe direction here.
  *
  * `comm` is the executable, but a pip console script is `python3
  * /usr/local/bin/headroom`, so every argv basename has to be considered too.
@@ -220,16 +224,26 @@ export function describeProcess(pid: number, options: ProcessDescriptionOptions 
 export function isHeadroomProcess(pid: number, options: ProcessDescriptionOptions = {}): boolean {
   const read = options.readFile ?? ((path: string) => readFileSync(path, "utf8"))
   try {
-    if (read(join(PROC, String(pid), "comm")).trim().startsWith("headroom")) return true
+    if (isHeadroomExecutable(read(join(PROC, String(pid), "comm")).trim())) return true
   } catch {
     // Fall through to the command line.
   }
   try {
     const argv: string[] = read(join(PROC, String(pid), "cmdline")).split("\0").filter((arg: string) => arg !== "")
-    return argv.some((arg: string) => basename(arg).startsWith("headroom"))
+    return argv.some((arg: string) => isHeadroomExecutable(basename(arg)))
   } catch {
     return false
   }
+}
+
+/**
+ * The executable name of a headroom, never a path that only starts like one.
+ * `comm` is the executable basename (truncated to 15 bytes by the kernel), and
+ * pip installs its console script as plain `headroom`, so whole-name equality is
+ * the whole test.
+ */
+function isHeadroomExecutable(name: string): boolean {
+  return name === "headroom"
 }
 
 export type PortOccupant =

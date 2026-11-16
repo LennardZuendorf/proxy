@@ -163,6 +163,24 @@ describe("isHeadroomProcess", () => {
     expect(isHeadroomProcess(2_472_335, { readFile: read })).toBe(false)
   })
 
+  it("does not mistake a path that merely starts with the name for the server", () => {
+    // A foreign service can hold the port while mentioning a headroom file in its
+    // argv. Prefix matching turned that into an `[ok] headroom-health`; the
+    // executable has to *be* headroom, not point at something called headroom.
+    const read = procReader("python3", [
+      "/usr/bin/python3",
+      "/opt/other/serve.py",
+      "--config",
+      "/etc/headroom.yml",
+    ])
+    expect(isHeadroomProcess(4242, { readFile: read })).toBe(false)
+  })
+
+  it("does not mistake a headroom-named client for the server", () => {
+    const read = procReader("headroom-client", ["/usr/local/bin/headroom-client", "watch"])
+    expect(isHeadroomProcess(4242, { readFile: read })).toBe(false)
+  })
+
   it("says no when the process is gone", () => {
     expect(isHeadroomProcess(999_999_999)).toBe(false)
   })

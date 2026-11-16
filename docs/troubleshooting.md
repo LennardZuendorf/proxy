@@ -92,12 +92,15 @@ that holds it is one.
   exit 0 while headroom died of `EADDRINUSE`. Now both `up` and `doctor` fail,
   name the pid that holds the port, and point at `PROXY_HEADROOM_PORT`.
 - **Fails with `headroom not running (no pidfile …)` or `(stale pidfile …)`**:
-  no pidfile records a live headroom, so nothing answering the port can be it.
-  A pidfile naming a pid that is gone is reported as stale (run `proxy down` to
-  clear the record); a machine that never ran `proxy up` has no pidfile at all.
-  Neither is ever `[ok]`, however friendly the `200` looks — printing that
-  contradiction (`[fail] headroom-binary` next to `[ok] headroom-health`) is
-  what this check used to do.
+  no pidfile records a live headroom, so a `200` on the port cannot be attributed
+  to one. A pidfile naming a pid that is gone is reported as stale (run
+  `proxy down` to clear the record); a machine that never ran `proxy up` has no
+  pidfile at all. Both used to be `[ok]` on any `200` — printing that
+  contradiction (`[fail] headroom-binary` next to `[ok] headroom-health`) is what
+  this check did. One case in this branch does pass, with a note: the port is
+  held by a process that *is* headroom by name but which this stack did not
+  start, so the message says so and tells you to stop it and run `proxy up`, or
+  to move the stack.
 - **Fails with `EADDRINUSE` in the log / `up` never reaches health on that host**:
   something else owns the port (on the home server it is `srv-hermes-webui` on 8787).
   Move the stack instead of the service: `PROXY_HEADROOM_PORT=9000 proxy up`.
