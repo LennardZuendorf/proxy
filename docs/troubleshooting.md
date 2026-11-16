@@ -122,7 +122,8 @@ just present but the *active* profile.
   installed and enabled in `opencode.json`.
 - **Fails with "not found"**: `profiles.json` doesn't have a `via-headroom`
   entry at all, or Meridian isn't reading the file `proxy` wrote to. The
-  doctor message points at spec §4.1 here on purpose: the most likely cause
+  doctor message points at `docs/architecture.md`'s "Meridian process
+  ownership" section here on purpose: the most likely cause
   is a **second Meridian instance** — `opencode-with-claude`'s own Meridian
   manager fell back to a random port (because something else was already
   bound to `:3456`) and spawned an instance that never saw the profile

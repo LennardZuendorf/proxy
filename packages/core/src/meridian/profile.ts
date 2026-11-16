@@ -130,7 +130,7 @@ export interface ProfileActivationResult {
  * as an error.
  *
  * Note: this only ever speaks HTTP to an already-running Meridian. `core` still
- * never spawns or manages a Meridian process (spec §4.1).
+ * never spawns or manages a Meridian process.
  */
 export async function activateViaHeadroomProfile(
   meridianBaseUrl: string,

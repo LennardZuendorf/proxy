@@ -39,7 +39,7 @@ export function defaultDoctorChecks(
   // Headroom's binary and health checks are harness-agnostic (core manages
   // that process for every hook); everything else is delegated to whichever harness hook is
   // active — today only `opencodeHook` — so a second hook adds an
-  // implementation of `HarnessHook`, not a branch here (spec §4).
+  // implementation of `HarnessHook`, not a branch here.
   //
   // The health check is told which pid should own the port (issue #16): an
   // `[ok]` from whatever happens to answer 8787 is how `doctor` reassured a user
