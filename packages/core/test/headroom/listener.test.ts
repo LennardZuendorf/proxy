@@ -1,7 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import { createServer, type Server } from "node:http"
 import type { AddressInfo } from "node:net"
-import { classifyListener, findListenerPids, isDescendantOf, parentPid } from "../../src/headroom/listener.js"
+import {
+  classifyListener,
+  describeProcess,
+  findListenerPids,
+  identifyPortOccupant,
+  isDescendantOf,
+  isHeadroomProcess,
+  parentPid,
+} from "../../src/headroom/listener.js"
 
 /**
  * The port-attribution helpers behind issue #16. These tests use a real socket
@@ -100,5 +108,98 @@ describe("classifyListener", () => {
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()))
     }
+  })
+})
+
+/**
+ * The occupant-naming helpers exist for the *message*: "pid 2472335
+ * (srv-hermes-webui)" tells a user it is another systemd unit and the stack has
+ * to move, where a bare pid only sends them to `ps`. The /proc reads are
+ * injected so the parsing is testable without owning a systemd service.
+ */
+describe("describeProcess", () => {
+  it("labels a systemd unit by its service name", () => {
+    const read = (path: string): string => {
+      if (path.endsWith("/cgroup")) return "0::/srv.slice/srv-hermes.slice/srv-hermes-webui.service\n"
+      throw new Error(`unexpected read: ${path}`)
+    }
+    expect(describeProcess(2_472_335, { readFile: read })).toBe("srv-hermes-webui")
+  })
+
+  it("falls back to the executable name when the cgroup is not a service", () => {
+    // A login-session scope says less than "python3" does.
+    const read = (path: string): string =>
+      path.endsWith("/cgroup") ? "0::/user.slice/user-1000.slice/session-3.scope\n" : "python3\n"
+    expect(describeProcess(4242, { readFile: read })).toBe("python3")
+  })
+
+  it("returns nothing for a process it cannot inspect", () => {
+    expect(describeProcess(999_999_999)).toBeUndefined()
+  })
+})
+
+describe("isHeadroomProcess", () => {
+  /** `/proc/<pid>/comm` and `cmdline`, as the kernel renders them. */
+  const procReader = (comm: string, argv: string[]): ((path: string) => string) => {
+    return (path: string): string => {
+      if (path.endsWith("/comm")) return `${comm}\n`
+      if (path.endsWith("/cmdline")) return `${argv.join("\0")}\0`
+      throw new Error(`unexpected read: ${path}`)
+    }
+  }
+
+  it("recognises a pip console script, whose comm is the python interpreter", () => {
+    const read = procReader("python3", ["/usr/bin/python3", "/usr/local/bin/headroom", "proxy"])
+    expect(isHeadroomProcess(4242, { readFile: read })).toBe(true)
+  })
+
+  it("recognises a native binary by its comm", () => {
+    expect(isHeadroomProcess(4242, { readFile: procReader("headroom", ["headroom", "proxy"]) })).toBe(true)
+  })
+
+  it("does not mistake another python service on the port for headroom", () => {
+    // srv-hermes-webui on this box: comm "python", a plain server script.
+    const read = procReader("python", ["/usr/bin/python", "/opt/srv-hermes/webui/serve.py"])
+    expect(isHeadroomProcess(2_472_335, { readFile: read })).toBe(false)
+  })
+
+  it("does not mistake a path that merely starts with the name for the server", () => {
+    // A foreign service can hold the port while mentioning a headroom file in its
+    // argv. Prefix matching turned that into an `[ok] headroom-health`; the
+    // executable has to *be* headroom, not point at something called headroom.
+    const read = procReader("python3", [
+      "/usr/bin/python3",
+      "/opt/other/serve.py",
+      "--config",
+      "/etc/headroom.yml",
+    ])
+    expect(isHeadroomProcess(4242, { readFile: read })).toBe(false)
+  })
+
+  it("does not mistake a headroom-named client for the server", () => {
+    const read = procReader("headroom-client", ["/usr/local/bin/headroom-client", "watch"])
+    expect(isHeadroomProcess(4242, { readFile: read })).toBe(false)
+  })
+
+  it("says no when the process is gone", () => {
+    expect(isHeadroomProcess(999_999_999)).toBe(false)
+  })
+})
+
+describe("identifyPortOccupant", () => {
+  it("is 'headroom' when the socket is held by a headroom process", () => {
+    expect(
+      identifyPortOccupant(8787, { findPids: () => [4242], isHeadroom: (pid) => pid === 4242 }),
+    ).toEqual({ status: "headroom", pid: 4242 })
+  })
+
+  it("is 'foreign', naming the occupant, when nobody on the port is headroom", () => {
+    expect(
+      identifyPortOccupant(8787, { findPids: () => [2_472_335], isHeadroom: () => false }),
+    ).toEqual({ status: "foreign", pid: 2_472_335 })
+  })
+
+  it("is 'unknown' when the socket cannot be inspected, which is not 'foreign'", () => {
+    expect(identifyPortOccupant(8787, { findPids: () => [] })).toEqual({ status: "unknown" })
   })
 })

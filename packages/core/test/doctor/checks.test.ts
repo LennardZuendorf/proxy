@@ -63,7 +63,7 @@ describe("checkHeadroomHealth", () => {
         const result = await checkHeadroomHealth(
           `http://127.0.0.1:${port}`,
           fakeFetcher({ ok: true, status: 200, body: "{}" }),
-          { pid: process.pid },
+          { kind: "running", pid: process.pid },
         )
         expect(result.ok).toBe(true)
         expect(result.message).toContain(`(pid ${process.pid})`)
@@ -83,12 +83,12 @@ describe("checkHeadroomHealth", () => {
         const result = await checkHeadroomHealth(
           `http://127.0.0.1:${port}`,
           fakeFetcher({ ok: true, status: 200, body: "{}" }),
-          { pid: 999_999_999 },
+          { kind: "running", pid: 999_999_999 },
         )
         expect(result.ok).toBe(false)
-        expect(result.message).toContain(`port ${port}`)
-        expect(result.message).toMatch(/held by pid \d+/)
-        expect(result.message).toContain("PROXY_HEADROOM_PORT")
+        expect(result.message).toContain(`port ${port} is served by pid ${process.pid}`)
+        expect(result.message).toContain("not headroom")
+        expect(result.message).toContain("PROXY_HEADROOM_PORT=<free port> proxy up")
       } finally {
         await new Promise<void>((resolve) => server.close(() => resolve()))
       }
@@ -106,11 +106,93 @@ describe("checkHeadroomHealth", () => {
       const result = await checkHeadroomHealth(
         `http://127.0.0.1:${port}`,
         fakeFetcher({ ok: true, status: 200, body: "{}" }),
-        { pid: 4242 },
+        { kind: "running", pid: 4242 },
       )
 
       expect(result.ok).toBe(true)
       expect(result.message).toContain("could not confirm the responder is pid 4242")
+    })
+  })
+
+  /**
+   * The three pidfile states, each answered correctly. Before this, only the
+   * first had an answer at all: with no live pid the check fell back to reading
+   * the status code, so a foreign 200 was `[ok]` on a box with no headroom
+   * installed — the exact report that opened this issue.
+   *
+   * All three drive the real `checkHeadroomHealth` with a stub fetcher and a
+   * real listening socket, so the attribution has to come from the OS.
+   */
+  describe("when there is no live headroom to attribute the port to", () => {
+    /** A socket this process holds, standing in for the foreign 8787 occupant. */
+    const withForeignListener = async (
+      run: (port: number) => Promise<void>,
+    ): Promise<void> => {
+      const server = createServer((_request, response) => response.end("ok"))
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
+      const port = (server.address() as AddressInfo).port
+      try {
+        await run(port)
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()))
+      }
+    }
+
+    it("fails, naming the occupant, when no pidfile exists and something else answers 200", async () => {
+      // This box: no `proxy up` ever ran, headroom is not installed, and
+      // srv-hermes-webui has owned 8787 all along.
+      if (process.platform !== "linux") return
+      await withForeignListener(async (port) => {
+        const result = await checkHeadroomHealth(
+          `http://127.0.0.1:${port}`,
+          fakeFetcher({ ok: true, status: 200, body: "{}" }),
+          { kind: "none", pidFile: "/nonexistent/headroom.pid" },
+        )
+        expect(result.ok).toBe(false)
+        expect(result.message).toContain("headroom not running (no pidfile at /nonexistent/headroom.pid)")
+        expect(result.message).toContain(`port ${port} is served by pid ${process.pid}`)
+        expect(result.message).toContain("not headroom")
+        expect(result.message).toContain("PROXY_HEADROOM_PORT=<free port> proxy up")
+      })
+    })
+
+    it("fails, flagging the stale pidfile, when the pidfile names a pid that is gone", async () => {
+      if (process.platform !== "linux") return
+      await withForeignListener(async (port) => {
+        const result = await checkHeadroomHealth(
+          `http://127.0.0.1:${port}`,
+          fakeFetcher({ ok: true, status: 200, body: "{}" }),
+          { kind: "stale", pid: 999_999_999, pidFile: "/nonexistent/headroom.pid" },
+        )
+        expect(result.ok).toBe(false)
+        expect(result.message).toContain(
+          "headroom not running (stale pidfile /nonexistent/headroom.pid names pid 999999999, which is gone)",
+        )
+        expect(result.message).toContain(`port ${port} is served by pid ${process.pid}`)
+        expect(result.message).toContain("PROXY_HEADROOM_PORT=<free port> proxy up")
+      })
+    })
+
+    it("is ok when the pidfile's pid owns the port, and never on a foreign 200", async () => {
+      // The guard is the comparison, not the status code: the same 200 and the
+      // same socket pass here and fail above purely on who holds the port.
+      if (process.platform !== "linux") return
+      await withForeignListener(async (port) => {
+        const own = await checkHeadroomHealth(
+          `http://127.0.0.1:${port}`,
+          fakeFetcher({ ok: true, status: 200, body: "{}" }),
+          { kind: "running", pid: process.pid },
+        )
+        expect(own.ok).toBe(true)
+        expect(own.message).toContain(`(pid ${process.pid})`)
+
+        const foreign = await checkHeadroomHealth(
+          `http://127.0.0.1:${port}`,
+          fakeFetcher({ ok: true, status: 200, body: "{}" }),
+          { kind: "none", pidFile: "/nonexistent/headroom.pid" },
+        )
+        expect(foreign.ok).toBe(false)
+      })
     })
   })
 })

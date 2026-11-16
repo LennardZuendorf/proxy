@@ -5,8 +5,10 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
   headroomLogPath,
+  headroomPidPath,
   isProcessAlive,
   readPid,
+  readPidRecord,
   startHeadroom,
   stopHeadroom,
   type SpawnedProcessHandle,
@@ -100,6 +102,20 @@ describe("headroom process lifecycle", () => {
 
   it("readPid returns undefined when no pidfile exists", async () => {
     expect(await readPid(stateDir)).toBeUndefined()
+  })
+
+  it("readPidRecord tells an absent pidfile from a stale one — the difference doctor has to report", async () => {
+    expect(await readPidRecord(stateDir)).toEqual({ state: "absent" })
+
+    await writeFile(headroomPidPath(stateDir), String(process.pid), "utf8")
+    expect(await readPidRecord(stateDir)).toEqual({ state: "running", pid: process.pid })
+
+    await writeFile(headroomPidPath(stateDir), "999999999", "utf8")
+    expect(await readPidRecord(stateDir)).toEqual({ state: "stale", pid: 999_999_999 })
+
+    // An unreadable pid is still a record that says "there was a headroom".
+    await writeFile(headroomPidPath(stateDir), "not a pid", "utf8")
+    expect(await readPidRecord(stateDir)).toEqual({ state: "stale" })
   })
 
   it("isProcessAlive is true for the current process and false for an invalid pid", () => {
