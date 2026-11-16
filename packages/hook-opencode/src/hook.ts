@@ -26,7 +26,7 @@ const MERIDIAN_PROFILE_REMEDIATION = {
 export const opencodeHook: HarnessHook = {
   name: "opencode",
   // opencode-with-claude already owns Meridian's process lifecycle for this
-  // harness (spec §4.1) — this hook only ever writes profiles.json.
+  // harness — this hook only ever writes profiles.json.
   managesMeridianProcess: false,
 
   async apply(info: ConnectionInfo, ctx: HarnessApplyContext): Promise<void> {

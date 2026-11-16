@@ -53,7 +53,7 @@ export async function checkOpencodeConfigFound(cwd: string, ports?: StackPorts):
 // Fixed in @rynfar/meridian 1.62.6 (rynfar/meridian#848): OpenCode's internal
 // title/summary/compaction agents share the user's session id, and before this
 // fix they shared one turn lease too, causing HTTP 400 session_turn_conflict
-// or multi-second stalls on the user's real turn. See spec §5.
+// or multi-second stalls on the user's real turn.
 export const MIN_SAFE_MERIDIAN_VERSION = "1.62.6"
 
 /**

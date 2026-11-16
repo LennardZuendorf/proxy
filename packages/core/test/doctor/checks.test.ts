@@ -29,7 +29,7 @@ describe("checkHeadroomBinary", () => {
 
   it("reports when the executable is absent", async () => {
     const result = await checkHeadroomBinary({ PATH: "" })
-    expect(result).toEqual({ name: "headroom-binary", ok: false, message: "headroom not found on PATH — install headroom-ai" })
+    expect(result).toEqual({ name: "headroom-binary", ok: false, message: "headroom not found on PATH — install 'headroom-ai[proxy]'" })
   })
 })
 
