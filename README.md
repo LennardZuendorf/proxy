@@ -45,7 +45,7 @@ This links the `proxy` command globally.
 ```bash
 npm ci
 npm run typecheck   # tsc over the three packages, then a no-emit pass over src + tests
-npm test            # vitest — 20 files, 200 tests
+npm test            # vitest — 20 files, 200+ tests
 ```
 
 CI (`.github/workflows/ci.yml`) runs those gates on Node 20 and 22 for every PR and for
