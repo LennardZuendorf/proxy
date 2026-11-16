@@ -1,6 +1,6 @@
 import type { DoctorCheckResult } from "../types.js"
 import { parseActiveFromListPayload } from "../meridian/activation.js"
-import { classifyListener } from "../headroom/listener.js"
+import { classifyListener, describeProcess, identifyPortOccupant } from "../headroom/listener.js"
 import { access } from "node:fs/promises"
 import { constants } from "node:fs"
 import { delimiter, join } from "node:path"
@@ -10,17 +10,29 @@ export type Fetcher = (url: string) => Promise<{ ok: boolean; status: number; te
 const defaultFetch: Fetcher = (url) => fetch(url)
 
 /**
- * What `doctor` believes is serving the headroom port. When a pidfile records a
- * live headroom, a 200 from anything else on that port is a failure, not an
- * "[ok]" (issue #16: `doctor` reported `[ok] headroom-health` while the port
- * belonged to `srv-hermes-webui` and headroom was not running at all).
+ * What `doctor` expects to find serving the headroom port.
+ *
+ * A 200 on the port only proves that *something* answers; without an
+ * expectation it says nothing about whether this stack is healthy at all. That
+ * is exactly how `doctor` reported `[ok] headroom-health` on a machine where
+ * headroom was not installed and `srv-hermes-webui` (pid 2472335) had owned 8787
+ * all along — the `[fail] headroom-binary` line right above it was the truth.
+ *
+ * The three states are the three shapes a pidfile can take, and each needs a
+ * different answer. Making them a union rather than an optional pid is the
+ * point: "no pidfile" is *not* the same claim as "no expectation", and the
+ * compiler refuses to let a caller express the second by accident.
  */
-export interface HeadroomHealthExpectation {
-  /** The pid that should own the port — the responder must be it, or a process it spawned. */
-  pid: number
-  /** Port to inspect; derived from the base URL when omitted. */
-  port?: number
-}
+export type HeadroomHealthExpectation =
+  /** A pidfile records a pid that is still alive: the responder must be it (or its child). */
+  | { kind: "running"; pid: number; port?: number }
+  /** A pidfile exists but its pid is gone: headroom is not running, whatever answers. */
+  | { kind: "stale"; pidFile: string; pid?: number; port?: number }
+  /** No pidfile at all: this stack never started headroom (or lost its record). */
+  | { kind: "none"; pidFile: string; port?: number }
+
+/** The escape hatch `up` teaches, reused verbatim so the remedy is the same command. */
+const MOVE_STACK = "PROXY_HEADROOM_PORT=<free port> proxy up"
 
 function portFromBaseUrl(baseUrl: string): number | undefined {
   try {
@@ -29,6 +41,52 @@ function portFromBaseUrl(baseUrl: string): number | undefined {
   } catch {
     return undefined
   }
+}
+
+/**
+ * Who is on the port, in the words the user needs. "pid 2472335
+ * (srv-hermes-webui)" tells them it is another systemd unit — move the stack —
+ * where a bare pid only sends them to `ps`.
+ */
+function occupantClause(port: number, pid: number | undefined): string {
+  if (pid === undefined) {
+    return `port ${port} is served by a process doctor cannot identify on this platform, not headroom`
+  }
+  const label = describeProcess(pid)
+  return `port ${port} is served by pid ${pid}${label === undefined ? "" : ` (${label})`}, not headroom`
+}
+
+function unrecordedHeadroomNote(expected: Extract<HeadroomHealthExpectation, { kind: "stale" | "none" }>, pid: number): string {
+  // "Serving but not recorded" is not the same diagnosis in the two cases, and
+  // the advice differs: a stale record is cleared by `down`, while a headroom
+  // this stack never started has to be stopped before `up` can take the port.
+  if (expected.kind === "stale") {
+    const gone = expected.pid === undefined ? "it records no usable pid" : `pid ${expected.pid} is gone`
+    return `pid ${pid} is serving, but ${expected.pidFile} is stale (${gone}) — run "proxy down" then "proxy up" to record it`
+  }
+  return (
+    `pid ${pid} is serving, but no pidfile exists at ${expected.pidFile}, so this stack did not start it — ` +
+    `stop it and run "proxy up", or point the stack elsewhere: ${MOVE_STACK}`
+  )
+}
+
+function notRunningMessage(
+  expected: Extract<HeadroomHealthExpectation, { kind: "stale" | "none" }>,
+  port: number,
+  occupantPid: number | undefined,
+): string {
+  // The stale case must say what is wrong with the *record*, because that is
+  // the part the user has to clear before `up` will start cleanly.
+  const diagnosis =
+    expected.kind === "stale"
+      ? `headroom not running (stale pidfile ${expected.pidFile}` +
+        `${expected.pid === undefined ? " records no usable pid" : ` names pid ${expected.pid}, which is gone`})`
+      : `headroom not running (no pidfile at ${expected.pidFile})`
+  const remedy =
+    expected.kind === "stale"
+      ? `run "proxy down" to clear the stale record, then "proxy up"`
+      : `if headroom is installed, run "proxy up"`
+  return `${diagnosis} — ${occupantClause(port, occupantPid)}; ${remedy}, or move the stack: ${MOVE_STACK}`
 }
 
 export async function checkHeadroomBinary(env: NodeJS.ProcessEnv = process.env): Promise<DoctorCheckResult> {
@@ -54,31 +112,61 @@ export async function checkHeadroomHealth(
   try {
     const res = await fetchFn(url)
     if (!res.ok) {
-      return { name: "headroom-health", ok: res.ok, message: `headroom responded ${res.status} at ${url}` }
+      return { name: "headroom-health", ok: false, message: `headroom responded ${res.status} at ${url}` }
     }
-    const port = expected === undefined ? undefined : (expected.port ?? portFromBaseUrl(headroomBaseUrl))
-    if (expected === undefined || port === undefined) {
-      return { name: "headroom-health", ok: res.ok, message: `headroom responded ${res.status} at ${url}` }
+    // No expectation: `up`'s readiness poll, which has its own identity check
+    // around this call. Only the poll gets to read a bare 200 at face value.
+    if (expected === undefined) {
+      return { name: "headroom-health", ok: true, message: `headroom responded ${res.status} at ${url}` }
     }
-    // A 200 only proves a responder exists. Attribute it before calling this
-    // healthy: the port must belong to the headroom we expect, or to a process
-    // it spawned (a worker holding the socket is still ours).
-    const attribution = classifyListener(port, expected.pid)
-    if (attribution.status === "foreign") {
+    const port = expected.port ?? portFromBaseUrl(headroomBaseUrl)
+    if (port === undefined) {
       return {
         name: "headroom-health",
         ok: false,
-        message:
-          `something other than headroom answered ${res.status} at ${url} — port ${port} is held by pid ` +
-          `${attribution.pid ?? "an unidentified process"}, not by the recorded headroom (pid ${expected.pid}) — ` +
-          `run "proxy down" then "proxy up", or move the stack with PROXY_HEADROOM_PORT`,
+        message: `something answered ${res.status} at ${url}, but ${headroomBaseUrl} names no port, so this responder cannot be attributed to headroom`,
       }
     }
-    const who =
-      attribution.status === "ours"
-        ? ` (pid ${attribution.pid})`
-        : ` (could not confirm the responder is pid ${expected.pid} on this platform)`
-    return { name: "headroom-health", ok: true, message: `headroom responded ${res.status} at ${url}${who}` }
+
+    if (expected.kind === "running") {
+      const attribution = classifyListener(port, expected.pid)
+      if (attribution.status === "ours") {
+        return { name: "headroom-health", ok: true, message: `headroom responded ${res.status} at ${url} (pid ${attribution.pid})` }
+      }
+      if (attribution.status === "foreign") {
+        return {
+          name: "headroom-health",
+          ok: false,
+          message:
+            `headroom responded ${res.status} at ${url} — ${occupantClause(port, attribution.pid)}; ` +
+            `the recorded headroom (pid ${expected.pid}) is not the responder. Stop the occupant, or move the stack: ${MOVE_STACK}`,
+        }
+      }
+      // Could not inspect the OS. Degrade to the weaker process-liveness answer
+      // `up` also falls back on, rather than failing a healthy stack.
+      return {
+        name: "headroom-health",
+        ok: true,
+        message: `headroom responded ${res.status} at ${url} (could not confirm the responder is pid ${expected.pid} on this platform)`,
+      }
+    }
+
+    // Stale or absent pidfile: nothing records a live headroom, so the port has
+    // to be attributed on its own. A 200 from anybody else is the failure this
+    // check exists to report, never an `[ok]`.
+    const occupant = identifyPortOccupant(port)
+    if (occupant.status === "headroom") {
+      return {
+        name: "headroom-health",
+        ok: true,
+        message: `headroom responded ${res.status} at ${url} (${unrecordedHeadroomNote(expected, occupant.pid)})`,
+      }
+    }
+    return {
+      name: "headroom-health",
+      ok: false,
+      message: notRunningMessage(expected, port, occupant.status === "foreign" ? occupant.pid : undefined),
+    }
   } catch (error) {
     return { name: "headroom-health", ok: false, message: `headroom unreachable at ${url}: ${(error as Error).message}` }
   }

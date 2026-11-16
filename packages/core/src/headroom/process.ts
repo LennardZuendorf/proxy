@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process"
 import { closeSync, openSync } from "node:fs"
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises"
+import { access, mkdir, readFile, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 
 export interface SpawnedProcessHandle {
@@ -38,6 +38,11 @@ export function headroomLogPath(stateDir: string): string {
   return join(stateDir, "headroom.log")
 }
 
+/** Where the pid of the headroom this stack started is recorded. */
+export function headroomPidPath(stateDir: string): string {
+  return pidFilePath(stateDir)
+}
+
 export async function readPid(stateDir: string): Promise<number | undefined> {
   try {
     const raw = await readFile(pidFilePath(stateDir), "utf8")
@@ -46,6 +51,32 @@ export async function readPid(stateDir: string): Promise<number | undefined> {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined
     throw error
+  }
+}
+
+/**
+ * The three states a pidfile can be in — which `readPid` deliberately flattens
+ * to `pid | undefined`. `doctor` needs the difference: a *missing* pidfile and a
+ * pidfile naming a pid that is gone are different diagnoses (issue: `doctor`
+ * reported `[ok] headroom-health` on a box with no pidfile at all, while
+ * `srv-hermes-webui` answered 8787).
+ */
+export type HeadroomPidRecord =
+  | { state: "running"; pid: number }
+  | { state: "stale"; pid?: number }
+  | { state: "absent" }
+
+export async function readPidRecord(stateDir: string): Promise<HeadroomPidRecord> {
+  const pid = await readPid(stateDir)
+  if (pid !== undefined) return isProcessAlive(pid) ? { state: "running", pid } : { state: "stale", pid }
+  // No usable pid in the file: either there is no file at all, or one exists
+  // with contents we cannot read a pid out of. Both are "not running", but the
+  // message must say which, so probe for the file rather than guess.
+  try {
+    await access(pidFilePath(stateDir))
+    return { state: "stale" }
+  } catch {
+    return { state: "absent" }
   }
 }
 

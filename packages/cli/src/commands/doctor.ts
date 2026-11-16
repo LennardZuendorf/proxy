@@ -2,8 +2,8 @@ import {
   buildConnectionInfo,
   checkHeadroomBinary,
   checkHeadroomHealth,
-  isProcessAlive,
-  readPid,
+  headroomPidPath,
+  readPidRecord,
   resolvePorts,
   resolveStateDir,
   type DoctorCheck,
@@ -21,13 +21,21 @@ export async function runDoctor(checks: DoctorCheck[]): Promise<{ ok: boolean; r
 }
 
 /**
- * The headroom this machine believes it has: the pid its pidfile records, while
- * that process is still alive. Without one there is nothing to attribute the
- * port to, so the health check stays the plain status probe it always was.
+ * What this machine believes about its headroom, in the exact shape the health
+ * check needs: a live recorded pid, a stale record, or no record at all.
+ *
+ * `doctor` used to pass nothing when there was no live pid, and the check — with
+ * no expectation — read any 2xx on the port as healthy. That is how this box
+ * reported `[ok] headroom-health` with headroom not installed and
+ * `srv-hermes-webui` answering 8787. "No live pid" is a diagnosis, not the
+ * absence of one, so it is passed through as such.
  */
-async function recordedHeadroom(stateDir: string): Promise<HeadroomHealthExpectation | undefined> {
-  const pid = await readPid(stateDir)
-  return pid !== undefined && isProcessAlive(pid) ? { pid } : undefined
+async function headroomExpectation(stateDir: string): Promise<HeadroomHealthExpectation> {
+  const record = await readPidRecord(stateDir)
+  if (record.state === "running") return { kind: "running", pid: record.pid }
+  const pidFile = headroomPidPath(stateDir)
+  if (record.state === "stale") return { kind: "stale", pidFile, pid: record.pid }
+  return { kind: "none", pidFile }
 }
 
 export function defaultDoctorChecks(
@@ -41,12 +49,13 @@ export function defaultDoctorChecks(
   // active — today only `opencodeHook` — so a second hook adds an
   // implementation of `HarnessHook`, not a branch here.
   //
-  // The health check is told which pid should own the port (issue #16): an
-  // `[ok]` from whatever happens to answer 8787 is how `doctor` reassured a user
-  // whose headroom was dead and whose port belonged to another service.
+  // The health check is told which headroom to expect, or that there is none
+  // (issue #16): an `[ok]` from whatever happens to answer 8787 is how `doctor`
+  // reassured a user whose headroom was dead and whose port belonged to another
+  // service.
   return [
     () => checkHeadroomBinary(),
-    async () => checkHeadroomHealth(info.headroomBaseUrl, undefined, await recordedHeadroom(stateDir)),
+    async () => checkHeadroomHealth(info.headroomBaseUrl, undefined, await headroomExpectation(stateDir)),
     ...opencodeHook.checks({ cwd, ports }),
   ]
 }

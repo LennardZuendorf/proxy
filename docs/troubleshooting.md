@@ -71,7 +71,10 @@ own checks alongside these, not replace them.
 
 Sends `GET /health` to the local Headroom instance
 (`http://127.0.0.1:8787/health` by default, or the `PROXY_HEADROOM_PORT` /
-`HEADROOM_PORT` override — see the README's Ports section) and reports the HTTP status.
+`HEADROOM_PORT` override — see the README's Ports section), reports the HTTP
+status, and attributes the answer: a `200` is only `[ok]` when the socket
+belonging to it is headroom's, or when no headroom is recorded and the process
+that holds it is one.
 
 - **Fails with "unreachable"**: Headroom isn't running, or is listening on a
   different port than `proxy` expects. Check `headroom.log` for a crash, and
@@ -79,14 +82,25 @@ Sends `GET /health` to the local Headroom instance
 - **Fails with a non-2xx status**: Headroom is up but unhealthy — check
   `headroom.log` for the specific error; this is Headroom's own health
   response, not something `proxy` can diagnose further.
-- **Fails with "something other than headroom answered 200"**: the port is
-  answering, but the process that owns the listening socket is not the headroom
-  the pidfile records (its pid is named in the message). This is the
-  `srv-hermes-webui`-on-8787 case ([issue #16](https://github.com/LennardZuendorf/proxy/issues/16)):
-  `up` used to accept that `200`, rewrite both config files at the other
-  service, and exit 0 while headroom died of `EADDRINUSE`. Now both `up` and
-  `doctor` fail, name the pid that holds the port, and point at
-  `PROXY_HEADROOM_PORT`.
+- **Fails naming the port's occupant** — `port 8787 is served by pid 2472335
+  (srv-hermes-webui), not headroom`: the port is answering, but the process
+  holding the listening socket is not headroom, so that `200` says nothing
+  about this stack. The message names the pid and, where the OS will say
+  (Linux), the systemd unit that holds it. This is the `srv-hermes-webui`-on-8787
+  case ([issue #16](https://github.com/LennardZuendorf/proxy/issues/16)): `up`
+  used to accept that `200`, rewrite both config files at the other service, and
+  exit 0 while headroom died of `EADDRINUSE`. Now both `up` and `doctor` fail,
+  name the pid that holds the port, and point at `PROXY_HEADROOM_PORT`.
+- **Fails with `headroom not running (no pidfile …)` or `(stale pidfile …)`**:
+  no pidfile records a live headroom, so a `200` on the port cannot be attributed
+  to one. A pidfile naming a pid that is gone is reported as stale (run
+  `proxy down` to clear the record); a machine that never ran `proxy up` has no
+  pidfile at all. Both used to be `[ok]` on any `200` — printing that
+  contradiction (`[fail] headroom-binary` next to `[ok] headroom-health`) is what
+  this check did. One case in this branch does pass, with a note: the port is
+  held by a process that *is* headroom by name but which this stack did not
+  start, so the message says so and tells you to stop it and run `proxy up`, or
+  to move the stack.
 - **Fails with `EADDRINUSE` in the log / `up` never reaches health on that host**:
   something else owns the port (on the home server it is `srv-hermes-webui` on 8787).
   Move the stack instead of the service: `PROXY_HEADROOM_PORT=9000 proxy up`.
