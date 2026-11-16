@@ -45,7 +45,7 @@ This links the `proxy` command globally.
 ```bash
 npm ci
 npm run typecheck   # tsc over the three packages, then a no-emit pass over src + tests
-npm test            # vitest — 18 files, 125 tests
+npm test            # vitest — 20 files, 200 tests
 ```
 
 CI (`.github/workflows/ci.yml`) runs those gates on Node 20 and 22 for every PR and for
@@ -71,24 +71,36 @@ behavior, but not run as a live stack. See Known limitations.
 
 Run from your OpenCode project directory. In order:
 
-1. Writes Meridian's `profiles.json` (`~/.config/meridian/profiles.json`) with a
-   `via-headroom` `api`-type profile first in the list, pointing at Headroom's base URL.
-   Writing this before anything else means the profile is already in place if Meridian
-   starts later on its own.
-2. Applies the OpenCode hook, which writes `opencode.json` with the provider config
-   needed to route through Headroom.
-3. Checks for an already-running, healthy `headroom` process recorded from a previous
+1. Validates Meridian's `profiles.json` (`~/.config/meridian/profiles.json`) — and writes
+   nothing yet. If the file exists it must parse as JSON and hold a list; anything else
+   (malformed JSON, an object where the list should be) aborts `up` here with the
+   actionable error, *before* Headroom is spawned and before either config file is
+   touched. A missing file just means "no profiles yet".
+2. Checks for an already-running, healthy `headroom` process recorded from a previous
    `up`; if one is healthy, reuses it. Otherwise spawns `headroom proxy` and polls its
-   `/health` endpoint (up to 8 attempts, 250ms apart) until it responds, and fails with
-   a pointer to the log file if it never comes up. A `200` is not enough on its own: the
-   listening socket must belong to the headroom this run started (or a process it
-   spawned), because anything can answer on a port that is already taken — see
+   `/health` endpoint for up to 60 s (240 attempts, 250 ms apart), printing one
+   "still waiting" line after the first miss, and fails with a pointer to the log file
+   if it never comes up. A `200` is not enough on its own: the listening socket must
+   belong to the headroom this run started (or a process it spawned), because anything
+   can answer on a port that is already taken — see
    [issue #16](https://github.com/LennardZuendorf/proxy/issues/16). A port held by
-   something else is a failure, and neither config file is written.
-4. Once Headroom is confirmed healthy, activates the `via-headroom` Meridian profile
-   over HTTP. If Meridian isn't running yet, this is a no-op — the profile was already
-   written first, so Meridian picks it up automatically once it starts (it's normally
-   started by the `opencode-with-claude` plugin, not by `proxy`).
+   something else is a failure.
+3. Only once Headroom answers writes the two config files: Meridian's `profiles.json`
+   with a `via-headroom` `api`-type profile first in the list, pointing at Headroom's
+   base URL, then `opencode.json` (via the OpenCode hook) with the provider config
+   needed to route through Headroom. Writing them after the health check is what keeps
+   `opencode.json` from ever pointing at a dead port; if the start never becomes healthy,
+   neither file is written.
+4. Once both files are written, activates the `via-headroom` Meridian profile over HTTP.
+   If Meridian isn't running yet, this is a no-op — the profile is already listed first,
+   so Meridian picks it up automatically once it starts (it's normally started by the
+   `opencode-with-claude` plugin, not by `proxy`).
+
+A failed run leaves nothing behind. Both files are snapshotted before they are written
+and restored byte for byte if either write fails, so `profiles.json` is never left
+rewritten while `opencode.json` points somewhere else; and a headroom that never becomes
+healthy is stopped together with its pidfile, so the next `proxy up` starts clean instead
+of refusing with "run `proxy down` first".
 
 `proxy doctor` re-checks Headroom's `/health` endpoint plus whatever checks the active
 harness hook defines (currently the OpenCode hook), and prints an `ok`/`fail` line per
@@ -98,17 +110,31 @@ a `200` from any other process on that port is a `fail`, not an `ok`.
 ### Ports
 
 The stack listens on `127.0.0.1:8787` (Headroom) and `127.0.0.1:3456` (Meridian) by
-default. Override either when one of them is already taken:
+default. The Headroom port is one `proxy` can move on its own; the Meridian variable
+only tells `proxy` where to look for Meridian:
 
 | Variable | Port it moves | Default |
 | --- | --- | --- |
-| `PROXY_HEADROOM_PORT` | Headroom proxy | `8787` |
+| `PROXY_HEADROOM_PORT` | Headroom proxy — passed to the process `up` starts, and written into the config as the Headroom URL | `8787` |
 | `HEADROOM_PORT` | Headroom proxy (honoured, so Headroom's own variable works) | `8787` |
-| `PROXY_MERIDIAN_PORT` | Meridian | `3456` |
+| `PROXY_MERIDIAN_PORT` | The Meridian URL `proxy` points at (activation and `doctor`) — **not** Meridian's own listen port | `3456` |
 
 `PROXY_HEADROOM_PORT` wins over `HEADROOM_PORT` when both are set. `up` and `doctor`
-resolve the same variables, so a moved stack is written *and* checked at the new port —
-`doctor` will not report a correctly-routed config as broken.
+resolve the same variables, so a moved Headroom port is written *and* checked at the new
+port — `doctor` will not report a correctly-routed config as broken.
+
+`PROXY_MERIDIAN_PORT` is not a Meridian setting: nothing in this repo writes Meridian's
+listen port, and `proxy` never starts Meridian (`managesMeridianProcess: false` — the
+`opencode-with-claude` plugin owns that process). It only changes where `proxy` *looks*
+for Meridian: the URL its activation call posts to, and the URL `doctor`'s
+`meridian-profile` check probes. Set it on its own and nothing moves — if Meridian's own
+config still says `3456`, `proxy up` writes `profiles.json` and then activates a profile
+over HTTP at a port nothing answers on (logged as "meridian is not running yet"), while
+`doctor` reports `meridian-profile` unreachable even though Meridian is running. That is
+the silent split-brain the `meridian-profile` section of
+[`docs/troubleshooting.md`](docs/troubleshooting.md) describes: `proxy` and the plugin
+each have their own idea of where Meridian lives. Move Meridian's listen port in
+Meridian's own config first, then set `PROXY_MERIDIAN_PORT` to the same value.
 
 ```bash
 PROXY_HEADROOM_PORT=9000 proxy up      # 8787 already taken? move it

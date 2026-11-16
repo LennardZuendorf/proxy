@@ -42,7 +42,7 @@ export async function checkHeadroomBinary(env: NodeJS.ProcessEnv = process.env):
       // Continue through PATH until an executable is found.
     }
   }
-  return { name: "headroom-binary", ok: false, message: "headroom not found on PATH — install headroom-ai" }
+  return { name: "headroom-binary", ok: false, message: "headroom not found on PATH — install 'headroom-ai[proxy]'" }
 }
 
 export async function checkHeadroomHealth(

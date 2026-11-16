@@ -16,17 +16,17 @@ export interface HarnessCheckContext {
 }
 
 /**
- * A pure translator from `ConnectionInfo` to one harness's own config format
- * (spec §4). `core` only ever imports this interface, never a concrete
- * implementation — `hook-opencode` (or a future `hook-claude-code`) provides
- * the object, and `cli` picks one. This is what makes "the same core
- * capability is used by one hook and deliberately declined by another" (spec
- * §4.1, on Meridian process ownership) an actual property of the code rather
- * than a decision that had nowhere to live except scattered `if`s in the CLI.
+ * A pure translator from `ConnectionInfo` to one harness's own config format.
+ * `core` only ever imports this interface, never a concrete implementation —
+ * `hook-opencode` (or a future `hook-claude-code`) provides the object, and
+ * `cli` picks one. This is what makes "the same core capability is used by one
+ * hook and deliberately declined by another" — Meridian process ownership is
+ * the declined one — an actual property of the code rather than a decision
+ * that had nowhere to live except scattered `if`s in the CLI.
  */
 export interface HarnessHook {
   name: string
-  /** True if this harness's own tooling already owns Meridian's process lifecycle (spec §4.1). */
+  /** True if this harness's own tooling already owns Meridian's process lifecycle. */
   managesMeridianProcess: boolean
   /** Write this harness's config so its traffic routes through `info`. */
   apply(info: ConnectionInfo, ctx: HarnessApplyContext): Promise<void>
