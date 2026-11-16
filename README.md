@@ -76,11 +76,14 @@ Run from your OpenCode project directory. In order:
    (malformed JSON, an object where the list should be) aborts `up` here with the
    actionable error, *before* Headroom is spawned and before either config file is
    touched. A missing file just means "no profiles yet".
-2. Checks for an already-running, healthy `headroom` process recorded from a previous
-   `up`; if one is healthy, reuses it. Otherwise spawns `headroom proxy` and polls its
-   `/health` endpoint for up to 60 s (240 attempts, 250 ms apart), printing one
-   "still waiting" line after the first miss, and fails with a pointer to the log file
-   if it never comes up. A `200` is not enough on its own: the listening socket must
+2. Checks for a headroom recorded by a previous `up`: if that pid is alive and
+   answering `/health` it is reused. If the pid is alive but not answering, `up`
+   stops here and tells you to run `proxy down` first — it does not spawn a second
+   one. Only with no live record does it spawn `headroom proxy`, then poll
+   `/health` for up to 60 s (240 attempts, 250 ms apart), logging one
+   `waiting up to 60s for headroom to answer … — a cold start loads its models`
+   line after the first miss, and failing with a pointer to the log file if it
+   never comes up. A `200` is not enough on its own: the listening socket must
    belong to the headroom this run started (or a process it spawned), because anything
    can answer on a port that is already taken — see
    [issue #16](https://github.com/LennardZuendorf/proxy/issues/16). A port held by
