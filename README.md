@@ -1,4 +1,85 @@
-# proxy
+# rproxy
+
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="assets/brand/icon-light.svg">
+  <img src="assets/brand/icon.svg" width="72" height="72" alt="rproxy">
+</picture>
+
+rproxy is a local Rust router for coding clients. Pick `rproxy/genius` in Oh My Pi (OMP) for Claude through Meridian, or `rproxy/chatgpt` for your ChatGPT subscription. OMP executes the tools.
+
+## Install rproxy
+
+From this checkout, install the binary with Cargo. [Rustup](https://rustup.rs/) selects the Rust version pinned in `rust-toolchain.toml`.
+
+```sh
+cargo install --path . --locked
+rproxy --version
+```
+
+Cargo installs to `~/.cargo/bin` by default. Include that directory in your shell's `PATH`. To install directly from Git once this change is on the default branch, use `cargo install --git https://github.com/LennardZuendorf/proxy --locked rproxy`.
+
+## Start rproxy and connect OMP
+
+1. Install Meridian on your PATH and sign in to Claude if needed. Meridian requires Node.js 22 or newer. [Meridian installation](https://github.com/rynfar/meridian#quick-start)
+
+   ```sh
+   npm install -g @rynfar/meridian
+   claude login
+   ```
+
+2. Start the router from any directory.
+
+   ```sh
+   rproxy
+   ```
+
+   The router listens at `127.0.0.1:8788` and uses Meridian at `127.0.0.1:3456`. If Meridian is already running, the router attaches to it. Ctrl-C stops the router and any Meridian process it started. Set `GENIUS_MODEL` to select a specific catalog ID, `MERIDIAN_API_KEY` for a protected Meridian instance, or `PROXY_ADDR` and `MERIDIAN_ADDR` for different loopback addresses.
+
+3. In a second terminal at the repo root, try the [OMP provider configuration](examples/omp/models.yml) in a temporary profile. For everyday use, merge the `rproxy` entry under `providers` in `~/.omp/agent/models.yml`. If you change the listener port, update `baseUrl` as well.
+
+   ```sh
+   smoke_dir=$(mktemp -d)
+   mkdir "$smoke_dir/agent" "$smoke_dir/work"
+   cp examples/omp/models.yml "$smoke_dir/agent/models.yml"
+   uuidgen > "$smoke_dir/work/marker.txt"
+   PI_CODING_AGENT_DIR="$smoke_dir/agent" omp --cwd "$smoke_dir/work" --model rproxy/genius --offline --no-title --no-tools --tools read
+   ```
+
+4. Ask **Use the read tool on marker.txt and tell me the marker.** Verify that OMP shows a read tool call and that its answer matches the file. In the same conversation ask **What marker did you read earlier? Answer from this conversation.** In Meridian's request logs, verify that the main follow-up shows `lineage=continuation` without `replay=`. Start a fresh OMP session and check that Meridian creates a new lineage. Cache-read tokens alone cannot distinguish SDK continuation from history replay. [Meridian session diagnostics](https://github.com/rynfar/meridian/blob/main/docs/configuration.md#reading-the-log)
+
+### ChatGPT in OMP
+
+The same local provider exposes `chatgpt` over the Responses API. On macOS, sign in once with `rproxy login chatgpt` (from a source checkout, `cargo run --locked -- login chatgpt`). Complete Rig's ChatGPT sign-in in your browser. The proxy uses macOS Keychain for this account.
+
+Start the router normally, merge the [two-model provider example](examples/omp/models.yml) into your OMP profile and launch:
+
+```sh
+omp --model rproxy/chatgpt
+```
+
+Set `CHATGPT_MODEL` when starting the proxy to pin a ChatGPT model available on your plan. Each alias has one upstream.
+
+### Show the rproxy icon in OMP
+
+Copy [icon-512.png](assets/brand/icon-512.png) next to your active OMP `models.yml` as `rproxy.png`. Add the icon mapping at the top level, alongside `providers`:
+
+```yaml
+providerIcons:
+  rproxy: rproxy.png
+```
+
+### Verify the Rust proxy locally
+
+Run the contract test with Rust and Python 3. It starts an isolated proxy and a temporary HTTP server on loopback. It checks partial streams, tool results, session identity, error forwarding and the behavior when Meridian disconnects.
+
+```sh
+cargo build --locked
+python3 tests/meridian_loopback.py target/debug/rproxy
+python3 tests/meridian_lifecycle.py target/debug/rproxy
+python3 tests/rig_chatgpt.py target/debug/rproxy
+```
+
+## TypeScript supervisor
 
 A supervisor for running [OpenCode](https://opencode.ai) on top of
 [Headroom](https://github.com/headroomlabs-ai/headroom) (context-compression proxy) and
@@ -16,7 +97,7 @@ It does not implement compression or auth itself, and it does not fork or patch 
 tool — it consumes Headroom and Meridian as-is. `proxy` is orchestration only: process
 lifecycle, config generation, and health diagnostics across both.
 
-## Prerequisites
+### Prerequisites
 
 - `headroom` on `PATH` (provided by the context-compression package; install with
   `pipx install 'headroom-ai[proxy]'`, `uv tool install 'headroom-ai[proxy]'`, or
@@ -28,7 +109,7 @@ lifecycle, config generation, and health diagnostics across both.
 - [OpenCode](https://opencode.ai) itself installed
 - Node.js >= 20
 
-## Install
+### Install the TypeScript supervisor
 
 Not published to npm yet. Install from a clone:
 

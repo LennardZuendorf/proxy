@@ -1,0 +1,24 @@
+[package]
+name = "rproxy"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+repository = "https://github.com/LennardZuendorf/proxy"
+description = "Local LLM router for coding clients"
+include = ["/src/**", "/README.md", "Cargo.lock", "rust-toolchain.toml", "examples/omp/models.yml", "assets/brand/**", "tests/*.py"]
+publish = false
+
+[dependencies]
+rig-core = { version = "=0.47.2", default-features = false, features = ["reqwest", "rustls"] }
+rig-reqwest = { version = "=0.47.2", default-features = false, features = ["rustls"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "process", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7"
+security-framework-sys = "2"
