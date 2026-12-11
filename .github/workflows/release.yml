@@ -1,0 +1,265 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Candidate ref to build without publishing
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.candidate.outputs.sha }}
+      version: ${{ steps.candidate.outputs.version }}
+      tag: ${{ steps.candidate.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.candidate || github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - id: candidate
+        env:
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse 'HEAD^{commit}')
+          version=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "rproxy"))')
+          if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo 'Cargo version is not a stable numeric version' >&2; exit 1
+          fi
+          tag="v$version"
+          if [[ "$EVENT" == push ]]; then
+            [[ "$TAG" == "$tag" ]] || { echo 'Tag and Cargo version differ' >&2; exit 1; }
+            git merge-base --is-ancestor "$sha" "origin/$DEFAULT_BRANCH" || { echo 'Tag is not on default branch' >&2; exit 1; }
+          fi
+          printf 'sha=%s\nversion=%s\ntag=%s\n' "$sha" "$version" "$tag" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: resolve
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.resolve.outputs.version }}
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Test release packaging
+        run: |
+          python3 tests/release_packaging.py
+          python3 tests/release_publish.py
+          python3 -m unittest scripts/test_update_homebrew.py
+      - name: Build and test
+        run: |
+          set -euo pipefail
+          cargo test --release --locked --target "$TARGET"
+          cargo build --release --locked --target "$TARGET"
+          binary="target/$TARGET/release/rproxy"
+          for test in meridian_loopback meridian_lifecycle rig_chatgpt settings_routing background_control; do
+            python3 "tests/$test.py" "$binary"
+          done
+      - name: Check Linux compatibility floor
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          binary="target/$TARGET/release/rproxy"
+          objdump -T "$binary" | python3 -c 'import re,sys; versions=[tuple(map(int,m)) for m in re.findall(r"\bGLIBC_(\d+)\.(\d+)\b",sys.stdin.read())]; assert versions and max(versions) <= (2,39), f"unsupported glibc: {max(versions, default=None)}"'
+          docker run --rm -v "$PWD/$binary:/rproxy:ro" ubuntu:24.04 /rproxy --version | grep -Fx "rproxy $VERSION"
+      - name: Package and run extracted executable
+        run: |
+          set -euo pipefail
+          python3 scripts/third-party-notices.py --target "$TARGET" > THIRD-PARTY-NOTICES.txt
+          python3 scripts/package-release.py package "$VERSION" "$TARGET" "target/$TARGET/release/rproxy" LICENSE THIRD-PARTY-NOTICES.txt dist
+          mkdir extracted
+          tar -xzf "dist/rproxy-$VERSION-$TARGET.tar.gz" -C extracted
+          [[ "$(extracted/rproxy --version)" == "rproxy $VERSION" ]]
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  assemble:
+    needs: [resolve, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Verify candidate
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          python3 scripts/package-release.py checksums "$VERSION" dist
+          python3 scripts/package-release.py verify "$VERSION" dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-release
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && github.repository == 'LennardZuendorf/proxy'
+    needs: [resolve, assemble]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          fetch-depth: 0
+      - name: Recheck source tag
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ $(gh repo view --json visibility --jq .visibility) != PUBLIC ]]; then
+            echo 'Make the Proxy repository public before publishing a release.' >&2
+            exit 1
+          fi
+          git fetch origin "refs/tags/$TAG:refs/tags/$TAG"
+          [[ "$(git rev-parse "refs/tags/$TAG^{commit}")" == "$SHA" ]]
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-release
+          path: dist
+      - name: Publish and verify public downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: python3 scripts/publish-release.py "$TAG" "$VERSION" dist
+
+  brew-linux-arm:
+    name: Homebrew smoke test (Linux arm64)
+    needs: [resolve, publish]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    env:
+      VERSION: ${{ needs.resolve.outputs.version }}
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: LennardZuendorf/homebrew-tap
+          ref: main
+          path: tap
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-release
+          path: dist
+      - name: Install, test and remove the public package
+        shell: bash
+        run: |
+          set -euo pipefail
+          eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          token=LennardZuendorf/tap/rproxy
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/rproxy-config"
+          mkdir -p "$XDG_CONFIG_HOME/rproxy"
+          marker="$XDG_CONFIG_HOME/rproxy/settings.json"
+          printf '{}\n' > "$marker"
+
+          brew tap --custom-remote LennardZuendorf/tap "$PWD/tap"
+          if grep -qx trust <<< "$(brew commands --quiet)"; then
+            brew trust --tap LennardZuendorf/tap
+          fi
+          if [[ -f tap/Formula/rproxy.rb ]]; then
+            result=$(python3 scripts/update-homebrew.py update "$VERSION" dist/SHA256SUMS tap)
+            if [[ "$result" == older ]]; then
+              exit 0
+            fi
+            brew install "$token"
+            if [[ "$result" == changed ]]; then
+              cp tap/Formula/rproxy.rb "$(brew --repository LennardZuendorf/tap)/Formula/rproxy.rb"
+              brew upgrade "$token"
+            fi
+          else
+            python3 scripts/update-homebrew.py bootstrap "$VERSION" dist/SHA256SUMS tap
+            cp tap/Formula/rproxy.rb "$(brew --repository LennardZuendorf/tap)/Formula/rproxy.rb"
+            brew install "$token"
+          fi
+          brew test "$token"
+          test "$("$(brew --prefix "$token")/bin/rproxy" --version)" = "rproxy $VERSION"
+          test "$(cat "$marker")" = '{}'
+          brew uninstall "$token"
+          test "$(cat "$marker")" = '{}'
+
+  tap:
+    name: Propose Homebrew tap update
+    needs: [resolve, publish, brew-linux-arm]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: rproxy-homebrew-tap
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: LennardZuendorf/homebrew-tap
+          ref: main
+          path: tap
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-release
+          path: dist
+      - name: Open or reuse the tap PR
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${GH_TOKEN:?Set HOMEBREW_TAP_TOKEN with Contents and Pull requests write access to the tap}"
+          gh auth setup-git --hostname github.com
+          bash scripts/open-homebrew-pr.sh "$VERSION" dist/SHA256SUMS tap

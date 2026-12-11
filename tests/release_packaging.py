@@ -1,0 +1,44 @@
+import os
+import pathlib
+import subprocess
+import tempfile
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / 'scripts/package-release.py'
+TARGETS = ['aarch64-apple-darwin', 'x86_64-apple-darwin', 'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu']
+
+class Packaging(unittest.TestCase):
+    def test_archives_and_checksums_detect_missing_or_corrupt_assets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp)
+            binary = path / 'rproxy'
+            binary.write_text('#!/bin/sh\necho rproxy 1.2.3\n')
+            binary.chmod(0o755)
+            license_file = path / 'LICENSE'
+            license_file.write_text('license')
+            notices = path / 'THIRD-PARTY-NOTICES.txt'
+            notices.write_text('notices')
+            dist = path / 'dist'
+            for target in TARGETS:
+                subprocess.run(['python3', str(SCRIPT), 'package', '1.2.3', target, str(binary), str(license_file), str(notices), str(dist)], check=True)
+            subprocess.run(['python3', str(SCRIPT), 'checksums', '1.2.3', str(dist)], check=True)
+            subprocess.run(['python3', str(SCRIPT), 'verify', '1.2.3', str(dist)], check=True)
+            archive = dist / 'rproxy-1.2.3-aarch64-apple-darwin.tar.gz'
+            archive.write_bytes(b'corrupt')
+            self.assertNotEqual(subprocess.run(['python3', str(SCRIPT), 'verify', '1.2.3', str(dist)]).returncode, 0)
+            archive.unlink()
+            self.assertNotEqual(subprocess.run(['python3', str(SCRIPT), 'checksums', '1.2.3', str(dist)]).returncode, 0)
+
+    def test_rejects_bad_version_and_binary_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp)
+            binary = path / 'rproxy'
+            binary.write_text('#!/bin/sh\necho wrong\n')
+            binary.chmod(0o755)
+            for version in ('v1.2.3', '1.2.3'):
+                result = subprocess.run(['python3', str(SCRIPT), 'package', version, TARGETS[0], str(binary), __file__, __file__, tmp])
+                self.assertNotEqual(result.returncode, 0)
+
+if __name__ == '__main__':
+    unittest.main()
