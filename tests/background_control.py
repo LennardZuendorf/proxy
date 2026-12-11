@@ -1,5 +1,6 @@
 """Run python3 tests/background_control.py target/debug/rproxy on Unix."""
 import os
+import json
 import signal
 import socket
 import subprocess
@@ -8,7 +9,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from meridian_lifecycle import alive, install_fixture, pids, running, unused_ports, wait_for
+from meridian_lifecycle import MODEL, alive, install_fixture, pids, running, unused_ports, wait_for
 
 
 def main(binary):
@@ -22,6 +23,10 @@ def main(binary):
             "TEST_STATE": temp, "PROXY_ADDR": f"127.0.0.1:{proxy_port}",
             "MERIDIAN_ADDR": f"127.0.0.1:{upstream_port}",
         }
+
+        config = state / "rproxy" / "settings.json"
+        config.parent.mkdir()
+        config.write_text(json.dumps({"aliases": {"genius": {"primary": {"provider": "meridian", "model": MODEL}}}}))
 
         def cmd(action, success=True):
             result = subprocess.run([binary, action], env=env, text=True, capture_output=True, timeout=60)

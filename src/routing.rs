@@ -120,15 +120,22 @@ async fn attempt(
     uri: &Uri,
     headers: &HeaderMap,
     payload: Map<String, Value>,
-) -> Response {
+    skip: Option<&Target>,
+) -> Option<(Response, Option<Target>)> {
+    if target.model != "auto" && skip == Some(target) {
+        return None;
+    }
     let (provider, model, mut response) = match target.provider {
         Provider::Meridian => {
             if let Err(status) = proxy.ready_meridian().await {
-                return api_error(
-                    status,
-                    "api_error",
-                    "Meridian is unavailable. Check its address and credentials.",
-                );
+                return Some((
+                    api_error(
+                        status,
+                        "api_error",
+                        "Meridian is unavailable. Check its address and credentials.",
+                    ),
+                    None,
+                ));
             }
             let model = if target.model == "auto" {
                 match meridian::probe(&proxy.client, proxy.meridian, proxy.api_key.as_ref(), None)
@@ -136,16 +143,22 @@ async fn attempt(
                 {
                     Ok(model) => model,
                     Err(err) => {
-                        return api_error(
-                            meridian::catalog_status(&err),
-                            "api_error",
-                            "Could not resolve a Meridian Opus model. Check the upstream catalog and credentials.",
-                        );
+                        return Some((
+                            api_error(
+                                meridian::catalog_status(&err),
+                                "api_error",
+                                "Could not resolve a Meridian Opus model. Check the upstream catalog and credentials.",
+                            ),
+                            None,
+                        ));
                     }
                 }
             } else {
                 target.model.clone()
             };
+            if skip.is_some_and(|prior| prior.provider == target.provider && prior.model == model) {
+                return None;
+            }
             let headers = upstream_headers(headers.clone(), proxy);
             let response = if uri.path() == "/v1/messages" {
                 rig_meridian::forward(proxy.meridian, &model, uri.clone(), headers, payload).await
@@ -159,11 +172,16 @@ async fn attempt(
             }
             ("meridian", model, response)
         }
-        Provider::Chatgpt => (
-            "chatgpt",
-            target.model.clone(),
-            chatgpt::responses(&target.model, headers, payload).await,
-        ),
+        Provider::Chatgpt => {
+            if skip == Some(target) {
+                return None;
+            }
+            (
+                "chatgpt",
+                target.model.clone(),
+                chatgpt::responses(&target.model, headers, payload).await,
+            )
+        }
     };
     response
         .headers_mut()
@@ -174,7 +192,13 @@ async fn attempt(
     if let Ok(value) = HeaderValue::from_str(&model) {
         response.headers_mut().insert("x-rproxy-model", value);
     }
-    response
+    Some((
+        response,
+        Some(Target {
+            provider: target.provider,
+            model,
+        }),
+    ))
 }
 
 pub(crate) async fn inference(
@@ -211,6 +235,13 @@ pub(crate) async fn inference(
             "Unknown model alias.",
         );
     };
+    let Some(primary_target) = alias.primary.as_ref() else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "configuration_error",
+            &format!("Alias {name} is unmapped. Run rproxy provider connect."),
+        );
+    };
     if uri.path() == "/v1/messages" && !alias.messages() {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -219,9 +250,20 @@ pub(crate) async fn inference(
         );
     }
     let Some(fallback) = &alias.fallback else {
-        return attempt(&proxy, &alias.primary, "primary", &uri, &headers, payload).await;
+        return attempt(
+            &proxy,
+            primary_target,
+            "primary",
+            &uri,
+            &headers,
+            payload,
+            None,
+        )
+        .await
+        .unwrap()
+        .0;
     };
-    if alias.primary.provider != fallback.provider && stored_history(&payload) {
+    if primary_target.provider != fallback.provider && stored_history(&payload) {
         return api_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
@@ -230,17 +272,31 @@ pub(crate) async fn inference(
     }
     // Opaque state cannot also be used with a different model of the same provider.
     let can_retry = uri.path() == "/v1/messages" || portable_history(&payload);
-    let primary = attempt(
+    let (primary, resolved_primary) = attempt(
         &proxy,
-        &alias.primary,
+        primary_target,
         "primary",
         &uri,
         &headers,
         payload.clone(),
+        None,
     )
-    .await;
-    if can_retry && retryable(&primary) {
-        return attempt(&proxy, fallback, "fallback", &uri, &headers, payload).await;
+    .await
+    .unwrap();
+    if can_retry
+        && retryable(&primary)
+        && let Some((response, _)) = attempt(
+            &proxy,
+            fallback,
+            "fallback",
+            &uri,
+            &headers,
+            payload,
+            resolved_primary.as_ref(),
+        )
+        .await
+    {
+        return response;
     }
     primary
 }
@@ -248,7 +304,7 @@ pub(crate) async fn inference(
 pub(crate) async fn models() -> Response {
     match settings::load() {
         Ok(settings) => Json(
-            json!({"object":"list", "data": settings.aliases.keys().map(|name|
+            json!({"object":"list", "data": settings.aliases.iter().filter(|(_, alias)| alias.primary.is_some()).map(|(name, _)|
             json!({"id":name,"object":"model","owned_by":"rproxy"})).collect::<Vec<_>>()}),
         )
         .into_response(),

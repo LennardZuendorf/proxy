@@ -11,7 +11,7 @@ use std::{
 
 use crate::{
     HttpClient, address, connect, meridian, service,
-    settings::{self, Alias, Provider, Settings, Snapshot, Target},
+    settings::{self, Provider, Settings, Snapshot, Target, TargetEdit},
 };
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -23,18 +23,6 @@ fn prompt(label: &str) -> io::Result<String> {
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Input closed"));
     }
     Ok(input.trim().to_owned())
-}
-
-fn table(settings: &Settings) {
-    println!("{:<20} {:<38} FALLBACK", "ALIAS", "PRIMARY");
-    for (name, alias) in &settings.aliases {
-        let fallback = alias
-            .fallback
-            .as_ref()
-            .map(ToString::to_string)
-            .unwrap_or_else(|| "—".into());
-        println!("{name:<20} {:<38} {fallback}", alias.primary.to_string());
-    }
 }
 
 fn choose_alias(settings: &Settings) -> Result<String> {
@@ -129,7 +117,7 @@ async fn edit(mut snapshot: Snapshot, existing: bool) -> Result<()> {
     if !existing && old.is_some() {
         return Err("Alias already exists. Choose Edit.".into());
     }
-    let primary = target("Primary", old.map(|a| &a.primary)).await?;
+    let primary = target("Primary", old.and_then(|a| a.primary.as_ref())).await?;
     let current = old.and_then(|a| a.fallback.as_ref());
     let action = prompt("Fallback: [s]et, [n]one, or Enter to keep:")?;
     let fallback = match action.to_lowercase().as_str() {
@@ -138,10 +126,11 @@ async fn edit(mut snapshot: Snapshot, existing: bool) -> Result<()> {
         "s" | "set" => Some(target("Fallback", current).await?),
         _ => return Err("Unknown fallback action".into()),
     };
-    snapshot
-        .settings
-        .aliases
-        .insert(name.clone(), Alias { primary, fallback });
+    snapshot.settings.set_alias(
+        &name,
+        TargetEdit::Set(primary),
+        fallback.map_or(TargetEdit::Clear, TargetEdit::Set),
+    )?;
     snapshot.save()?;
     println!("Saved {name}. Connect updates its client entries.");
     Ok(())
@@ -149,6 +138,9 @@ async fn edit(mut snapshot: Snapshot, existing: bool) -> Result<()> {
 
 pub async fn test(settings: &Settings, name: &str) -> Result<()> {
     let alias = settings.aliases.get(name).ok_or("Unknown alias")?;
+    if alias.primary.is_none() {
+        return Err("Alias is unmapped. Run rproxy provider connect.".into());
+    }
     let addr = address("PROXY_ADDR", "127.0.0.1:8788")?;
     let (path, body) = if alias.messages() {
         (
@@ -236,36 +228,22 @@ pub async fn test(settings: &Settings, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn parse_target(input: &str) -> Result<Target> {
-    let (provider, model) = input.split_once('/').ok_or("Use provider/model")?;
-    let provider = match provider {
-        "meridian" => Provider::Meridian,
-        "chatgpt" => Provider::Chatgpt,
-        _ => return Err("Provider must be meridian or chatgpt".into()),
-    };
-    Ok(Target {
-        provider,
-        model: model.into(),
-    })
-}
-
 pub async fn run() -> Result<()> {
     let path = settings::path()?;
     let initial = Snapshot::read(path.clone())?;
-    initial.initialize()?;
     let args: Vec<_> = std::env::args().skip(2).collect();
     if !args.is_empty() {
-        let mut snapshot = Snapshot::read(path)?;
+        let mut snapshot = initial;
         return match args.as_slice() {
             [action] if action == "list" => {
-                table(&snapshot.settings);
+                crate::alias_cli::table(&snapshot.settings);
                 Ok(())
             }
             [action, name] if action == "test" => test(&snapshot.settings, name).await,
             [action, name, primary, rest @ ..] if action == "set" && rest.len() <= 1 => {
-                let primary = parse_target(primary)?;
-                let fallback = rest.first().map(|s| parse_target(s)).transpose()?;
-                snapshot.settings.aliases.insert(name.clone(), Alias { primary, fallback });
+                let primary = Target::parse(primary)?;
+                let fallback = rest.first().map(|s| Target::parse(s)).transpose()?;
+                snapshot.settings.set_alias(name, TargetEdit::Set(primary), fallback.map_or(TargetEdit::Clear, TargetEdit::Set))?;
                 snapshot.save()?;
                 println!("Saved {name}.");
                 Ok(())
@@ -283,8 +261,10 @@ pub async fn run() -> Result<()> {
             print!("\x1b[0m");
         }
         println!("   {}\n", path.display());
-        table(&snapshot.settings);
-        println!("\n[a] Add   [e] Edit   [t] Test   [c] Connect   [p] Proxy controls   [q] Quit");
+        crate::alias_cli::table(&snapshot.settings);
+        println!(
+            "\n[a] Add   [e] Edit   [t] Test   [c] Connect   [v] Provider setup   [p] Proxy controls   [q] Quit"
+        );
         let choice = match prompt(">") {
             Ok(s) => s,
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
@@ -298,6 +278,10 @@ pub async fn run() -> Result<()> {
                 Err(e) => Err(e),
             },
             "c" | "connect" => connect::interactive(&snapshot.settings),
+            "v" | "provider" => {
+                let providers = crate::provider_setup::discover(None).await?;
+                crate::provider_setup::wizard(snapshot, &providers)
+            }
             "p" | "proxy" => {
                 let action = prompt("Proxy action (start, status, stop, restart):")?;
                 match action.as_str() {

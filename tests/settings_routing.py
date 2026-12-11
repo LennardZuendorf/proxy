@@ -19,14 +19,20 @@ class Provider(BaseHTTPRequestHandler):
 
     def do_GET(self):
         assert self.path == "/v1/models"
+        self.server.gets += 1
         self.send_response(self.server.catalog_status)
         self.end_headers()
-        self.wfile.write(b'{"object":"list","data":[{"id":"claude-opus-5"}]}')
+        self.wfile.write(json.dumps({"object":"list", "data":[{"id":self.server.catalog_model}]}).encode())
+        if self.server.next_catalog_model:
+            self.server.catalog_model, self.server.next_catalog_model = self.server.next_catalog_model, None
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.calls.append((self.path, body, self.headers))
         code = self.server.codes.get(body["model"], 200)
+        if self.server.fail_catalog_after_post:
+            self.server.catalog_status = 503
+            self.server.fail_catalog_after_post = False
         if code == "interrupt":
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -44,8 +50,12 @@ class Provider(BaseHTTPRequestHandler):
 def provider():
     with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
         server.calls = []
+        server.gets = 0
+        server.catalog_model = "claude-opus-5"
+        server.next_catalog_model = None
         server.codes = {}
         server.catalog_status = 200
+        server.fail_catalog_after_post = False
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         try:
@@ -67,7 +77,6 @@ def run(binary):
         b = target("chatgpt", "gpt-fixture")
         def route(primary, fallback):
             settings.write_text(json.dumps({"aliases": {"smart": {"primary": primary, "fallback": fallback}}}))
-        route(a, b)
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
@@ -77,19 +86,40 @@ def run(binary):
                    CHATGPT_API_BASE=f"http://127.0.0.1:{chatgpt.server_port}", CHATGPT_ACCOUNT_ID="fixture")
         with subprocess.Popen([binary], env=env) as proc:
             try:
-                def post(path="/v1/responses", expected_route="primary", **options):
+                def post(path="/v1/responses", expected_route="primary", check_route=False, **options):
                     body = {"model": "smart", "input": "hello", "stream": True, **options}
                     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
                     try:
                         conn.request("POST", path, json.dumps(body), {"Content-Type": "application/json", "x-api-key":"client-key"})
                         resp = conn.getresponse()
                         resp.read()
-                        if resp.status == 200:
+                        if resp.status == 200 or check_route:
                             assert resp.getheader("x-rproxy-route") == expected_route
                         return resp.status, resp.getheader("x-rproxy-provider"), resp.getheader("x-rproxy-model")
                     finally:
                         conn.close()
 
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    try:
+                        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+                        conn.request("GET", "/v1/models")
+                        response = conn.getresponse()
+                        assert json.loads(response.read())["data"] == []
+                        conn.close()
+                        break
+                    except ConnectionError: time.sleep(.025)
+                else: raise RuntimeError("proxy failed to start")
+                assert not meridian.gets and not meridian.calls
+                conn = http.client.HTTPConnection("127.0.0.1", port)
+                conn.request("POST", "/v1/responses", json.dumps({"model":"genius", "input":"hello"}))
+                response = conn.getresponse()
+                assert response.status == 400
+                assert json.loads(response.read())["error"] == {"type":"configuration_error", "message":"Alias genius is unmapped. Run rproxy provider connect."}
+                conn.close()
+                assert post()[0] == 404
+                assert not meridian.gets and not meridian.calls
+                route(a, b)
                 deadline = time.monotonic() + 10
                 while time.monotonic() < deadline:
                     if proc.poll() is not None: raise RuntimeError("proxy exited")
@@ -98,6 +128,11 @@ def run(binary):
                         break
                     except ConnectionError: time.sleep(.025)
                 else: raise RuntimeError("proxy failed to start")
+                saved = settings.read_bytes()
+                meridian.catalog_model = "claude-opus-new"
+                assert post() == (200, "meridian", "claude-opus-5")
+                assert settings.read_bytes() == saved
+                meridian.catalog_model = "claude-opus-5"
                 assert not chatgpt.calls
                 path, body, hdr = meridian.calls[-1]
                 assert path == "/v1/responses" and body["input"] == "hello" and hdr["x-api-key"] == "meridian-key"
@@ -135,10 +170,33 @@ def run(binary):
                     post()
                 except (http.client.IncompleteRead, http.client.RemoteDisconnected): pass
                 assert len(chatgpt.calls) == before
+                route(target("meridian", "auto"), a)
+                meridian.codes["claude-opus-5"] = 429
+                before_calls = len(meridian.calls)
+                assert post(check_route=True)[0] == 429
+                assert len(meridian.calls) == before_calls + 1
+                route(target("meridian", "claude-secondary"), target("meridian", "auto"))
+                meridian.codes["claude-secondary"] = 429
+                meridian.codes.pop("claude-opus-5", None)
+                meridian.catalog_model = "claude-opus-5"
+                meridian.next_catalog_model = "claude-opus-new"
+                before_gets = meridian.gets
+                assert post(expected_route="fallback") == (200, "meridian", "claude-opus-5")
+                assert meridian.gets == before_gets + 1
+                assert meridian.calls[-1][1]["model"] == "claude-opus-5"
                 route(target("meridian", "auto"), b)
                 meridian.catalog_status = 403
                 assert post()[0] == 403
                 assert len(chatgpt.calls) == before
+                meridian.catalog_status = 200
+                meridian.catalog_model = "claude-opus-5"
+                meridian.codes["claude-opus-5"] = 502
+                meridian.fail_catalog_after_post = True
+                route(target("meridian", "auto"), a)
+                before_calls, before_gets = len(meridian.calls), meridian.gets
+                assert post(check_route=True) == (502, "meridian", "claude-opus-5")
+                assert len(meridian.calls) == before_calls + 1
+                assert meridian.gets == before_gets + 1
                 print("Live config reload, primary/fallback protocol, nonretryable and state-bound requests passed")
             finally:
                 proc.terminate()

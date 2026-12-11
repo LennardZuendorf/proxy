@@ -177,6 +177,9 @@ def main(binary):
         tempfile.TemporaryDirectory() as config_home,
         ThreadingHTTPServer(("127.0.0.1", 0), Meridian) as upstream,
     ):
+        settings = Path(config_home) / "rproxy/settings.json"
+        settings.parent.mkdir(parents=True)
+        settings.write_text(json.dumps({"aliases":{"genius":{"primary":{"provider":"meridian","model":MODEL}}}}))
         upstream.requests = []
         upstream.release = threading.Event()
         upstream.mode = "json"
@@ -189,7 +192,7 @@ def main(binary):
             env = {**os.environ, "XDG_CONFIG_HOME": config_home,
                    "PROXY_ADDR": f"127.0.0.1:{port}",
                    "MERIDIAN_ADDR": f"127.0.0.1:{upstream.server_port}",
-                   "GENIUS_MODEL": MODEL, "MERIDIAN_API_KEY": "fixture-key"}
+                   "MERIDIAN_API_KEY": "fixture-key"}
             with subprocess.Popen([str(Path(binary).resolve())], env=env) as process:
                 try:
                     deadline = time.monotonic() + 5

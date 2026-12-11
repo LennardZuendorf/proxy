@@ -5,8 +5,6 @@ updated: 2026-12-11
 
 # Tech
 
-The Rust service sends Anthropic Messages over loopback HTTP to Meridian. At startup it reuses an existing service or launches the installed Meridian CLI, waits for its catalog and owns that child until shutdown. Meridian owns Claude sessions and upstream authentication.
+The local Rust service uses Rig to route native Anthropic Messages to Meridian and streamed Responses to the ChatGPT subscription endpoint. A per-instance Unix socket provides background process control on macOS and Linux.
 
-Rig connects the two routes. For genius it sends native Anthropic Messages to Meridian. For chatgpt it sends streamed Responses to the ChatGPT subscription endpoint. OMP retains tool execution on both routes. On macOS, the gateway keeps its Rig login in Keychain.
-
-The settings menu and daemon share a validated JSON alias table. Mixed-provider aliases use Responses with self-contained history. Fallback is allowed once before a stream starts. A per-instance Unix socket provides background process control on macOS and Linux.
+See [model aliases and client integration](areas/model-aliases.md) for shared settings, exact model pins, provider lifecycle, and transport selection.

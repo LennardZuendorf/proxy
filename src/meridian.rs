@@ -98,10 +98,21 @@ async fn inspect_catalog(
                 "Expected Meridian /v1/models to return an OpenAI model list",
             )
         })?;
-    Ok(entries
+    entries
         .iter()
-        .filter_map(|entry| entry["id"].as_str().map(str::to_owned))
-        .collect())
+        .map(|entry| {
+            entry["id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Meridian catalog contains an invalid model ID",
+                    )
+                })
+        })
+        .collect()
 }
 
 pub(crate) async fn catalog(
