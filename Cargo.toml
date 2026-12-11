@@ -5,7 +5,13 @@ edition = "2024"
 rust-version = "1.97.1"
 repository = "https://github.com/LennardZuendorf/proxy"
 description = "Local LLM router for coding clients"
-include = ["/src/**", "/README.md", "Cargo.lock", "rust-toolchain.toml", "examples/omp/models.yml", "assets/brand/**", "tests/*.py"]
+license = "MIT"
+include = [
+    "/src/**", "/README.md", "/LICENSE", "/scripts/third-party-notices*",
+    "/scripts/package-release.py", "/scripts/publish-release.py",
+    "Cargo.lock", "rust-toolchain.toml", "examples/omp/models.yml",
+    "assets/brand/**", "tests/*.py",
+]
 publish = false
 
 [dependencies]
