@@ -1,7 +1,10 @@
+mod alias_cli;
 mod chatgpt;
 mod connect;
+mod install;
 mod menu;
 mod meridian;
+mod provider_setup;
 mod rig_meridian;
 mod routing;
 mod service;
@@ -119,7 +122,7 @@ async fn run(
     let meridian_target = settings
         .aliases
         .values()
-        .flat_map(|alias| std::iter::once(&alias.primary).chain(alias.fallback.iter()))
+        .flat_map(|alias| alias.primary.iter().chain(alias.fallback.iter()))
         .find(|target| target.provider == Provider::Meridian);
     let api_key = match env::var("MERIDIAN_API_KEY") {
         Ok(value) if !value.is_empty() => {
@@ -214,7 +217,12 @@ async fn run(
 async fn main() -> Result<(), Box<dyn Error>> {
     let mut args = env::args_os().skip(1);
     if let Some(command) = args.next() {
-        const HELP: &str = "Usage: rproxy [settings|start|status|stop|restart|login chatgpt]
+        const HELP: &str =
+            "Usage: rproxy [aliases|alias|settings|start|status|stop|restart|login chatgpt]
+
+  install [omp|opencode] [--dry-run]  Install or preview a client plugin
+  provider connect [meridian|chatgpt]  Configure provider routes
+  models [--json]                     Discover providers and models
 
 Run without arguments to start the router. Use login chatgpt to connect your account.";
         if command == "--help" || command == "-h" {
@@ -224,6 +232,50 @@ Run without arguments to start the router. Use login chatgpt to connect your acc
         if command == "--version" || command == "-V" {
             println!("rproxy {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
+        }
+        if command == "aliases" || command == "alias" {
+            let values = args
+                .map(|arg| arg.into_string().map_err(|_| "Invalid argument"))
+                .collect::<Result<Vec<_>, _>>()?;
+            return alias_cli::run(command.to_str().ok_or("Invalid command")?, &values);
+        }
+        if command == "models" {
+            let values = args.collect::<Vec<_>>();
+            return match values.as_slice() {
+                [] => provider_setup::models(false).await,
+                [flag] if flag == "--json" => provider_setup::models(true).await,
+                _ => Err("Usage: rproxy models [--json]".into()),
+            };
+        }
+        if command == "install" {
+            let values = args
+                .map(|arg| arg.into_string().map_err(|_| "Invalid argument"))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut client = None;
+            let mut dry_run = false;
+            for value in &values {
+                if value == "--dry-run" && !dry_run {
+                    dry_run = true;
+                } else if client.is_none() && !value.starts_with('-') {
+                    client = Some(value.as_str());
+                } else {
+                    return Err("Usage: rproxy install [omp|opencode] [--dry-run]".into());
+                }
+            }
+            return install::run(client, dry_run).await;
+        }
+        if command == "provider" {
+            let values = args.collect::<Vec<_>>();
+            return match values.as_slice() {
+                [action] if action == "connect" => provider_setup::command(None).await,
+                [action, provider] if action == "connect" && provider == "meridian" => {
+                    provider_setup::command(Some(Provider::Meridian)).await
+                }
+                [action, provider] if action == "connect" && provider == "chatgpt" => {
+                    provider_setup::command(Some(Provider::Chatgpt)).await
+                }
+                _ => Err("Usage: rproxy provider connect [meridian|chatgpt]".into()),
+            };
         }
         if command == "settings" {
             return menu::run().await;
@@ -268,4 +320,25 @@ Run without arguments to start the router. Use login chatgpt to connect your acc
         meridian::stop(&mut child).await?;
     }
     result
+}
+
+#[cfg(test)]
+mod provider_setup_spec {
+    #[test]
+    fn suggestions_select_only_matching_families() {
+        let ids = [
+            "sonnet",
+            "haiku",
+            "unrelated-opus",
+            "claude-opuslike-99",
+            "auto",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+        let actual = crate::provider_setup::meridian_suggestions(&ids);
+        assert_eq!(actual.len(), 2);
+        assert_eq!(actual["responsive"], "sonnet");
+        assert_eq!(actual["efficient"], "haiku");
+    }
 }

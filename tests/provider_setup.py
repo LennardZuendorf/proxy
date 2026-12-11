@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+import json
+import os
+import subprocess
+import sys
+import tempfile
+
+binary = os.path.abspath(sys.argv[1])
+with tempfile.TemporaryDirectory() as home:
+    env = dict(os.environ, HOME=home, XDG_CONFIG_HOME=home, MERIDIAN_ADDR='127.0.0.1:1', RPROXY_TEST_LOGIN_STATUS='unknown')
+    p = subprocess.run([binary, 'models', '--json'], env=env, capture_output=True, text=True)
+    assert p.returncode == 0, p.stderr
+    data = json.loads(p.stdout)
+    assert data['schema_version'] == 1
+    assert {row['id'] for row in data['providers']} == {'meridian', 'chatgpt'}
+    assert next(row for row in data['providers'] if row['id'] == 'meridian')['status'] == 'unreachable'
+    p = subprocess.run([binary, 'provider', 'connect', 'chatgpt'], env=env, capture_output=True, text=True)
+    assert p.returncode == 0, p.stderr
+    assert 'rproxy alias set genius --primary meridian/opus --dry-run' in p.stdout
+    assert not os.listdir(home), os.listdir(home)
+
+if '--network' in sys.argv:
+    import http.server
+    import pty
+    import select
+    import threading
+    import time
+    from pathlib import Path
+
+    class Fixture(http.server.BaseHTTPRequestHandler):
+        status = 200
+        payload = b'{"object":"list","data":[{"id":"opus"},{"id":"sonnet"}]}'
+        def do_GET(self):
+            assert self.path == '/v1/models'
+            self.send_response(self.status)
+            self.end_headers()
+            self.wfile.write(self.payload)
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Fixture)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with tempfile.TemporaryDirectory() as home:
+            env = dict(os.environ, HOME=home, XDG_CONFIG_HOME=home,
+                       MERIDIAN_ADDR=f'127.0.0.1:{server.server_port}',
+                       RPROXY_TEST_LOGIN_STATUS='absent', PATH='/usr/bin:/bin')
+            def catalog():
+                result = subprocess.run([binary, 'models', '--json'], env=env, capture_output=True, text=True, timeout=10)
+                assert result.returncode == 0, result.stderr
+                return json.loads(result.stdout)['providers']
+            for code, body, expected in [(200, Fixture.payload, 'available'), (401, b'', 'authentication_required'),
+                                          (403, b'', 'authentication_required'), (200, b'bad', 'invalid_catalog'), (200, b'{"object":"list","data":[{}]}', 'invalid_catalog'),
+                                          (200, b'{"object":"list","data":[]}', 'empty'), (200, Fixture.payload, 'available')]:
+                Fixture.status, Fixture.payload = code, body
+                meridian, chatgpt = catalog()
+                assert meridian['status'] == expected, meridian
+                if expected in ('available', 'empty'):
+                    assert meridian['detected'] is True
+                assert chatgpt['status'] == 'saved_login_absent'
+                assert chatgpt['model_kind'] == 'candidate'
+            Fixture.payload = json.dumps({"object": "list", "data": [{"id": "claude-opus-4-\u001b[31m"}, {"id": "chatgpt/foo"}, {"id": "opus"}, {"id": "sonnet"}]}).encode()
+            result = subprocess.run([binary, 'provider', 'connect', 'meridian'], env=env, capture_output=True, text=True, timeout=10)
+            assert result.returncode == 0, result.stderr
+            assert '\x1b' not in result.stdout
+            assert '\\u{1b}' in result.stdout
+            Fixture.payload = b'{"object":"list","data":[{"id":"opus"},{"id":"sonnet"}]}'
+            def terminal(inputs):
+                master, slave = pty.openpty()
+                proc = subprocess.Popen([binary, 'provider', 'connect'], stdin=slave, stdout=slave, stderr=slave, env=env)
+                os.close(slave)
+                output = b''
+                try:
+                    os.write(master, inputs.encode())
+                    deadline = time.monotonic() + 10
+                    while time.monotonic() < deadline:
+                        if select.select([master], [], [], .1)[0]:
+                            try:
+                                chunk = os.read(master, 65536)
+                            except OSError:
+                                break
+                            if not chunk:
+                                break
+                            output += chunk
+                        elif proc.poll() is not None:
+                            break
+                    try:
+                        proc.wait(timeout=max(.1, deadline - time.monotonic()))
+                    except subprocess.TimeoutExpired:
+                        raise AssertionError('terminal timed out: ' + output.decode(errors='replace'))
+                    assert proc.returncode == 0, output.decode(errors='replace')
+                    return output.decode(errors='replace')
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                    os.close(master)
+            path = Path(home) / 'rproxy/settings.json'
+            terminal('meridian\na\nq\n')
+            assert not path.exists()
+            output = terminal('meridian\na\ns\nf\ny\n')
+            assert 'transport=anthropic-messages' in output
+            saved = json.loads(path.read_text())
+            assert saved['aliases']['genius']['primary'] == {'provider': 'meridian', 'model': 'opus'}
+            terminal('meridian\ne\ngenius\nk\ns\nchatgpt/gpt-fixture\ns\nchatgpt\nn\ncustom\ns\nmanual-model\nk\ns\nf\ny\n')
+            saved = json.loads(path.read_text())
+            assert saved['aliases']['genius']['primary']['model'] == 'opus'
+            assert saved['aliases']['genius']['fallback'] == {'provider': 'chatgpt', 'model': 'gpt-fixture'}
+            assert saved['aliases']['custom']['primary'] == {'provider': 'chatgpt', 'model': 'manual-model'}
+            original = path.read_bytes()
+            output = terminal('meridian\ne\ngenius\nk\nc\ns\nf\nn\n')
+            assert 'Save these routes?' in output
+            assert path.read_bytes() == original
+            # Race the final confirmation: another writer wins after the snapshot.
+            master, slave = pty.openpty()
+            proc = subprocess.Popen([binary, 'provider', 'connect', 'meridian'], stdin=slave, stdout=slave, stderr=slave, env=env)
+            os.close(slave)
+            try:
+                os.write(master, b'meridian\ne\ngenius\nk\nc\ns\nf\n')
+                output = b''
+                deadline = time.monotonic() + 10
+                while b'Save these routes?' not in output and time.monotonic() < deadline:
+                    if select.select([master], [], [], .1)[0]:
+                        try:
+                            chunk = os.read(master, 65536)
+                        except OSError:
+                            break
+                        if not chunk:
+                            break
+                        output += chunk
+                assert b'Save these routes?' in output, output
+                winning = b'{"aliases":{}}\n'
+                path.write_bytes(winning)
+                os.write(master, b'y\n')
+                proc.wait(timeout=5)
+                assert proc.returncode != 0
+                assert path.read_bytes() == winning
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                os.close(master)
+    finally:
+        server.shutdown()
+        server.server_close()

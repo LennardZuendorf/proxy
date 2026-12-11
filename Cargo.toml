@@ -11,6 +11,9 @@ include = [
     "/scripts/package-release.py", "/scripts/publish-release.py",
     "Cargo.lock", "rust-toolchain.toml", "examples/omp/models.yml",
     "assets/brand/**", "tests/*.py",
+    "plugins/omp/package.json", "plugins/omp/index.ts", "plugins/omp/feed.ts",
+    "plugins/omp/skills/rproxy/SKILL.md", "plugins/opencode/package.json",
+    "plugins/opencode/index.ts",
 ]
 publish = false
 

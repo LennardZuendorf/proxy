@@ -140,6 +140,10 @@ def exercise(binary, state, scenario, env):
     proxy_port, upstream_port = unused_ports()
     env = {**env, "XDG_CONFIG_HOME": str(state / "config"), "TEST_STATE": str(state), "PROXY_ADDR": f"127.0.0.1:{proxy_port}",
            "MERIDIAN_ADDR": f"127.0.0.1:{upstream_port}"}
+    if scenario != "hot_add":
+        settings = state / "config/rproxy/settings.json"
+        settings.parent.mkdir(parents=True)
+        settings.write_text(json.dumps({"aliases":{"genius":{"primary":{"provider":"meridian","model":MODEL}}}}))
     if scenario == "hot_add":
         settings = state / "config/rproxy/settings.json"
         settings.parent.mkdir(parents=True)

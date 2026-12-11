@@ -1,0 +1,1 @@
+{"name":"rproxy-opencode","type":"module","exports":{"./server":"./index.ts"},"dependencies":{"@opencode/plugin":"2.5.1"}}
