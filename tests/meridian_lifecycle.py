@@ -4,7 +4,7 @@
 import http.client
 import json
 import os
-import shutil
+import shlex
 import signal
 import socket
 import subprocess
@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 from contextlib import closing, contextmanager
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 
@@ -50,9 +50,19 @@ def fake_meridian():
         log.write(f"{os.getpid()}\n")
     # Emulate an executable whose process exists before its HTTP service is ready.
     time.sleep(.15)
-    with HTTPServer(("127.0.0.1", int(os.environ["MERIDIAN_PORT"])), Fixture) as server:
+    with ThreadingHTTPServer(("127.0.0.1", int(os.environ["MERIDIAN_PORT"])), Fixture) as server:
         (state / "ready").touch()
         server.serve_forever()
+
+
+def install_fixture(directory):
+    fixture = directory / "meridian"
+    # Use the same interpreter as the test runner even under the proxy's
+    # isolated HOME and PATH. exec keeps the process ID owned by rproxy.
+    command = shlex.join([sys.executable, "-u", str(Path(__file__).resolve()), "--fixture"])
+    fixture.write_text(f"#!/bin/sh\nexec {command}\n")
+    fixture.chmod(0o755)
+    return fixture
 
 
 def unused_ports():
@@ -188,15 +198,17 @@ def exercise(binary, state, scenario, env):
 def main(binary):
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
-        fake = root / "meridian"
-        shutil.copyfile(__file__, fake)
-        fake.chmod(0o755)
+        install_fixture(root)
         env = {"PATH": f"{root}:{os.environ['PATH']}", "HOME": str(root)}
         for scenario in ("owned", "hot_add", "attach", "child_exit", "upstream_collision", "proxy_collision"):
             state = root / scenario
             state.mkdir()
             try:
                 exercise(str(Path(binary).resolve()), state, scenario, env)
+            except Exception:
+                print(f"{scenario}: Meridian PIDs {pids(state)}, "
+                      f"listener bound: {(state / 'ready').exists()}", file=sys.stderr)
+                raise
             finally:
                 for pid in pids(state):
                     if alive(pid):
@@ -205,7 +217,7 @@ def main(binary):
 
 
 if __name__ == "__main__":
-    if Path(sys.argv[0]).name == "meridian":
+    if sys.argv[1:] == ["--fixture"]:
         fake_meridian()
     else:
         main(sys.argv[1])

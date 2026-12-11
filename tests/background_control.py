@@ -1,6 +1,5 @@
 """Run python3 tests/background_control.py target/debug/rproxy on Unix."""
 import os
-import shutil
 import signal
 import socket
 import subprocess
@@ -9,16 +8,14 @@ import tempfile
 import time
 from pathlib import Path
 
-from meridian_lifecycle import alive, pids, running, unused_ports, wait_for
+from meridian_lifecycle import alive, install_fixture, pids, running, unused_ports, wait_for
 
 
 def main(binary):
     binary = str(Path(binary).resolve())
     with tempfile.TemporaryDirectory() as temp:
         state = Path(temp)
-        helper = state / "meridian"
-        shutil.copyfile(Path(__file__).with_name("meridian_lifecycle.py"), helper)
-        helper.chmod(0o755)
+        helper = install_fixture(state)
         proxy_port, upstream_port = unused_ports()
         env = {
             "PATH": f"{temp}:{os.environ['PATH']}", "HOME": temp, "XDG_CONFIG_HOME": temp,
