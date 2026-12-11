@@ -47,6 +47,23 @@ with tempfile.TemporaryDirectory() as home:
     assert rows['genius']['primary']['model'] == 'sonnet'
     assert rows['genius']['fallback']['model'] == 'gpt'
     assert rows['genius']['transport'] == 'openai-responses'
+    # A named route takes precedence over a legacy alias with the same ID.
+    settings = json.loads(path.read_text())
+    settings['connections'] = {'cloud': {'provider': 'ollama-cloud'}}
+    settings['routes'] = {
+        'genius': {'preferred': [{'connection': 'cloud', 'model': 'fixture'}]},
+        'cloud-only': {'preferred': [{'connection': 'cloud', 'model': 'fixture'}]},
+    }
+    path.write_text(json.dumps(settings))
+    shadowed = json.loads(run('aliases', '--json'))
+    assert shadowed['schema_version'] == data['schema_version']
+    assert shadowed['gateway'] == data['gateway']
+    assert {r['id']: r for r in shadowed['aliases']} == {
+        name: row for name, row in rows.items() if name != 'genius'
+    }
+    del settings['connections']
+    del settings['routes']
+    path.write_text(json.dumps(settings))
     run('alias', 'set', 'genius', '--fallback', 'chatgpt/gpt', '--no-fallback', ok=False)
     run('alias', 'set', 'genius', ok=False)
     run('alias', 'set', 'new', '--no-fallback', ok=False)

@@ -38,7 +38,7 @@ pub fn run(command: &str, args: &[String]) -> Result<()> {
         ("aliases", []) => { table(&snapshot.settings); Ok(()) }
         ("aliases", [flag]) if flag == "--json" => {
             let addr = crate::address("PROXY_ADDR", "127.0.0.1:8788")?;
-            let rows: Vec<_> = snapshot.settings.aliases.iter().map(|(name, alias)| row(name, alias)).collect();
+            let rows: Vec<_> = snapshot.settings.aliases.iter().filter(|(name, _)| !snapshot.settings.routes.contains_key(*name)).map(|(name, alias)| row(name, alias)).collect();
             println!("{}", serde_json::to_string(&json!({"schema_version":1,"gateway":format!("http://{addr}"),"aliases":rows}))?);
             Ok(())
         }
