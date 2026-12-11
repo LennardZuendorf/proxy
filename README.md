@@ -1,9 +1,9 @@
+# rproxy
+
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="assets/brand/icon-light.svg">
-  <img align="right" src="assets/brand/icon.svg" width="72" height="72" alt="rproxy">
+  <img align="right" src="assets/brand/icon.svg" width="96" height="96" alt="rproxy logo">
 </picture>
-
-# rproxy
 
 rproxy is a local Rust router for coding clients. Its OMP and OpenCode plugins expose your configured model aliases through Meridian or ChatGPT. The client executes tools.
 
