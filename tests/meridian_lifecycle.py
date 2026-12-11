@@ -14,6 +14,7 @@ import time
 from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from socketserver import TCPServer
 
 
 MODEL = "claude-opus-5"
@@ -44,13 +45,21 @@ class Fixture(BaseHTTPRequestHandler):
         self.reply({"model": body["model"], "pid": os.getpid()})
 
 
+class LoopbackServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer normally resolves a hostname after bind. The fixture
+        # only needs its numeric loopback address, even when DNS is stalled.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address
+
+
 def fake_meridian():
     state = Path(os.environ["TEST_STATE"])
     with (state / "pids").open("a") as log:
         log.write(f"{os.getpid()}\n")
     # Emulate an executable whose process exists before its HTTP service is ready.
     time.sleep(.15)
-    with ThreadingHTTPServer(("127.0.0.1", int(os.environ["MERIDIAN_PORT"])), Fixture) as server:
+    with LoopbackServer(("127.0.0.1", int(os.environ["MERIDIAN_PORT"])), Fixture) as server:
         (state / "ready").touch()
         server.serve_forever()
 
