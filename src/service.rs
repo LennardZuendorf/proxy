@@ -1,0 +1,314 @@
+//! Local control channel. The listening process owns the instance lock through
+//! Meridian shutdown. CLI commands stop it through its socket, never by PID.
+#[cfg(unix)]
+mod unix {
+    use std::{
+        env,
+        fs::{self, File, OpenOptions},
+        io::{self, ErrorKind, Read, Write},
+        os::unix::{
+            ffi::OsStrExt,
+            fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt},
+            net::UnixStream as BlockingStream,
+            process::CommandExt,
+        },
+        path::{Path, PathBuf},
+        process::{Child, Command, Stdio},
+        sync::atomic::{AtomicBool, Ordering},
+        thread,
+        time::{Duration, Instant},
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::UnixListener,
+    };
+
+    const START_WAIT: Duration = Duration::from_secs(40);
+    const STOP_WAIT: Duration = Duration::from_secs(12);
+    const POLL: Duration = Duration::from_millis(80);
+
+    struct Paths {
+        socket: PathBuf,
+        owner: PathBuf,
+        operations: PathBuf,
+    }
+
+    impl Paths {
+        fn new() -> io::Result<Self> {
+            // Keep the socket path below the macOS sockaddr_un limit, even
+            // with a long HOME or XDG_CONFIG_HOME. Scope it to the same user's
+            // config and listen address so isolated profiles can coexist.
+            let user = unsafe { libc::geteuid() };
+            let dir = PathBuf::from(format!("/tmp/rproxy-{user}"));
+            match fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => (),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => (),
+                Err(e) => return Err(e),
+            }
+            let metadata = fs::symlink_metadata(&dir)?;
+            if !metadata.is_dir() || metadata.uid() != user || metadata.mode() & 0o077 != 0 {
+                return Err(io::Error::other(format!(
+                    "Expected private directory {}",
+                    dir.display()
+                )));
+            }
+            let mut identity = crate::settings::path()?.as_os_str().as_bytes().to_vec();
+            identity.push(0);
+            let listen = env::var("PROXY_ADDR").unwrap_or_else(|_| "127.0.0.1:8788".into());
+            identity.extend_from_slice(listen.as_bytes());
+            let hash = identity.iter().fold(0xcbf29ce484222325u64, |h, b| {
+                (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
+            });
+            let base = dir.join(format!("{hash:016x}"));
+            Ok(Self {
+                socket: base.with_extension("sock"),
+                owner: base.with_extension("owner"),
+                operations: base.with_extension("lock"),
+            })
+        }
+    }
+
+    fn lock_file(path: &Path) -> io::Result<File> {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)
+    }
+
+    fn try_lock(file: &File) -> io::Result<bool> {
+        match file.try_lock() {
+            Ok(()) => Ok(true),
+            Err(fs::TryLockError::WouldBlock) => Ok(false),
+            Err(fs::TryLockError::Error(e)) => Err(e),
+        }
+    }
+
+    pub struct Control {
+        listener: UnixListener,
+        ready: AtomicBool,
+        paths: Paths,
+        _owner: File,
+    }
+
+    impl Control {
+        pub fn bind() -> io::Result<Self> {
+            let paths = Paths::new()?;
+            let owner = lock_file(&paths.owner)?;
+            if !try_lock(&owner)? {
+                return Err(io::Error::new(
+                    ErrorKind::AddrInUse,
+                    "rproxy is already running or starting for this profile",
+                ));
+            }
+            match fs::symlink_metadata(&paths.socket) {
+                Ok(meta) if meta.file_type().is_socket() => fs::remove_file(&paths.socket)?,
+                Ok(_) => {
+                    return Err(io::Error::other(
+                        "Unexpected file at rproxy control socket path",
+                    ));
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => (),
+                Err(e) => return Err(e),
+            }
+            let listener = UnixListener::bind(&paths.socket)?;
+            Ok(Self {
+                listener,
+                ready: AtomicBool::new(false),
+                paths,
+                _owner: owner,
+            })
+        }
+
+        pub fn ready(&self) {
+            self.ready.store(true, Ordering::Release);
+        }
+
+        pub async fn serve(&self) -> io::Result<()> {
+            loop {
+                let (mut client, _) = self.listener.accept().await?;
+                let Ok(Ok(op)) =
+                    tokio::time::timeout(Duration::from_secs(1), client.read_u8()).await
+                else {
+                    continue;
+                };
+                match op {
+                    b'?' => {
+                        let state = if self.ready.load(Ordering::Acquire) {
+                            b'R'
+                        } else {
+                            b'B'
+                        };
+                        let _ = client.write_u8(state).await;
+                    }
+                    b'Q' => {
+                        let _ = client.write_u8(b'Q').await;
+                        return Ok(());
+                    }
+                    _ => (),
+                }
+            }
+        }
+    }
+
+    impl Drop for Control {
+        fn drop(&mut self) {
+            // Still own the lock; a new server cannot have rebound the path.
+            let _ = fs::remove_file(&self.paths.socket);
+        }
+    }
+
+    fn query(paths: &Paths, op: u8) -> io::Result<Option<u8>> {
+        let mut socket = match BlockingStream::connect(&paths.socket) {
+            Ok(s) => s,
+            Err(e) if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) => {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+        socket.set_write_timeout(Some(Duration::from_secs(2)))?;
+        socket.write_all(&[op])?;
+        let mut reply = [0];
+        socket.read_exact(&mut reply)?;
+        Ok(Some(reply[0]))
+    }
+
+    fn start(paths: &Paths) -> io::Result<()> {
+        let mut child: Option<Child> = None;
+        let deadline = Instant::now() + START_WAIT;
+        loop {
+            let state = query(paths, b'?')?;
+            if state == Some(b'R') {
+                println!("rproxy is running");
+                // CLI exits after reaping is handed to init. In the persistent
+                // settings UI, also reap the child when it eventually exits.
+                if let Some(mut launched) = child {
+                    thread::spawn(move || {
+                        let _ = launched.wait();
+                    });
+                }
+                return Ok(());
+            }
+            if let Some(launched) = &mut child {
+                if let Some(status) = launched.try_wait()? {
+                    return Err(io::Error::other(format!(
+                        "rproxy exited before becoming ready ({status}). Run rproxy in the foreground for its diagnostic."
+                    )));
+                }
+            } else if state.is_none() && try_lock(&lock_file(&paths.owner)?)? {
+                let mut command = Command::new(env::current_exe()?);
+                command
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                // setsid is async-signal-safe and detaches the new server from
+                // the terminal of the short-lived start command.
+                unsafe {
+                    command.pre_exec(|| {
+                        if libc::setsid() < 0 {
+                            Err(io::Error::last_os_error())
+                        } else {
+                            Ok(())
+                        }
+                    });
+                }
+                child = Some(command.spawn()?);
+            }
+            if Instant::now() >= deadline {
+                if child.is_some() {
+                    let _ = query(paths, b'Q');
+                }
+                return Err(io::Error::new(
+                    ErrorKind::TimedOut,
+                    "Timed out waiting for rproxy startup",
+                ));
+            }
+            thread::sleep(POLL);
+        }
+    }
+
+    fn stop(paths: &Paths) -> io::Result<()> {
+        let deadline = Instant::now() + STOP_WAIT;
+        let owner = lock_file(&paths.owner)?;
+        let mut acknowledged = false;
+        while !try_lock(&owner)? {
+            if !acknowledged {
+                acknowledged = query(paths, b'Q')? == Some(b'Q');
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    ErrorKind::TimedOut,
+                    "Timed out waiting for rproxy to stop",
+                ));
+            }
+            thread::sleep(POLL);
+        }
+        println!("rproxy is stopped");
+        Ok(())
+    }
+
+    fn dispatch(action: &str) -> io::Result<()> {
+        let paths = Paths::new()?;
+        if action == "status" {
+            let state = match query(&paths, b'?')? {
+                Some(b'R') => "running",
+                Some(b'B') => "starting",
+                None if try_lock(&lock_file(&paths.owner)?)? => "stopped",
+                None => "starting or stopping",
+                _ => return Err(io::Error::other("Invalid rproxy control reply")),
+            };
+            println!("rproxy is {state}");
+            return Ok(());
+        }
+        let operations = lock_file(&paths.operations)?;
+        let deadline = Instant::now() + START_WAIT + STOP_WAIT;
+        while !try_lock(&operations)? {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    ErrorKind::TimedOut,
+                    "Another rproxy control command is still running",
+                ));
+            }
+            thread::sleep(POLL);
+        }
+        match action {
+            "start" => start(&paths),
+            "stop" => stop(&paths),
+            "restart" => {
+                stop(&paths)?;
+                start(&paths)
+            }
+            _ => Err(io::Error::other("Unknown rproxy service command")),
+        }
+    }
+
+    pub async fn command(action: &str) -> Result<(), Box<dyn std::error::Error>> {
+        let action = action.to_owned();
+        Ok(tokio::task::spawn_blocking(move || dispatch(&action)).await??)
+    }
+}
+
+#[cfg(unix)]
+pub use unix::{Control, command};
+
+#[cfg(not(unix))]
+pub struct Control;
+
+#[cfg(not(unix))]
+impl Control {
+    pub fn bind() -> std::io::Result<Self> {
+        Ok(Self)
+    }
+    pub fn ready(&self) {}
+    pub async fn serve(&self) -> std::io::Result<()> {
+        std::future::pending().await
+    }
+}
+
+#[cfg(not(unix))]
+pub async fn command(_: &str) -> Result<(), Box<dyn std::error::Error>> {
+    Err("Background service control is supported on macOS and Linux. Run rproxy in the foreground on this platform.".into())
+}
