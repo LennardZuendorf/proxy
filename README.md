@@ -9,6 +9,24 @@ rproxy is a local Rust router for coding clients. Pick `rproxy/genius` in Oh My 
 
 ## Install rproxy
 
+Once the first stable release is in the tap, install it with Homebrew on macOS
+or Linux (arm64 and x86_64).
+
+```sh
+brew install LennardZuendorf/tap/rproxy
+rproxy --version
+```
+
+Use `command -v rproxy` to check which executable runs if you also installed it
+with Cargo. The release binaries target macOS 15 or newer and Linux with
+glibc 2.39 or newer, starting with Ubuntu 24.04.
+
+Stop an active background process with `rproxy stop` before running
+`brew upgrade LennardZuendorf/tap/rproxy` or
+`brew uninstall LennardZuendorf/tap/rproxy`. After an upgrade, use
+`rproxy start` to resume it. Homebrew leaves settings and credentials in their
+existing locations.
+
 From this checkout, install the binary with Cargo. [Rustup](https://rustup.rs/) selects the Rust version pinned in `rust-toolchain.toml`.
 
 ```sh
@@ -106,3 +124,17 @@ python3 tests/rig_chatgpt.py target/debug/rproxy
 python3 tests/settings_routing.py target/debug/rproxy
 python3 tests/background_control.py target/debug/rproxy
 ```
+
+## Release for Homebrew
+
+Use the Release workflow's **Run workflow** option with a candidate ref to
+build and test the four archives without publishing. For a stable release, tag a
+reviewed commit on the public default branch with `v<version>` matching
+`Cargo.toml`. CI verifies the assets on GitHub Releases and proposes the tap
+PR. Configure `HOMEBREW_TAP_TOKEN` on Proxy with Contents and Pull requests
+write access to `LennardZuendorf/homebrew-tap`. Rerun the failed job to resume
+an interrupted release or tap update with the same candidate assets.
+
+## License
+
+rproxy is licensed under the [MIT License](LICENSE). Dependencies have their own licenses. For a distribution, generate their license and notice texts for the target with `python3 scripts/third-party-notices.py --target <rust-target-triple> > THIRD-PARTY-NOTICES.txt` and include the result with the binary. This uses the locked Cargo dependency graph and requires Cargo to have fetched its dependencies.
