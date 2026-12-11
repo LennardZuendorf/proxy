@@ -20,7 +20,7 @@ use yaml_edit::{Mapping, YamlFile};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Client {
+pub(crate) enum Client {
     Omp,
     OpenCode,
     Claude,
@@ -33,7 +33,7 @@ fn env_dir(key: &str) -> Option<PathBuf> {
 }
 
 impl Client {
-    fn path(self) -> Result<PathBuf> {
+    pub(crate) fn path(self) -> Result<PathBuf> {
         let home = env_dir("HOME").ok_or("HOME is unset")?;
         let (dir, choices): (_, &[&str]) = match self {
             Self::Omp => {
@@ -142,8 +142,11 @@ impl Change {
                 let mut models = Vec::new();
                 let mut model_map = serde_json::Map::new();
                 for (id, route) in &settings.aliases {
+                    if route.primary.is_none() {
+                        continue;
+                    }
                     proposed.insert(id.clone());
-                    let messages = route.messages();
+                    let messages = route.transport() == Some("anthropic-messages");
                     let protocol = if messages {
                         "anthropic-messages"
                     } else {
@@ -186,7 +189,10 @@ impl Change {
             Client::Claude => {
                 let mut options = vec![];
                 for (id, route) in &settings.aliases {
-                    if route.messages() {
+                    if route.primary.is_none() {
+                        continue;
+                    }
+                    if route.transport() == Some("anthropic-messages") {
                         proposed.insert(id.clone());
                         options.push(json!({"model":id,"label":format!("rproxy/{id}")}));
                         preview += &format!("  rproxy/{id}  Messages\n");
@@ -457,7 +463,15 @@ mod tests {
         Change::prepare(
             client,
             path.into(),
-            &Settings::default(),
+            &{
+                let mut settings = Settings::default();
+                settings.aliases.get_mut("genius").unwrap().primary =
+                    Some(crate::settings::Target {
+                        provider: crate::settings::Provider::Meridian,
+                        model: "opus".into(),
+                    });
+                settings
+            },
             "127.0.0.1:8788".parse().unwrap(),
         )
         .unwrap()

@@ -28,6 +28,23 @@ pub struct Target {
     pub model: String,
 }
 
+impl Target {
+    pub fn parse(input: &str) -> io::Result<Self> {
+        let (provider, model) = input
+            .split_once('/')
+            .ok_or_else(|| invalid("Use provider/model"))?;
+        let provider = match provider {
+            "meridian" => Provider::Meridian,
+            "chatgpt" => Provider::Chatgpt,
+            _ => return Err(invalid("Provider must be meridian or chatgpt")),
+        };
+        Ok(Self {
+            provider,
+            model: model.into(),
+        })
+    }
+}
+
 impl fmt::Display for Target {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(out, "{}/{}", self.provider, self.model)
@@ -37,19 +54,43 @@ impl fmt::Display for Target {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Alias {
-    pub primary: Target,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary: Option<Target>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<Target>,
 }
 
 impl Alias {
     pub fn messages(&self) -> bool {
-        self.primary.provider == Provider::Meridian
+        self.primary
+            .as_ref()
+            .is_some_and(|p| p.provider == Provider::Meridian)
             && self
                 .fallback
                 .as_ref()
                 .is_none_or(|f| f.provider == Provider::Meridian)
     }
+    pub fn transport(&self) -> Option<&'static str> {
+        self.primary.as_ref().map(|_| {
+            if self.messages() {
+                "anthropic-messages"
+            } else {
+                "openai-responses"
+            }
+        })
+    }
+}
+
+pub const DEFAULT_ALIASES: [(&str, &str); 4] = [
+    ("ultra", "Ultra"),
+    ("genius", "Genius"),
+    ("responsive", "Responsive"),
+    ("efficient", "Efficient"),
+];
+pub enum TargetEdit {
+    Keep,
+    Set(Target),
+    Clear,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -60,24 +101,14 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        let routes = [
-            ("genius", Provider::Meridian, "GENIUS_MODEL", "auto"),
-            (
-                "chatgpt",
-                Provider::Chatgpt,
-                "CHATGPT_MODEL",
-                rig_core::providers::chatgpt::DEFAULT_MODEL,
-            ),
-        ];
         Self {
-            aliases: routes
-                .into_iter()
-                .map(|(name, provider, var, default)| {
-                    let model = std::env::var(var).unwrap_or_else(|_| default.into());
+            aliases: DEFAULT_ALIASES
+                .iter()
+                .map(|(name, _)| {
                     (
-                        name.into(),
+                        (*name).into(),
                         Alias {
-                            primary: Target { provider, model },
+                            primary: None,
                             fallback: None,
                         },
                     )
@@ -101,6 +132,50 @@ fn invalid(message: impl Into<String>) -> io::Error {
 }
 
 impl Settings {
+    pub fn set_alias(
+        &mut self,
+        name: &str,
+        primary: TargetEdit,
+        fallback: TargetEdit,
+    ) -> io::Result<()> {
+        let mut candidate = self.clone();
+        let alias = candidate.aliases.entry(name.into()).or_insert(Alias {
+            primary: None,
+            fallback: None,
+        });
+        fn apply(slot: &mut Option<Target>, edit: TargetEdit) {
+            match edit {
+                TargetEdit::Keep => (),
+                TargetEdit::Set(target) => *slot = Some(target),
+                TargetEdit::Clear => *slot = None,
+            }
+        }
+        apply(&mut alias.primary, primary);
+        apply(&mut alias.fallback, fallback);
+        candidate.validate()?;
+        *self = candidate;
+        Ok(())
+    }
+    pub fn add_missing_defaults(&mut self) -> Vec<(&'static str, bool)> {
+        DEFAULT_ALIASES
+            .into_iter()
+            .map(|(name, _)| {
+                let added = if self.aliases.contains_key(name) {
+                    false
+                } else {
+                    self.aliases.insert(
+                        name.into(),
+                        Alias {
+                            primary: None,
+                            fallback: None,
+                        },
+                    );
+                    true
+                };
+                (name, added)
+            })
+            .collect()
+    }
     fn validate(&self) -> io::Result<()> {
         for (name, alias) in &self.aliases {
             if name.is_empty()
@@ -113,7 +188,10 @@ impl Settings {
                     "Invalid alias {name:?}; use letters, digits, dot, hyphen or underscore"
                 )));
             }
-            for target in std::iter::once(&alias.primary).chain(alias.fallback.iter()) {
+            if alias.primary.is_none() && alias.fallback.is_some() {
+                return Err(invalid(format!("{name}: fallback requires a primary")));
+            }
+            for target in alias.primary.iter().chain(alias.fallback.iter()) {
                 if target.model.is_empty()
                     || target.model.len() > 256
                     || !target.model.bytes().all(|b| b.is_ascii_graphic())
@@ -125,7 +203,7 @@ impl Settings {
                     )));
                 }
             }
-            if alias.fallback.as_ref() == Some(&alias.primary) {
+            if alias.primary.is_some() && alias.fallback == alias.primary {
                 return Err(invalid(format!(
                     "{name}: primary and fallback are identical"
                 )));
@@ -201,13 +279,6 @@ impl Snapshot {
         bytes.push(b'\n');
         replace_if_unchanged(&self.path, self.bytes.as_deref(), &bytes)
     }
-
-    pub fn initialize(&self) -> io::Result<()> {
-        if self.bytes.is_none() {
-            self.save()?;
-        }
-        Ok(())
-    }
 }
 
 pub fn load() -> io::Result<Settings> {
@@ -218,6 +289,87 @@ pub fn load() -> io::Result<Settings> {
 mod tests {
     use super::*;
     #[test]
+    fn fresh_settings_have_four_unmapped_aliases() {
+        let value = serde_json::to_value(Settings::default()).unwrap();
+        let aliases = value["aliases"].as_object().unwrap();
+        assert_eq!(aliases.len(), 4);
+        for name in ["ultra", "genius", "responsive", "efficient"] {
+            assert!(aliases[name].get("primary").is_none_or(|v| v.is_null()));
+            assert!(aliases[name].get("fallback").is_none_or(|v| v.is_null()));
+        }
+    }
+    #[test]
+    fn edits_validate_atomically_and_preserve_legacy_routes() {
+        let mut settings: Settings = serde_json::from_str(r#"{"aliases":{"genius":{"primary":{"provider":"meridian","model":"auto"},"fallback":{"provider":"chatgpt","model":"gpt"}}}}"#).unwrap();
+        settings.validate().unwrap();
+        let legacy = settings.clone();
+        assert_eq!(
+            serde_json::from_str::<Settings>(&serde_json::to_string(&settings).unwrap()).unwrap(),
+            legacy
+        );
+        assert_eq!(
+            settings.aliases["genius"].transport(),
+            Some("openai-responses")
+        );
+        let primary = settings.aliases["genius"].primary.clone();
+        settings
+            .set_alias("genius", TargetEdit::Keep, TargetEdit::Clear)
+            .unwrap();
+        assert_eq!(settings.aliases["genius"].primary, primary);
+        settings
+            .set_alias(
+                "genius",
+                TargetEdit::Keep,
+                TargetEdit::Set(Target {
+                    provider: Provider::Meridian,
+                    model: "other".into(),
+                }),
+            )
+            .unwrap();
+        assert_eq!(settings.aliases["genius"].primary, primary);
+        let before = settings.clone();
+        assert!(
+            settings
+                .set_alias("genius", TargetEdit::Clear, TargetEdit::Keep)
+                .is_err()
+        );
+        assert!(
+            settings
+                .set_alias("bad name", TargetEdit::Keep, TargetEdit::Keep)
+                .is_err()
+        );
+        assert!(
+            settings
+                .set_alias(
+                    "genius",
+                    TargetEdit::Keep,
+                    TargetEdit::Set(primary.clone().unwrap())
+                )
+                .is_err()
+        );
+        assert_eq!(settings, before);
+        let added = settings.add_missing_defaults();
+        assert!(added.contains(&("genius", false)));
+        assert_eq!(settings.aliases["genius"].primary, primary);
+        assert_eq!(settings.aliases["ultra"].transport(), None);
+        let empty: Settings = serde_json::from_str(r#"{"aliases":{}}"#).unwrap();
+        assert!(empty.aliases.is_empty());
+        let null: Settings = serde_json::from_str(r#"{"aliases":{"x":{"primary":null}}}"#).unwrap();
+        assert!(null.aliases["x"].primary.is_none());
+    }
+    #[test]
+    fn concurrent_snapshots_preserve_winning_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let first = Snapshot::read(path.clone()).unwrap();
+        let mut second = Snapshot::read(path.clone()).unwrap();
+        second.settings.aliases.clear();
+        first.save().unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert!(second.save().is_err());
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+    #[test]
     fn validates_routes_and_detects_concurrent_changes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
@@ -226,7 +378,11 @@ mod tests {
         assert!(s.save().is_err());
         let mut edit = Snapshot::read(path.clone()).unwrap();
         let alias = edit.settings.aliases.get_mut("genius").unwrap();
-        alias.fallback = Some(alias.primary.clone());
+        alias.primary = Some(Target {
+            provider: Provider::Meridian,
+            model: "opus".into(),
+        });
+        alias.fallback = alias.primary.clone();
         assert!(edit.save().is_err());
         fs::write(&path, "broken").unwrap();
         assert!(Snapshot::read(path).is_err());

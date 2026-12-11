@@ -306,3 +306,54 @@ mod tests {
         result.expect("synthetic tool request");
     }
 }
+
+fn presence_status(result: Result<(), i32>, not_found: i32) -> &'static str {
+    match result {
+        Ok(()) => "saved_login_present",
+        Err(code) if code == not_found => "saved_login_unknown",
+        Err(_) => "saved_login_unknown",
+    }
+}
+
+pub fn saved_login_status() -> &'static str {
+    // Debug builds expose an isolated test boundary; release builds always query the store.
+    #[cfg(debug_assertions)]
+    if let Some(value) = std::env::var_os("RPROXY_TEST_LOGIN_STATUS") {
+        return match value.to_str() {
+            Some("present") => "saved_login_present",
+            Some("absent") => "saved_login_absent",
+            _ => "saved_login_unknown",
+        };
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use security_framework::item::{ItemClass, ItemSearchOptions};
+        use security_framework_sys::base::errSecItemNotFound;
+        let result = ItemSearchOptions::new()
+            .class(ItemClass::generic_password())
+            .service("genius-proxy")
+            .account(provider::PROVIDER_NAME)
+            .limit(1)
+            .skip_authenticated_items(true)
+            .search()
+            .map(|_| ())
+            .map_err(|e| e.code());
+        // Items requiring authentication are skipped and may appear absent.
+        presence_status(result, errSecItemNotFound)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        presence_status(Err(0), 1)
+    }
+}
+
+#[cfg(test)]
+mod presence_tests {
+    use super::presence_status;
+    #[test]
+    fn maps_presence_without_accessing_credentials() {
+        assert_eq!(presence_status(Ok(()), -1), "saved_login_present");
+        assert_eq!(presence_status(Err(-1), -1), "saved_login_unknown");
+        assert_eq!(presence_status(Err(-2), -1), "saved_login_unknown");
+    }
+}

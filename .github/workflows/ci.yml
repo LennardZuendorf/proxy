@@ -49,3 +49,5 @@ jobs:
           python3 tests/rig_chatgpt.py target/debug/rproxy
           python3 tests/settings_routing.py target/debug/rproxy
           python3 tests/background_control.py target/debug/rproxy
+          python3 tests/aliases_cli.py target/debug/rproxy
+          python3 tests/provider_setup.py target/debug/rproxy --network

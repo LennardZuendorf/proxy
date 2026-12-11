@@ -96,13 +96,16 @@ def post(port, body, upstream):
 
 def run(binary):
     with tempfile.TemporaryDirectory() as home, serve(Meridian) as meridian, serve(ChatGPT) as upstream:
+        settings = Path(home) / ".config/rproxy/settings.json"
+        settings.parent.mkdir(parents=True)
+        settings.write_text(json.dumps({"aliases":{"genius":{"primary":{"provider":"meridian","model":"fixture-opus"}},"chatgpt":{"primary":{"provider":"chatgpt","model":MODEL}}}}))
         with socket.socket() as reserve:
             reserve.bind(("127.0.0.1", 0))
             port = reserve.getsockname()[1]
         env = {"PATH": os.environ["PATH"], "HOME": home, "PROXY_ADDR": f"127.0.0.1:{port}",
-               "MERIDIAN_ADDR": f"127.0.0.1:{meridian.server_port}", "GENIUS_MODEL": "fixture-opus",
+               "MERIDIAN_ADDR": f"127.0.0.1:{meridian.server_port}",
                "MERIDIAN_API_KEY": "fixture-key", "CHATGPT_ACCESS_TOKEN": "fixture-token",
-               "CHATGPT_ACCOUNT_ID": "fixture-account", "CHATGPT_MODEL": MODEL,
+               "CHATGPT_ACCOUNT_ID": "fixture-account",
                "CHATGPT_API_BASE": f"http://127.0.0.1:{upstream.server_port}"}
         process = subprocess.Popen([str(Path(binary).resolve())], env=env)
         try:
