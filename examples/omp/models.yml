@@ -1,0 +1,16 @@
+providers:
+  rproxy:
+    baseUrl: http://127.0.0.1:8788
+    api: anthropic-messages
+    apiKey: local-placeholder
+    headers:
+      x-meridian-agent: pi
+    models:
+      - id: genius
+        name: Genius
+      - id: chatgpt
+        name: ChatGPT
+        api: openai-responses
+        baseUrl: http://127.0.0.1:8788/v1
+        compat:
+          statefulResponses: false
