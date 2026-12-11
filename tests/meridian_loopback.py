@@ -6,6 +6,7 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from copy import deepcopy
@@ -172,7 +173,10 @@ def run(port, upstream):
 
 
 def main(binary):
-    with ThreadingHTTPServer(("127.0.0.1", 0), Meridian) as upstream:
+    with (
+        tempfile.TemporaryDirectory() as config_home,
+        ThreadingHTTPServer(("127.0.0.1", 0), Meridian) as upstream,
+    ):
         upstream.requests = []
         upstream.release = threading.Event()
         upstream.mode = "json"
@@ -182,7 +186,8 @@ def main(binary):
             with socket.socket() as reservation:
                 reservation.bind(("127.0.0.1", 0))
                 port = reservation.getsockname()[1]
-            env = {**os.environ, "PROXY_ADDR": f"127.0.0.1:{port}",
+            env = {**os.environ, "XDG_CONFIG_HOME": config_home,
+                   "PROXY_ADDR": f"127.0.0.1:{port}",
                    "MERIDIAN_ADDR": f"127.0.0.1:{upstream.server_port}",
                    "GENIUS_MODEL": MODEL, "MERIDIAN_API_KEY": "fixture-key"}
             with subprocess.Popen([str(Path(binary).resolve())], env=env) as process:
