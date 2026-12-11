@@ -24,7 +24,7 @@ enum Transport {
     Hosted(HostedConnection),
     Native(crate::settings::Provider),
     MeridianFixture { profile: String, generation: String },
-    ChatgptFixture(rig_core::providers::openai::OpenAIConfig),
+    ChatgptFixture(Box<rig_core::providers::openai::OpenAIConfig>),
 }
 static PAID_GO_ACCOUNTS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashSet<QuotaAccountKey>>,
@@ -45,9 +45,10 @@ fn now() -> u64 {
 fn generation(key: &str) -> String {
     static HASHER: std::sync::OnceLock<std::collections::hash_map::RandomState> =
         std::sync::OnceLock::new();
-    let mut h = HASHER.get_or_init(Default::default).build_hasher();
-    key.hash(&mut h);
-    format!("{:016x}", h.finish())
+    format!(
+        "{:016x}",
+        HASHER.get_or_init(Default::default).hash_one(key)
+    )
 }
 fn fixture_generation(identity: &str) -> String {
     let mut hash = std::collections::hash_map::DefaultHasher::new();
@@ -171,7 +172,7 @@ async fn prepare(
                                 (
                                     format!("chatgpt:{}", identity),
                                     observation,
-                                    Transport::ChatgptFixture(config),
+                                    Transport::ChatgptFixture(Box::new(config)),
                                 )
                             },
                         )
@@ -424,14 +425,13 @@ fn portable(payload: &Map<String, Value>) -> bool {
                 };
                 calls.insert(id);
             }
-            Some("function_call_output") => {
+            Some("function_call_output")
                 if !item
                     .get("call_id")
                     .and_then(Value::as_str)
-                    .is_some_and(|id| calls.contains(id))
-                {
-                    return false;
-                }
+                    .is_some_and(|id| calls.contains(id)) =>
+            {
+                return false;
             }
             _ => {}
         }
@@ -543,7 +543,7 @@ async fn send(
                 &item.spec.model,
                 headers,
                 payload.clone(),
-                config.clone(),
+                config.as_ref().clone(),
             )
             .await,
         ),

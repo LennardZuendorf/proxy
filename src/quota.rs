@@ -16,12 +16,15 @@ pub struct QuotaAccountKey {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Scope {
     Account,
+    #[allow(dead_code)] // Reserved for model-scoped provider quotas.
     Models(Vec<String>),
+    #[allow(dead_code)] // Reserved for API-scoped provider quotas.
     Api,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Units {
     Percent,
+    #[allow(dead_code)] // Preserve unsupported units without treating them as percentages.
     Other(String),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,6 +170,7 @@ pub struct QuotaCache {
 impl QuotaCache {
     /// Advance only to a strictly newer verified generation. Returns false for
     /// stale or duplicate changes, including attempts to reopen a retired key.
+    #[allow(dead_code)] // Used when a provider identity changes.
     pub fn invalidate(&self, account: &QuotaAccountKey, generation: u64, now: SystemTime) -> bool {
         let mut entries = self.entries.lock().unwrap();
         if entries
@@ -183,6 +187,7 @@ impl QuotaCache {
     /// tombstone prevents ordinary reads and blocks from recreating it; only
     /// explicit invalidation with a strictly higher verified generation can
     /// make the same key active again.
+    #[allow(dead_code)] // Used when a provider identity is retired.
     pub fn retire(&self, account: &QuotaAccountKey, generation: u64, now: SystemTime) -> bool {
         let mut entries = self.entries.lock().unwrap();
         if entries.get(account).is_some_and(|entry| {
@@ -261,55 +266,54 @@ impl QuotaCache {
                     let result = fetch().await;
                     let completed_at = clock();
                     let mut entries = entries.lock().unwrap();
-                    if let Some(entry) = entries.get_mut(&key) {
-                        if entry.generation == generation
-                            && !entry.retired
-                            && entry.signal.same_channel(&token)
-                        {
-                            entry.running = false;
-                            match result {
-                                Ok(mut observation) => {
-                                    // A reading made before an identity change cannot authorize this generation.
-                                    observation.buckets.retain(|b| {
-                                        b.observed_at > entry.changed_at
-                                            && b.observed_at <= completed_at
-                                    });
-                                    if observation.observed_at <= entry.changed_at
-                                        || observation.observed_at > completed_at
-                                    {
-                                        observation.buckets.clear();
-                                    }
-                                    if observation.observed_at <= entry.changed_at
-                                        || observation.observed_at > completed_at
-                                        || (observation.buckets.is_empty()
-                                            && observation.freshness != Freshness::Inapplicable)
-                                    {
-                                        observation.freshness = Freshness::Unavailable;
-                                    }
-                                    for bucket in &observation.buckets {
-                                        if bucket.freshness == Freshness::Fresh
-                                            && bucket.remaining_percent.is_some_and(|p| p > 0.0)
-                                            && bucket.reset_at.is_none_or(|t| t > completed_at)
-                                            && completed_at
-                                                .duration_since(bucket.observed_at)
-                                                .unwrap_or_default()
-                                                <= Duration::from_secs(120)
-                                        {
-                                            entry.blocks.retain(|block| {
-                                                block.bucket_id.as_ref() != Some(&bucket.id)
-                                                    || bucket.observed_at <= block.recorded_at
-                                            });
-                                        }
-                                    }
-                                    entry.observation = Some(observation);
-                                    entry.backoff = None;
+                    if let Some(entry) = entries.get_mut(&key)
+                        && entry.generation == generation
+                        && !entry.retired
+                        && entry.signal.same_channel(&token)
+                    {
+                        entry.running = false;
+                        match result {
+                            Ok(mut observation) => {
+                                // A reading made before an identity change cannot authorize this generation.
+                                observation.buckets.retain(|b| {
+                                    b.observed_at > entry.changed_at
+                                        && b.observed_at <= completed_at
+                                });
+                                if observation.observed_at <= entry.changed_at
+                                    || observation.observed_at > completed_at
+                                {
+                                    observation.buckets.clear();
                                 }
-                                Err(error) => {
-                                    entry.backoff = error.retry_at;
+                                if observation.observed_at <= entry.changed_at
+                                    || observation.observed_at > completed_at
+                                    || (observation.buckets.is_empty()
+                                        && observation.freshness != Freshness::Inapplicable)
+                                {
+                                    observation.freshness = Freshness::Unavailable;
                                 }
+                                for bucket in &observation.buckets {
+                                    if bucket.freshness == Freshness::Fresh
+                                        && bucket.remaining_percent.is_some_and(|p| p > 0.0)
+                                        && bucket.reset_at.is_none_or(|t| t > completed_at)
+                                        && completed_at
+                                            .duration_since(bucket.observed_at)
+                                            .unwrap_or_default()
+                                            <= Duration::from_secs(120)
+                                    {
+                                        entry.blocks.retain(|block| {
+                                            block.bucket_id.as_ref() != Some(&bucket.id)
+                                                || bucket.observed_at <= block.recorded_at
+                                        });
+                                    }
+                                }
+                                entry.observation = Some(observation);
+                                entry.backoff = None;
                             }
-                            let _ = entry.signal.send_modify(|n| *n += 1);
+                            Err(error) => {
+                                entry.backoff = error.retry_at;
+                            }
                         }
+                        entry.signal.send_modify(|n| *n += 1);
                     }
                 });
             }

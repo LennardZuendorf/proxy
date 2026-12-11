@@ -231,13 +231,13 @@ fn validate_body(protocol: Protocol, body: &Value) -> Result<(), HostedError> {
         {
             return Err(HostedError::InvalidRequest);
         }
-        if let Some(tools) = o.get("tools") {
-            if !tools.as_array().is_some_and(|ts| {
+        if let Some(tools) = o.get("tools")
+            && !tools.as_array().is_some_and(|ts| {
                 ts.iter()
                     .all(|t| t.get("type").and_then(Value::as_str) == Some("function"))
-            }) {
-                return Err(HostedError::InvalidRequest);
-            }
+            })
+        {
+            return Err(HostedError::InvalidRequest);
         }
         if let Some(input) = o.get("input").and_then(Value::as_array) {
             let mut calls = std::collections::HashSet::new();
@@ -261,15 +261,15 @@ fn validate_body(protocol: Protocol, body: &Value) -> Result<(), HostedError> {
                         }
                     }
                     None | Some("message") => {
-                        if let Some(content) = item.get("content").and_then(Value::as_array) {
-                            if content.iter().any(|c| {
+                        if let Some(content) = item.get("content").and_then(Value::as_array)
+                            && content.iter().any(|c| {
                                 !matches!(
                                     c.get("type").and_then(Value::as_str),
                                     Some("input_text" | "output_text")
                                 )
-                            }) {
-                                return Err(HostedError::InvalidRequest);
-                            }
+                            })
+                        {
+                            return Err(HostedError::InvalidRequest);
                         }
                     }
                     _ => return Err(HostedError::InvalidRequest),
@@ -534,8 +534,8 @@ pub struct PaidObserver {
     paid: bool,
     overflowed: bool,
     final_event: bool,
+    #[cfg(test)]
     billing_seen: bool,
-    cost: Option<f64>,
 }
 impl PaidObserver {
     pub fn observe(&mut self, chunk: &[u8]) -> bool {
@@ -558,26 +558,20 @@ impl PaidObserver {
                     let usage = value
                         .pointer("/response/usage")
                         .or_else(|| value.get("usage"));
+                    #[cfg(test)]
                     let final_event = self.final_event
                         || value.get("type").and_then(Value::as_str) == Some("response.completed");
-                    if let Some(usage) = usage {
-                        if let Some(source) = usage
-                            .pointer("/opencode/billing_source")
-                            .and_then(Value::as_str)
-                        {
-                            if source == "balance" {
-                                self.paid = true;
-                            }
-                            if final_event {
-                                self.billing_seen = true;
-                            }
+                    if let Some(source) = usage
+                        .and_then(|usage| usage.pointer("/opencode/billing_source"))
+                        .and_then(Value::as_str)
+                    {
+                        if source == "balance" {
+                            self.paid = true;
                         }
-                        self.cost = usage
-                            .pointer("/opencode/cost")
-                            .or_else(|| usage.get("cost"))
-                            .and_then(Value::as_f64)
-                            .filter(|c| c.is_finite() && *c >= 0.0)
-                            .or(self.cost);
+                        #[cfg(test)]
+                        if final_event {
+                            self.billing_seen = true;
+                        }
                     }
                 }
                 self.data.clear();
@@ -601,10 +595,8 @@ impl PaidObserver {
         }
         self.paid
     }
+    #[cfg(test)]
     pub fn incomplete(&self) -> bool {
         self.overflowed || !self.billing_seen || !self.pending.is_empty() || !self.data.is_empty()
-    }
-    pub fn cost(&self) -> Option<f64> {
-        self.cost
     }
 }

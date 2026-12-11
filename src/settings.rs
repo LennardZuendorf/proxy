@@ -290,6 +290,7 @@ impl Settings {
             .or_else(|| self.routes.get(alias).and_then(|r| r.mode))
             .unwrap_or(self.mode)
     }
+    #[allow(dead_code)] // Retained for provider capability validation.
     pub fn validate_capabilities(
         &self,
         mut supported: impl FnMut(&Connection, &NamedTarget) -> bool,

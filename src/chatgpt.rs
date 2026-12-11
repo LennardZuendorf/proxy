@@ -215,23 +215,15 @@ pub(crate) fn fixture_config() -> Option<OpenAIConfig> {
     valid_fixture_config(&config).then_some(config)
 }
 
-fn validate_payload(payload: &mut serde_json::Map<String, Value>) -> Result<(), Response> {
+fn validate_payload(payload: &mut serde_json::Map<String, Value>) -> Result<(), &'static str> {
     if payload.get("stream") != Some(&Value::Bool(true)) {
-        return Err(error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "The ChatGPT subscription route requires stream: true.",
-        ));
+        return Err("The ChatGPT subscription route requires stream: true.");
     }
     match payload.get_mut("input") {
         Some(value @ Value::String(_)) => *value = json!([{"role":"user","content":value.take()}]),
         Some(Value::Array(items)) if !items.is_empty() => {}
         _ => {
-            return Err(error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                "Supply nonempty Responses input.",
-            ));
+            return Err("Supply nonempty Responses input.");
         }
     }
     Ok(())
@@ -259,8 +251,8 @@ pub async fn responses(
     headers: &HeaderMap,
     mut payload: serde_json::Map<String, Value>,
 ) -> Response {
-    if let Err(response) = validate_payload(&mut payload) {
-        return response;
+    if let Err(message) = validate_payload(&mut payload) {
+        return error(StatusCode::BAD_REQUEST, "invalid_request_error", message);
     }
     let config = match config().await {
         Ok(config) => config,
@@ -304,8 +296,8 @@ async fn responses_with_transport(
     config: OpenAIConfig,
     fixture: bool,
 ) -> Response {
-    if let Err(response) = validate_payload(&mut payload) {
-        return response;
+    if let Err(message) = validate_payload(&mut payload) {
+        return error(StatusCode::BAD_REQUEST, "invalid_request_error", message);
     }
 
     let session = payload

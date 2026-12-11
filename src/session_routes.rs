@@ -72,7 +72,7 @@ pub enum RouteError {
     Recovery,
     ChangedRoute,
     Unavailable,
-    Persistence(io::Error),
+    Persistence(#[allow(dead_code)] io::Error),
 }
 impl From<io::Error> for RouteError {
     fn from(value: io::Error) -> Self {
@@ -170,9 +170,7 @@ impl SessionRoutes {
             _permit: permit,
         }
     }
-    pub fn list(&self) -> Vec<(SessionKey, Binding)> {
-        self.state.lock().unwrap().entries.clone()
-    }
+    #[cfg(test)]
     pub fn get(&self, key: &SessionKey) -> Option<Binding> {
         self.state
             .lock()

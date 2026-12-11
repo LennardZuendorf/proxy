@@ -207,7 +207,7 @@ pub fn select_route(
     }
 }
 #[cfg(test)]
-mod route_policy {
+mod tests {
     use super::*;
     use crate::quota::{
         Freshness, QuotaAccountKey, QuotaBucket, QuotaSnapshot, Scope, Units, Window,

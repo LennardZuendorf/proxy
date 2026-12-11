@@ -233,38 +233,6 @@ pub async fn stop(child: &mut Child) -> io::Result<()> {
     child.kill().await
 }
 
-#[cfg(test)]
-mod quota_fixture_tests {
-    use super::*;
-    use serde_json::json;
-    #[test]
-    fn rejects_duplicate_receipts_and_duplicate_windows() {
-        let mut headers = axum::http::HeaderMap::new();
-        headers.append("x-meridian-served-profile", "p".parse().unwrap());
-        headers.append("x-meridian-credential-generation", "g".parse().unwrap());
-        assert!(fixture_profile_matches(&headers, "p", "g"));
-        headers.append("x-meridian-served-profile", "p".parse().unwrap());
-        assert!(!fixture_profile_matches(&headers, "p", "g"));
-        let now = std::time::UNIX_EPOCH + Duration::from_secs(2_000_000_000);
-        let meter = json!({"type":"five_hour", "utilization":0.25, "observedAt":2000000000000u64, "resetsAt":2000003600000u64});
-        let value =
-            json!({"profile":"p", "credentialGeneration":"g", "buckets":[meter.clone(), meter]});
-        assert_eq!(
-            parse_fixture_quota(&value, "p", now).unwrap().1.freshness,
-            crate::quota::Freshness::Unavailable
-        );
-    }
-    #[test]
-    fn accepts_matching_profile_and_valid_meter_only() {
-        let now = std::time::UNIX_EPOCH + Duration::from_secs(2_000_000_000);
-        let value = json!({"profile":"p", "credentialGeneration":"fixture-gen", "buckets":[{"type":"five_hour","utilization":0.25,"observedAt":2000000000000u64,"resetsAt":2000003600000u64}]});
-        let (generation, observation) = parse_fixture_quota(&value, "p", now).unwrap();
-        assert_eq!(generation, "fixture-gen");
-        assert_eq!(observation.buckets[0].remaining_percent, Some(75.0));
-        assert!(parse_fixture_quota(&value, "other", now).is_none());
-    }
-}
-
 fn fixture_token(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
@@ -422,4 +390,36 @@ pub(crate) async fn fixture_quota_identity(
         parse_fixture_quota(&value, profile, std::time::SystemTime::now())
     };
     timeout(PROBE_TIMEOUT, read).await.ok().flatten()
+}
+
+#[cfg(test)]
+mod quota_fixture_tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn rejects_duplicate_receipts_and_duplicate_windows() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.append("x-meridian-served-profile", "p".parse().unwrap());
+        headers.append("x-meridian-credential-generation", "g".parse().unwrap());
+        assert!(fixture_profile_matches(&headers, "p", "g"));
+        headers.append("x-meridian-served-profile", "p".parse().unwrap());
+        assert!(!fixture_profile_matches(&headers, "p", "g"));
+        let now = std::time::UNIX_EPOCH + Duration::from_secs(2_000_000_000);
+        let meter = json!({"type":"five_hour", "utilization":0.25, "observedAt":2000000000000u64, "resetsAt":2000003600000u64});
+        let value =
+            json!({"profile":"p", "credentialGeneration":"g", "buckets":[meter.clone(), meter]});
+        assert_eq!(
+            parse_fixture_quota(&value, "p", now).unwrap().1.freshness,
+            crate::quota::Freshness::Unavailable
+        );
+    }
+    #[test]
+    fn accepts_matching_profile_and_valid_meter_only() {
+        let now = std::time::UNIX_EPOCH + Duration::from_secs(2_000_000_000);
+        let value = json!({"profile":"p", "credentialGeneration":"fixture-gen", "buckets":[{"type":"five_hour","utilization":0.25,"observedAt":2000000000000u64,"resetsAt":2000003600000u64}]});
+        let (generation, observation) = parse_fixture_quota(&value, "p", now).unwrap();
+        assert_eq!(generation, "fixture-gen");
+        assert_eq!(observation.buckets[0].remaining_percent, Some(75.0));
+        assert!(parse_fixture_quota(&value, "other", now).is_none());
+    }
 }
