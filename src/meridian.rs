@@ -15,6 +15,27 @@ use crate::HttpClient;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
+#[derive(Debug)]
+struct CatalogStatus(StatusCode);
+
+impl std::fmt::Display for CatalogStatus {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            out,
+            "Meridian /v1/models returned {}. Check MERIDIAN_ADDR and MERIDIAN_API_KEY.",
+            self.0
+        )
+    }
+}
+impl Error for CatalogStatus {}
+
+pub(crate) fn catalog_status(error: &io::Error) -> StatusCode {
+    error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<CatalogStatus>())
+        .map_or(StatusCode::SERVICE_UNAVAILABLE, |status| status.0)
+}
+
 fn connection_refused(error: &(dyn Error + 'static)) -> bool {
     let mut source = Some(error);
     while let Some(cause) = source {
@@ -33,8 +54,7 @@ async fn inspect_catalog(
     client: &HttpClient,
     addr: SocketAddr,
     key: Option<&HeaderValue>,
-    configured: Option<&str>,
-) -> io::Result<String> {
+) -> io::Result<Vec<String>> {
     let request = Request::get(format!("http://{addr}/v1/models"));
     let request = if let Some(key) = key {
         request.header("x-api-key", key)
@@ -52,33 +72,51 @@ async fn inspect_catalog(
         }
     })?;
     if response.status() != StatusCode::OK {
-        return Err(io::Error::other(format!(
-            "Meridian GET /v1/models on {addr} returned HTTP {}. Check MERIDIAN_ADDR and MERIDIAN_API_KEY.",
-            response.status()
-        )));
+        let status = response.status();
+        let kind = if status == StatusCode::NOT_FOUND {
+            io::ErrorKind::InvalidData
+        } else {
+            io::ErrorKind::Other
+        };
+        return Err(io::Error::new(kind, CatalogStatus(status)));
     }
     let bytes = to_bytes(Body::new(response.into_body()), 1024 * 1024)
         .await
         .map_err(|_| io::Error::other("Meridian catalog exceeded 1 MiB or was interrupted"))?;
-    let catalog: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| io::Error::other("Meridian GET /v1/models returned invalid JSON"))?;
+    let catalog: Value = serde_json::from_slice(&bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Meridian GET /v1/models returned invalid JSON",
+        )
+    })?;
     let entries = catalog["data"]
         .as_array()
         .filter(|_| catalog["object"] == "list")
         .ok_or_else(|| {
-            io::Error::other("Expected Meridian /v1/models to return an OpenAI model list")
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Expected Meridian /v1/models to return an OpenAI model list",
+            )
         })?;
-    let mut ids = entries.iter().filter_map(|entry| entry["id"].as_str());
-    let selected = match configured {
-        Some(id) => ids.find(|&candidate| candidate == id),
-        None => ids.find(|id| *id == "opus" || id.starts_with("claude-opus-")),
-    };
-    selected.map(str::to_owned).ok_or_else(|| {
-        io::Error::other(match configured {
-            Some(_) => "GENIUS_MODEL is absent from Meridian's /v1/models catalog",
-            None => "Meridian advertised no Opus model. Inspect /v1/models and set GENIUS_MODEL.",
-        })
-    })
+    Ok(entries
+        .iter()
+        .filter_map(|entry| entry["id"].as_str().map(str::to_owned))
+        .collect())
+}
+
+pub(crate) async fn catalog(
+    client: &HttpClient,
+    addr: SocketAddr,
+    key: Option<&HeaderValue>,
+) -> io::Result<Vec<String>> {
+    timeout(PROBE_TIMEOUT, inspect_catalog(client, addr, key))
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("Timed out reading /v1/models from {addr}"),
+            )
+        })?
 }
 
 pub(crate) async fn probe(
@@ -87,30 +125,30 @@ pub(crate) async fn probe(
     key: Option<&HeaderValue>,
     configured: Option<&str>,
 ) -> io::Result<String> {
-    timeout(
-        PROBE_TIMEOUT,
-        inspect_catalog(client, addr, key, configured),
-    )
-    .await
-    .map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!("Timed out reading /v1/models from {addr}"),
-        )
-    })?
+    let ids = catalog(client, addr, key).await?;
+    ids.into_iter()
+        .find(|id| match configured {
+            Some(configured) => id == configured,
+            None => id == "opus" || id.starts_with("claude-opus-"),
+        })
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "Requested Meridian model is absent from the model catalog.",
+            )
+        })
 }
 
 pub async fn prepare(
     client: &HttpClient,
     addr: SocketAddr,
     key: Option<&HeaderValue>,
-    configured: Option<&str>,
     owned: &mut Option<Child>,
-) -> io::Result<String> {
-    match probe(client, addr, key, configured).await {
-        Ok(model) => {
+) -> io::Result<()> {
+    match catalog(client, addr, key).await {
+        Ok(_) => {
             eprintln!("Using existing Meridian at {addr}");
-            return Ok(model);
+            return Ok(());
         }
         Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {}
         Err(error) => return Err(error),
@@ -135,11 +173,11 @@ pub async fn prepare(
     );
     let catalog_ready = async {
         loop {
-            match probe(client, addr, key, configured).await {
+            match catalog(client, addr, key).await {
                 Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
                     sleep(Duration::from_millis(150)).await
                 }
-                result => return result,
+                result => return result.map(|_| ()),
             }
         }
     };
@@ -149,10 +187,10 @@ pub async fn prepare(
             let status = status?;
             // Meridian exits successfully if another instance wins the port during startup.
             if status.success() {
-                let model = probe(client, addr, key, configured).await?;
+                catalog(client, addr, key).await?;
                 *owned = None;
                 eprintln!("Using externally started Meridian at {addr}");
-                Ok(model)
+                Ok(())
             } else {
                 Err(io::Error::other(format!("Meridian exited before becoming ready ({status}). Check its startup output.")))
             }

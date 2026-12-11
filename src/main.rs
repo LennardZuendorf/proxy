@@ -1,25 +1,34 @@
 mod chatgpt;
+mod connect;
+mod menu;
 mod meridian;
 mod rig_meridian;
+mod routing;
+mod service;
+mod settings;
 
-use std::{env, error::Error, future::IntoFuture, net::SocketAddr};
+use std::{env, error::Error, future::IntoFuture, io, net::SocketAddr};
 
 use axum::{
     Json, Router,
-    body::{Body, Bytes},
-    extract::{DefaultBodyLimit, State},
-    http::{
-        HeaderMap, HeaderValue, StatusCode, Uri,
-        header::{CONNECTION, CONTENT_TYPE},
-    },
+    body::Body,
+    extract::DefaultBodyLimit,
+    http::{HeaderMap, HeaderValue, StatusCode, header::CONNECTION},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
 };
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::TokioExecutor,
 };
-use serde_json::{Value, json};
+use serde_json::json;
+use settings::Provider;
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use tokio::sync::{mpsc, oneshot};
 
 type HttpClient = Client<HttpConnector, Body>;
 
@@ -27,8 +36,23 @@ type HttpClient = Client<HttpConnector, Body>;
 struct Proxy {
     client: HttpClient,
     meridian: SocketAddr,
-    model: String,
+    meridian_verified: Arc<AtomicBool>,
+    ensure_meridian: mpsc::Sender<oneshot::Sender<Result<(), StatusCode>>>,
     api_key: Option<HeaderValue>,
+}
+
+impl Proxy {
+    async fn ready_meridian(&self) -> Result<(), StatusCode> {
+        if self.meridian_verified.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let (reply, result) = oneshot::channel();
+        self.ensure_meridian
+            .send(reply)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        result.await.unwrap_or(Err(StatusCode::SERVICE_UNAVAILABLE))
+    }
 }
 
 fn address(variable: &str, default: &str) -> Result<SocketAddr, Box<dyn Error>> {
@@ -79,54 +103,10 @@ fn api_error(status: StatusCode, kind: &str, message: &str) -> Response {
         .into_response()
 }
 
-async fn messages(
-    State(proxy): State<Proxy>,
-    uri: Uri,
-    mut headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let Ok(Value::Object(payload)) = serde_json::from_slice::<Value>(&body) else {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "Expected a JSON object.",
-        );
-    };
-    match payload.get("model").and_then(Value::as_str) {
-        Some("genius") => {}
-        Some(_) => {
-            return api_error(
-                StatusCode::NOT_FOUND,
-                "not_found_error",
-                "Unknown model alias.",
-            );
-        }
-        None => {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                "Expected a model string.",
-            );
-        }
-    }
-    strip_hop_headers(&mut headers);
-    for name in [
-        "host",
-        "content-length",
-        "authorization",
-        "x-api-key",
-        "cookie",
-    ] {
-        headers.remove(name);
-    }
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    if let Some(key) = proxy.api_key {
-        headers.insert("x-api-key", key);
-    }
-    rig_meridian::forward(proxy.meridian, &proxy.model, uri, headers, payload).await
-}
-
-async fn run(owned: &mut Option<tokio::process::Child>) -> Result<(), Box<dyn Error>> {
+async fn run(
+    owned: &mut Option<tokio::process::Child>,
+    control: &service::Control,
+) -> Result<(), Box<dyn Error>> {
     let listen = address("PROXY_ADDR", "127.0.0.1:8788")?;
     let meridian = address("MERIDIAN_ADDR", "127.0.0.1:3456")?;
     if listen == meridian {
@@ -135,14 +115,12 @@ async fn run(owned: &mut Option<tokio::process::Child>) -> Result<(), Box<dyn Er
     if meridian.port() == 0 {
         return Err("MERIDIAN_ADDR requires a nonzero port.".into());
     }
-    let configured = match env::var("GENIUS_MODEL") {
-        Ok(id) => Some(id),
-        Err(env::VarError::NotPresent) => None,
-        Err(_) => return Err("Invalid GENIUS_MODEL.".into()),
-    };
-    if configured.as_ref().is_some_and(|id| id.trim().is_empty()) {
-        return Err("GENIUS_MODEL must contain a model ID.".into());
-    }
+    let settings = settings::load()?;
+    let meridian_target = settings
+        .aliases
+        .values()
+        .flat_map(|alias| std::iter::once(&alias.primary).chain(alias.fallback.iter()))
+        .find(|target| target.provider == Provider::Meridian);
     let api_key = match env::var("MERIDIAN_API_KEY") {
         Ok(value) if !value.is_empty() => {
             let mut key = HeaderValue::from_str(&value).map_err(|_| "Invalid MERIDIAN_API_KEY.")?;
@@ -159,62 +137,84 @@ async fn run(owned: &mut Option<tokio::process::Child>) -> Result<(), Box<dyn Er
     let client = Client::builder(TokioExecutor::new())
         .retry_canceled_requests(false)
         .build_http();
-    let model = meridian::prepare(
-        &client,
-        meridian,
-        api_key.as_ref(),
-        configured.as_deref(),
-        owned,
-    )
-    .await?;
-    eprintln!(
-        "Listening on http://{} for genius -> {model} via {meridian}",
-        listener.local_addr()?
-    );
+    let mut verified = false;
+    if meridian_target.is_some() {
+        match meridian::prepare(&client, meridian, api_key.as_ref(), owned).await {
+            Ok(_) => verified = true,
+            Err(error) if error.kind() != io::ErrorKind::InvalidData => {
+                if let Some(mut child) = owned.take() {
+                    meridian::stop(&mut child).await?;
+                }
+                eprintln!(
+                    "Meridian unavailable at startup: {error}. Other routes remain available."
+                );
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let (ensure_meridian, mut requests) = mpsc::channel(16);
     let proxy = Proxy {
+        ensure_meridian,
         client,
         meridian,
-        model,
         api_key,
+        meridian_verified: Arc::new(AtomicBool::new(verified)),
     };
     let app = Router::new()
-        .route("/v1/messages", post(messages))
-        .route("/v1/responses", post(chatgpt::responses))
+        .route("/v1/messages", post(routing::inference))
+        .route("/v1/responses", post(routing::inference))
+        .route("/v1/models", get(routing::models))
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
         .with_state(proxy.clone());
+    eprintln!(
+        "Listening on http://{} for {} aliases",
+        listener.local_addr()?,
+        settings.aliases.len()
+    );
+    control.ready();
     let server = axum::serve(listener, app).into_future();
     tokio::pin!(server);
-    if let Some(child) = owned {
-        let status = tokio::select! {
+    loop {
+        tokio::select! {
             result = &mut server => return Ok(result?),
-            status = child.wait() => status?,
-        };
-        // A competing Meridian can already serve the catalog while our CLI is
-        // still printing the existing instance's dashboard before it exits.
-        if !status.success()
-            || meridian::probe(
-                &proxy.client,
-                meridian,
-                proxy.api_key.as_ref(),
-                Some(&proxy.model),
-            )
-            .await
-            .is_err()
-        {
-            return Err(format!("Meridian child exited ({status})").into());
+            status = async { owned.as_mut().expect("guarded").wait().await }, if owned.is_some() => {
+                let status = status?;
+                *owned = None;
+                proxy.meridian_verified.store(false, Ordering::Release);
+                eprintln!("Meridian child exited ({status}); other routes remain available.");
+            }
+            Some(reply) = requests.recv() => {
+                if reply.is_closed() { continue; }
+                let ready = if proxy.meridian_verified.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    // Startup owns the child even when an edit adds the first Meridian alias.
+                    // Continue accepting HTTP while a cold Meridian boots.
+                    let prepare = async {
+                        if owned.is_some() {
+                            meridian::catalog(&proxy.client, meridian, proxy.api_key.as_ref()).await.map(|_| ())
+                        } else {
+                            meridian::prepare(&proxy.client, meridian, proxy.api_key.as_ref(), owned).await
+                        }
+                    };
+                    let result = tokio::select! {
+                        result = &mut server => return Ok(result?),
+                        result = prepare => result,
+                    };
+                    if result.is_ok() { proxy.meridian_verified.store(true, Ordering::Release); }
+                    result.map_err(|error| meridian::catalog_status(&error))
+                };
+                let _ = reply.send(ready);
+            }
         }
-        *owned = None;
-        eprintln!("Using externally started Meridian at {meridian}");
     }
-    server.await?;
-    Ok(())
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let mut args = env::args_os().skip(1);
     if let Some(command) = args.next() {
-        const HELP: &str = "Usage: rproxy [login chatgpt]
+        const HELP: &str = "Usage: rproxy [settings|start|status|stop|restart|login chatgpt]
 
 Run without arguments to start the router. Use login chatgpt to connect your account.";
         if command == "--help" || command == "-h" {
@@ -224,6 +224,14 @@ Run without arguments to start the router. Use login chatgpt to connect your acc
         if command == "--version" || command == "-V" {
             println!("rproxy {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
+        }
+        if command == "settings" {
+            return menu::run().await;
+        }
+        if let Some(action @ ("start" | "stop" | "restart" | "status")) = command.to_str()
+            && args.len() == 0
+        {
+            return service::command(action).await;
         }
         if command == "login"
             && args.next().is_some_and(|provider| provider == "chatgpt")
@@ -248,11 +256,13 @@ Run without arguments to start the router. Use login chatgpt to connect your acc
         let _ = tokio::signal::ctrl_c().await;
     };
 
+    let control = service::Control::bind()?;
     let mut owned = None;
     let result = tokio::select! {
         biased;
         _ = shutdown => Ok(()),
-        result = run(&mut owned) => result,
+        result = control.serve() => result.map_err(Into::into),
+        result = run(&mut owned, &control) => result,
     };
     if let Some(mut child) = owned {
         meridian::stop(&mut child).await?;

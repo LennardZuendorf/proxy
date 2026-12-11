@@ -119,8 +119,30 @@ def alive(pid):
 
 def exercise(binary, state, scenario, env):
     proxy_port, upstream_port = unused_ports()
-    env = {**env, "TEST_STATE": str(state), "PROXY_ADDR": f"127.0.0.1:{proxy_port}",
+    env = {**env, "XDG_CONFIG_HOME": str(state / "config"), "TEST_STATE": str(state), "PROXY_ADDR": f"127.0.0.1:{proxy_port}",
            "MERIDIAN_ADDR": f"127.0.0.1:{upstream_port}"}
+    if scenario == "hot_add":
+        settings = state / "config/rproxy/settings.json"
+        settings.parent.mkdir(parents=True)
+        aliases = {"chatgpt": {"primary": {"provider": "chatgpt", "model": "gpt-fixture"}}}
+        settings.write_text(json.dumps({"aliases": aliases}))
+        with running([binary], env) as proxy:
+            def listed():
+                try:
+                    with closing(http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=1)) as conn:
+                        conn.request("GET", "/v1/models")
+                        return conn.getresponse().status == 200
+                except OSError:
+                    return False
+            wait_for(listed, proxy, "ChatGPT-only startup")
+            assert not pids(state)
+            aliases["genius"] = {"primary": {"provider": "meridian", "model": MODEL}}
+            settings.write_text(json.dumps({"aliases": aliases}))
+            wait_for(lambda: routed(proxy_port), proxy, "new Meridian alias")
+            [owned] = pids(state)
+            assert routed(proxy_port) == owned
+        assert not alive(owned)
+        return
     if scenario == "proxy_collision":
         with socket.socket() as claimed:
             claimed.bind(("127.0.0.1", proxy_port))
@@ -155,7 +177,11 @@ def exercise(binary, state, scenario, env):
             proxy.wait(5)
         elif scenario == "child_exit":
             os.kill(owned, signal.SIGTERM)
-            assert proxy.wait(8) != 0, "proxy hid an unexpected Meridian exit"
+            wait_for(lambda: not alive(owned), proxy, "Meridian child cleanup")
+            assert proxy.poll() is None, "Meridian exit stopped independent providers"
+            with closing(http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=2)) as conn:
+                conn.request("GET", "/v1/models")
+                assert conn.getresponse().status == 200
         assert not alive(owned), "owned child survived proxy exit"
 
 
@@ -166,7 +192,7 @@ def main(binary):
         shutil.copyfile(__file__, fake)
         fake.chmod(0o755)
         env = {"PATH": f"{root}:{os.environ['PATH']}", "HOME": str(root)}
-        for scenario in ("owned", "attach", "child_exit", "upstream_collision", "proxy_collision"):
+        for scenario in ("owned", "hot_add", "attach", "child_exit", "upstream_collision", "proxy_collision"):
             state = root / scenario
             state.mkdir()
             try:

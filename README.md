@@ -18,6 +18,31 @@ rproxy --version
 
 Cargo installs to `~/.cargo/bin` by default. Include that directory in your shell's `PATH`. To install directly from Git once this change is on the default branch, use `cargo install --git https://github.com/LennardZuendorf/proxy --locked rproxy`.
 
+## Settings and background service
+
+```sh
+rproxy start
+rproxy settings
+```
+
+On macOS and Linux, `start` launches a separate background process. Use `rproxy status`, `rproxy stop` and `rproxy restart` from any terminal. Running `rproxy` without arguments still serves in the foreground. An externally started Meridian instance remains running when rproxy stops.
+
+**Add** or **Edit** gives an alias one primary provider/model and an optional fallback. Select a model from the catalog or enter its ID. **Test** sends a short live inference request, waits for a completed text reply, and displays the provider and model that served it.
+
+**Connect** previews a change to OMP, OpenCode v2 or Claude Code and asks before applying. Re-run Connect after changing an alias or its protocol, then restart the client. OMP and OpenCode can use both providers. Claude Code uses Anthropic Messages and only receives aliases whose primary and optional fallback both use Meridian. Its preview includes the user-wide gateway URL and default model changes.
+
+The menu and CLI share `~/.config/rproxy/settings.json` (or `$XDG_CONFIG_HOME/rproxy/settings.json`). Edits apply to the next request. Opening settings creates the file with the existing default aliases. `GENIUS_MODEL` and `CHATGPT_MODEL` seed these defaults until the file is saved. The configuration contains model names; credentials stay in their existing stores.
+
+For example, set up and test a coding alias with a ChatGPT fallback:
+
+```sh
+rproxy settings set coding meridian/auto chatgpt/gpt-6.2-sol
+rproxy settings list
+rproxy settings test coding
+```
+
+`meridian/auto` picks the first advertised Opus. A fallback is attempted once for a capacity or temporary upstream error before a successful stream starts. Each new request tries the primary again. Mixed-provider aliases use the Responses API and require self-contained conversation history. Provider-specific checkpoints and encrypted reasoning can prevent a fallback. An interrupted stream is returned to the calling client.
+
 ## Start rproxy and connect OMP
 
 1. Install Meridian on your PATH and sign in to Claude if needed. Meridian requires Node.js 22 or newer. [Meridian installation](https://github.com/rynfar/meridian#quick-start)
@@ -33,7 +58,7 @@ Cargo installs to `~/.cargo/bin` by default. Include that directory in your shel
    rproxy
    ```
 
-   The router listens at `127.0.0.1:8788` and uses Meridian at `127.0.0.1:3456`. If Meridian is already running, the router attaches to it. Ctrl-C stops the router and any Meridian process it started. Set `GENIUS_MODEL` to select a specific catalog ID, `MERIDIAN_API_KEY` for a protected Meridian instance, or `PROXY_ADDR` and `MERIDIAN_ADDR` for different loopback addresses.
+   The router listens at `127.0.0.1:8788` and uses Meridian at `127.0.0.1:3456`. If Meridian is already running, the router attaches to it. Ctrl-C stops the router and any Meridian process it started. Use `rproxy settings` to select a specific model. Set `MERIDIAN_API_KEY` for a protected Meridian instance or `PROXY_ADDR` and `MERIDIAN_ADDR` for different loopback addresses.
 
 3. In a second terminal at the repo root, try the [OMP provider configuration](examples/omp/models.yml) in a temporary profile. For everyday use, merge the `rproxy` entry under `providers` in `~/.omp/agent/models.yml`. If you change the listener port, update `baseUrl` as well.
 
@@ -57,7 +82,7 @@ Start the router normally, merge the [two-model provider example](examples/omp/m
 omp --model rproxy/chatgpt
 ```
 
-Set `CHATGPT_MODEL` when starting the proxy to pin a ChatGPT model available on your plan. Each alias has one upstream.
+Use **Edit** in `rproxy settings` to pin a model available on your ChatGPT plan.
 
 ### Show the rproxy icon in OMP
 
@@ -77,6 +102,8 @@ cargo build --locked
 python3 tests/meridian_loopback.py target/debug/rproxy
 python3 tests/meridian_lifecycle.py target/debug/rproxy
 python3 tests/rig_chatgpt.py target/debug/rproxy
+python3 tests/settings_routing.py target/debug/rproxy
+python3 tests/background_control.py target/debug/rproxy
 ```
 
 ## TypeScript supervisor

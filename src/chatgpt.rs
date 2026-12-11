@@ -197,21 +197,11 @@ fn native_request(mut payload: serde_json::Map<String, Value>) -> CompletionRequ
     request
 }
 
-pub async fn responses(headers: HeaderMap, body: Bytes) -> Response {
-    let Ok(Value::Object(mut payload)) = serde_json::from_slice::<Value>(&body) else {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "Expected a JSON object.",
-        );
-    };
-    if payload.get("model").and_then(Value::as_str) != Some("chatgpt") {
-        return error(
-            StatusCode::NOT_FOUND,
-            "model_not_found",
-            "Unknown Responses model alias.",
-        );
-    }
+pub async fn responses(
+    model: &str,
+    headers: &HeaderMap,
+    mut payload: serde_json::Map<String, Value>,
+) -> Response {
     if payload.get("stream") != Some(&Value::Bool(true)) {
         return error(
             StatusCode::BAD_REQUEST,
@@ -243,9 +233,11 @@ pub async fn responses(headers: HeaderMap, body: Bytes) -> Response {
     request.options.cache_key = session;
     let config = match config().await {
         Ok(config) => config,
-        Err(response) => return response,
+        Err(mut response) => {
+            response.extensions_mut().insert(crate::routing::NoFallback);
+            return response;
+        }
     };
-    let model = env::var("CHATGPT_MODEL").unwrap_or_else(|_| provider::DEFAULT_MODEL.to_owned());
     let Ok(encoded) = Responses::new(config, model).encode(request, Mode::Streaming) else {
         return error(
             StatusCode::BAD_REQUEST,
