@@ -142,7 +142,7 @@ rproxy route sessions --json
 
 `route explain` previews a decision without sending inference or reserving quota. It and `route sessions` require the running daemon. Start it with `rproxy start` first. Modes are `default`, `pinned`, `intelligent`, and `saving`. For a fresh percentage bucket, the policy compares remaining percentage minus current reservations and the window allowance with the mode reserve. The defaults are 10 percentage points for five-hour allowance, 5 for weekly and monthly, and reserves of 5 for intelligent and 15 for saving. Missing or stale observations are unknown. If a session cannot move because its history is not portable, start a new session or provide self-contained history.
 
-Existing OMP, Claude Code and OpenCode setup needs no change for existing aliases. Claude Code's picker continues to use legacy aliases. The following tests use loopback fixtures. They do not prove live provider or client behavior:
+Use the static Connect action to expose named routes in OMP or OpenCode. Installed plugins and the Claude Code picker use legacy aliases. If a named route shares an ID with a legacy alias, the named route takes priority and the legacy alias is omitted from those pickers. The following tests use loopback fixtures:
 
 ```sh
 python3 tests/quota_identity.py target/debug/rproxy --fixture

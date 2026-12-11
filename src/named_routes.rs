@@ -523,9 +523,18 @@ async fn send(
                 provider: crate::settings::Provider::Meridian,
                 model: item.spec.model.clone(),
             };
-            let response =
-                crate::routing::attempt(proxy, &target, "named", uri, &pinned, payload.clone())
-                    .await;
+            let response = crate::routing::attempt(
+                proxy,
+                &target,
+                "named",
+                uri,
+                &pinned,
+                payload.clone(),
+                None,
+            )
+            .await
+            .expect("no target is skipped")
+            .0;
             if (response.status().is_success()
                 || response.status() == StatusCode::TOO_MANY_REQUESTS)
                 && !crate::meridian::fixture_profile_matches(
@@ -576,7 +585,12 @@ async fn send(
             provider: *provider,
             model: item.spec.model.clone(),
         };
-        return Ok(crate::routing::attempt(proxy, &target, "named", uri, headers, payload).await);
+        return Ok(
+            crate::routing::attempt(proxy, &target, "named", uri, headers, payload, None)
+                .await
+                .expect("no target is skipped")
+                .0,
+        );
     }
     let Transport::Hosted(transport) = &item.transport else {
         unreachable!()

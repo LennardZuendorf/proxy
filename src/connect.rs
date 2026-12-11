@@ -142,14 +142,6 @@ impl Change {
                 let mut models = Vec::new();
                 let mut model_map = serde_json::Map::new();
                 for id in crate::routing::alias_names(settings) {
-                    if !settings.routes.contains_key(id)
-                        && settings
-                            .aliases
-                            .get(id)
-                            .is_none_or(|alias| alias.primary.is_none())
-                    {
-                        continue;
-                    }
                     proposed.insert(id.to_owned());
                     let messages = crate::routing::messages_alias(settings, id);
                     let protocol = if messages {
@@ -198,19 +190,14 @@ impl Change {
                         && settings
                             .aliases
                             .get(id)
-                            .is_none_or(|alias| alias.primary.is_none())
-                    {
-                        continue;
-                    }
-                    if !settings.routes.contains_key(id)
-                        && settings
-                            .aliases
-                            .get(id)
                             .is_some_and(|alias| alias.messages())
                     {
                         proposed.insert(id.to_owned());
                         options.push(json!({"model":id,"label":format!("rproxy/{id}")}));
                         preview += &format!("  rproxy/{id}  Messages\n");
+                    } else if settings.routes.contains_key(id) {
+                        preview +=
+                            &format!("  Skip {id} (Claude Code picker uses legacy aliases)\n");
                     } else {
                         preview += &format!("  Skip {id} (requires Responses)\n");
                     }

@@ -39,7 +39,12 @@ def main(binary):
         try:
             with socket.socket() as sock:
                 sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
-            env = {'PATH':os.environ['PATH'],'HOME':tmp,'CLAUDE_CONFIG_DIR':str(home/'claude'), 'XDG_CONFIG_HOME':str(home/'config'), 'TMPDIR':tmp, 'PROXY_ADDR':f'127.0.0.1:{port}', 'MERIDIAN_ADDR':f'127.0.0.1:{server.server_port}', 'GENIUS_MODEL':MODEL, 'MERIDIAN_API_KEY':'fixture-key', 'ANTHROPIC_API_KEY':'fixture-client-key', 'ANTHROPIC_BASE_URL':f'http://127.0.0.1:{port}', 'DISABLE_TELEMETRY':'1', 'DISABLE_ERROR_REPORTING':'1', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC':'1'}
+            settings = home / 'config/rproxy/settings.json'
+            settings.parent.mkdir(parents=True)
+            settings.write_text(json.dumps({'aliases': {'genius': {
+                'primary': {'provider': 'meridian', 'model': MODEL}
+            }}}))
+            env = {'PATH':os.environ['PATH'],'HOME':tmp,'CLAUDE_CONFIG_DIR':str(home/'claude'), 'XDG_CONFIG_HOME':str(home/'config'), 'TMPDIR':tmp, 'PROXY_ADDR':f'127.0.0.1:{port}', 'MERIDIAN_ADDR':f'127.0.0.1:{server.server_port}', 'MERIDIAN_API_KEY':'fixture-key', 'ANTHROPIC_API_KEY':'fixture-client-key', 'ANTHROPIC_BASE_URL':f'http://127.0.0.1:{port}', 'DISABLE_TELEMETRY':'1', 'DISABLE_ERROR_REPORTING':'1', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC':'1'}
             proxy_profile = f'(version 1)(allow default)(deny network-outbound)(allow network-outbound (remote ip "localhost:{server.server_port}"))'
             client_profile = f'(version 1)(allow default)(deny network-outbound)(allow network-outbound (remote ip "localhost:{port}"))'
             with tempfile.TemporaryFile(mode='w+') as proxy_log, subprocess.Popen(['/usr/bin/sandbox-exec','-p',proxy_profile,str(Path(binary).resolve())], env=env, cwd=tmp, stdout=proxy_log, stderr=subprocess.STDOUT, text=True) as proxy:
