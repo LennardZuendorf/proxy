@@ -232,3 +232,194 @@ pub async fn stop(child: &mut Child) -> io::Result<()> {
     }
     child.kill().await
 }
+
+#[cfg(test)]
+mod quota_fixture_tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn rejects_duplicate_receipts_and_duplicate_windows() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.append("x-meridian-served-profile", "p".parse().unwrap());
+        headers.append("x-meridian-credential-generation", "g".parse().unwrap());
+        assert!(fixture_profile_matches(&headers, "p", "g"));
+        headers.append("x-meridian-served-profile", "p".parse().unwrap());
+        assert!(!fixture_profile_matches(&headers, "p", "g"));
+        let now = std::time::UNIX_EPOCH + Duration::from_secs(2_000_000_000);
+        let meter = json!({"type":"five_hour", "utilization":0.25, "observedAt":2000000000000u64, "resetsAt":2000003600000u64});
+        let value =
+            json!({"profile":"p", "credentialGeneration":"g", "buckets":[meter.clone(), meter]});
+        assert_eq!(
+            parse_fixture_quota(&value, "p", now).unwrap().1.freshness,
+            crate::quota::Freshness::Unavailable
+        );
+    }
+    #[test]
+    fn accepts_matching_profile_and_valid_meter_only() {
+        let now = std::time::UNIX_EPOCH + Duration::from_secs(2_000_000_000);
+        let value = json!({"profile":"p", "credentialGeneration":"fixture-gen", "buckets":[{"type":"five_hour","utilization":0.25,"observedAt":2000000000000u64,"resetsAt":2000003600000u64}]});
+        let (generation, observation) = parse_fixture_quota(&value, "p", now).unwrap();
+        assert_eq!(generation, "fixture-gen");
+        assert_eq!(observation.buckets[0].remaining_percent, Some(75.0));
+        assert!(parse_fixture_quota(&value, "other", now).is_none());
+    }
+}
+
+fn fixture_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+}
+
+fn parse_fixture_quota(
+    value: &Value,
+    profile: &str,
+    now: std::time::SystemTime,
+) -> Option<(String, crate::quota::Observation)> {
+    use crate::quota::{Freshness, Observation, QuotaBucket, Scope, Units, Window};
+    use std::time::UNIX_EPOCH;
+    if value.get("profile")?.as_str()? != profile {
+        return None;
+    }
+    let generation = value.get("credentialGeneration")?.as_str()?;
+    if !fixture_token(generation) {
+        return None;
+    }
+    let mut buckets = Vec::new();
+    let mut incomplete = false;
+    for meter in value.get("buckets")?.as_array()? {
+        let parsed = (|| {
+            let id = meter.get("type")?.as_str()?;
+            let (window, duration) = match id {
+                "five_hour" => (Window::FiveHour, Duration::from_secs(5 * 3600)),
+                "seven_day" => (Window::Weekly, Duration::from_secs(7 * 86400)),
+                _ => return None,
+            };
+            let used = meter.get("utilization")?.as_f64()?;
+            if !(0.0..=1.0).contains(&used) {
+                return None;
+            }
+            let observed = UNIX_EPOCH
+                .checked_add(Duration::from_millis(meter.get("observedAt")?.as_u64()?))?;
+            let reset =
+                UNIX_EPOCH.checked_add(Duration::from_millis(meter.get("resetsAt")?.as_u64()?))?;
+            if observed > now || reset <= now {
+                return None;
+            }
+            let freshness = if now.duration_since(observed).ok()? > Duration::from_secs(300) {
+                Freshness::Stale
+            } else {
+                Freshness::Fresh
+            };
+            Some(QuotaBucket {
+                id: id.into(),
+                scope: Scope::Account,
+                window,
+                duration: Some(duration),
+                units: Units::Percent,
+                remaining_percent: Some((1.0 - used) * 100.0),
+                observed_at: observed,
+                reset_at: Some(reset),
+                freshness,
+            })
+        })();
+        if let Some(bucket) = parsed {
+            buckets.push(bucket);
+        } else {
+            incomplete = true;
+        }
+    }
+    if buckets.is_empty() {
+        return None;
+    }
+    let freshness = if incomplete
+        || buckets.len() != 2
+        || buckets
+            .iter()
+            .filter(|b| b.window == Window::FiveHour)
+            .count()
+            != 1
+        || buckets
+            .iter()
+            .filter(|b| b.window == Window::Weekly)
+            .count()
+            != 1
+    {
+        Freshness::Unavailable
+    } else if buckets.iter().any(|b| b.freshness != Freshness::Fresh) {
+        Freshness::Stale
+    } else {
+        Freshness::Fresh
+    };
+    Some((
+        generation.to_owned(),
+        Observation {
+            buckets,
+            freshness,
+            observed_at: now,
+        },
+    ))
+}
+
+pub(crate) fn fixture_profile_matches(
+    headers: &axum::http::HeaderMap,
+    profile: &str,
+    generation: &str,
+) -> bool {
+    headers.get_all("x-meridian-served-profile").iter().count() == 1
+        && headers
+            .get_all("x-meridian-credential-generation")
+            .iter()
+            .count()
+            == 1
+        && fixture_token(profile)
+        && fixture_token(generation)
+        && headers
+            .get("x-meridian-served-profile")
+            .and_then(|v| v.to_str().ok())
+            == Some(profile)
+        && headers
+            .get("x-meridian-credential-generation")
+            .and_then(|v| v.to_str().ok())
+            == Some(generation)
+}
+
+pub(crate) async fn fixture_quota_identity(
+    proxy: &crate::Proxy,
+    profile: &str,
+) -> Option<(String, crate::quota::Observation)> {
+    if std::env::var("RPROXY_MERIDIAN_QUOTA_FIXTURE")
+        .ok()
+        .as_deref()
+        != Some("1")
+        || !proxy.meridian.ip().is_loopback()
+        || !fixture_token(profile)
+    {
+        return None;
+    }
+    let key = proxy.api_key.as_ref()?;
+    if !key.to_str().ok()?.starts_with("fixture-") {
+        return None;
+    }
+    let read = async {
+        let request = Request::get(format!(
+            "http://{}/v1/usage/quota?profile={profile}",
+            proxy.meridian
+        ))
+        .header("x-api-key", key)
+        .body(Body::empty())
+        .ok()?;
+        let response = proxy.client.request(request).await.ok()?;
+        if response.status() != StatusCode::OK {
+            return None;
+        }
+        let bytes = to_bytes(Body::new(response.into_body()), 1024 * 1024)
+            .await
+            .ok()?;
+        let value: Value = serde_json::from_slice(&bytes).ok()?;
+        parse_fixture_quota(&value, profile, std::time::SystemTime::now())
+    };
+    timeout(PROBE_TIMEOUT, read).await.ok().flatten()
+}

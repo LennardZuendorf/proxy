@@ -115,6 +115,47 @@ Saved genius.
 
 Settings live in `~/.config/rproxy/settings.json` (or `$XDG_CONFIG_HOME/rproxy/settings.json`). Existing saved settings are retained on upgrade. If upgrading without a settings file, `GENIUS_MODEL` and `CHATGPT_MODEL` no longer seed routes. Map the desired models explicitly with `rproxy provider connect` or `rproxy alias set`. The configuration stores model names, not credentials.
 
+### Named routes and quota diagnostics
+
+Named routes can use `ollama-cloud` and `opencode-go` connections in the same settings JSON. Add `connections` and `routes` alongside existing settings. Use the exact model ID advertised by the provider. `key_env` names an environment variable. The defaults are `OLLAMA_API_KEY` and `OPENCODE_API_KEY`. Keep credentials out of the settings file.
+
+```json
+{
+  "connections": {
+    "cloud": {"provider": "ollama-cloud", "key_env": "OLLAMA_API_KEY"},
+    "go": {"provider": "opencode-go", "key_env": "OPENCODE_API_KEY"}
+  },
+  "routes": {
+    "coding-cloud": {"preferred": [{"connection": "cloud", "model": "EXACT_MODEL_ID"}]},
+    "coding-go": {"preferred": [{"connection": "go", "model": "EXACT_MODEL_ID"}]}
+  }
+}
+```
+
+Live included-only routing and quota forecasts remain disabled until provider identity and billing are verified. Live hosted dispatch currently requires `"allow_paid": true` on both the connection and the route. This explicitly permits paid usage. Fixture verification is synthetic and does not prove a live account. `quota verify` reads quota. Adding `--inference` tests both inference transports only against the fixture, and live inference verification is blocked.
+
+```sh
+rproxy quota verify cloud --json
+rproxy route explain coding-cloud --mode intelligent --json
+rproxy route sessions --json
+```
+
+`route explain` previews a decision without sending inference or reserving quota. It and `route sessions` require the running daemon. Start it with `rproxy start` first. Modes are `default`, `pinned`, `intelligent`, and `saving`. For a fresh percentage bucket, the policy compares remaining percentage minus current reservations and the window allowance with the mode reserve. The defaults are 10 percentage points for five-hour allowance, 5 for weekly and monthly, and reserves of 5 for intelligent and 15 for saving. Missing or stale observations are unknown. If a session cannot move because its history is not portable, start a new session or provide self-contained history.
+
+Existing OMP, Claude Code and OpenCode setup needs no change for existing aliases. Claude Code's picker continues to use legacy aliases. The following tests use loopback fixtures. They do not prove live provider or client behavior:
+
+```sh
+python3 tests/quota_identity.py target/debug/rproxy --fixture
+python3 tests/quota_routing.py target/debug/rproxy
+python3 tests/smart_quota_routing.py target/debug/rproxy
+python3 tests/corrupt_session_store.py target/debug/rproxy
+python3 tests/native_quota_routing.py target/debug/rproxy
+python3 tests/smoke_claude_code.py target/debug/rproxy
+python3 tests/smoke_omp_opencode.py target/debug/rproxy
+```
+
+The native routing fixtures verify a pinned Claude profile and direct ChatGPT workspace using fixture-only flags. Live native forecasts remain gated. The two smoke tests run installed clients on macOS with temporary configuration and a sandbox closed to external connections. They cover Messages requests and client-owned Read tool loops.
+
 ## Native local plugin installation
 
 For development, link the packages directly from this checkout. Both native plugins require `rproxy` on `PATH`. The `rproxy install` command supplies an absolute executable path. Link OMP with these commands.

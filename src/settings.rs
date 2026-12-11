@@ -93,10 +93,116 @@ pub enum TargetEdit {
     Clear,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RouteMode {
+    #[default]
+    Default,
+    Pinned,
+    Intelligent,
+    Saving,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConnectionProvider {
+    Meridian,
+    Chatgpt,
+    #[serde(rename = "ollama-cloud")]
+    Ollama,
+    OpencodeGo,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct Connection {
+    pub provider: ConnectionProvider,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_group: Option<String>,
+    #[serde(default)]
+    pub allow_paid: bool,
+    #[serde(default)]
+    pub included_only_confirmed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+}
+impl Connection {
+    pub fn key_env(&self) -> Option<&str> {
+        self.key_env.as_deref().or(match self.provider {
+            ConnectionProvider::Ollama => Some("OLLAMA_API_KEY"),
+            ConnectionProvider::OpencodeGo => Some("OPENCODE_API_KEY"),
+            _ => None,
+        })
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NamedTarget {
+    pub connection: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PolicyValues {
+    pub five_hour: f64,
+    pub weekly: f64,
+    pub monthly: f64,
+    pub intelligent_reserve: f64,
+    pub saving_reserve: f64,
+    pub other: Option<f64>,
+}
+impl Default for PolicyValues {
+    fn default() -> Self {
+        Self {
+            five_hour: 10.0,
+            weekly: 5.0,
+            monthly: 5.0,
+            intelligent_reserve: 5.0,
+            saving_reserve: 15.0,
+            other: None,
+        }
+    }
+}
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteConfig {
+    pub preferred: Vec<NamedTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saving: Option<Vec<NamedTarget>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<RouteMode>,
+    #[serde(default)]
+    pub policy: PolicyValues,
+    #[serde(default)]
+    pub allow_paid: bool,
+}
+impl RouteConfig {
+    pub fn targets(&self, mode: RouteMode) -> &[NamedTarget] {
+        if mode == RouteMode::Saving {
+            self.saving.as_deref().unwrap_or(&self.preferred)
+        } else {
+            &self.preferred
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Settings {
+    #[serde(default = "default_aliases")]
     pub aliases: BTreeMap<String, Alias>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub connections: BTreeMap<String, Connection>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub routes: BTreeMap<String, RouteConfig>,
+    #[serde(default)]
+    pub mode: RouteMode,
+}
+fn default_aliases() -> BTreeMap<String, Alias> {
+    Settings::default().aliases
 }
 
 impl Default for Settings {
@@ -114,6 +220,9 @@ impl Default for Settings {
                     )
                 })
                 .collect(),
+            connections: BTreeMap::new(),
+            routes: BTreeMap::new(),
+            mode: RouteMode::Default,
         }
     }
 }
@@ -176,7 +285,99 @@ impl Settings {
             })
             .collect()
     }
-    fn validate(&self) -> io::Result<()> {
+    pub fn effective_mode(&self, alias: &str, session: Option<RouteMode>) -> RouteMode {
+        session
+            .or_else(|| self.routes.get(alias).and_then(|r| r.mode))
+            .unwrap_or(self.mode)
+    }
+    pub fn validate_capabilities(
+        &self,
+        mut supported: impl FnMut(&Connection, &NamedTarget) -> bool,
+    ) -> io::Result<()> {
+        for (alias, route) in &self.routes {
+            for target in route.preferred.iter().chain(route.saving.iter().flatten()) {
+                let connection = self
+                    .connections
+                    .get(&target.connection)
+                    .ok_or_else(|| invalid(format!("{alias}: unknown connection")))?;
+                if !supported(connection, target) {
+                    return Err(invalid(format!("{alias}: unsupported target capability")));
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn validate(&self) -> io::Result<()> {
+        let safe = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 128
+                && s.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        };
+        for (name, c) in &self.connections {
+            if !safe(name)
+                || c.profile.as_ref().is_some_and(|s| !safe(s))
+                || (c.profile.is_some() && c.provider != ConnectionProvider::Meridian)
+                || c.quota_group.as_ref().is_some_and(|s| !safe(s))
+                || c.key_env.as_ref().is_some_and(|s| {
+                    s.is_empty()
+                        || !s.bytes().enumerate().all(|(i, b)| {
+                            b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit())
+                        })
+                })
+            {
+                return Err(invalid("Invalid connection or environment variable name"));
+            }
+            if c.key_env.is_some()
+                && !matches!(
+                    c.provider,
+                    ConnectionProvider::Ollama | ConnectionProvider::OpencodeGo
+                )
+            {
+                return Err(invalid(
+                    "Credential environment is only supported for cloud connections",
+                ));
+            }
+        }
+        for (name, route) in &self.routes {
+            if !safe(name)
+                || route.preferred.is_empty()
+                || route.saving.as_ref().is_some_and(Vec::is_empty)
+            {
+                return Err(invalid("Invalid route or empty target list"));
+            }
+            let p = &route.policy;
+            if [
+                Some(p.five_hour),
+                Some(p.weekly),
+                Some(p.monthly),
+                Some(p.intelligent_reserve),
+                Some(p.saving_reserve),
+                p.other,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|v| !v.is_finite() || !(0.0..=100.0).contains(&v))
+            {
+                return Err(invalid("Invalid quota allowance or reserve"));
+            }
+            for list in std::iter::once(&route.preferred).chain(route.saving.iter()) {
+                let mut seen = std::collections::HashSet::new();
+                for t in list {
+                    if !self.connections.contains_key(&t.connection)
+                        || t.model.is_empty()
+                        || t.model.len() > 256
+                        || !t.model.bytes().all(|b| b.is_ascii_graphic())
+                        || t.effort.as_ref().is_some_and(|e| {
+                            e.is_empty() || !e.bytes().all(|b| b.is_ascii_graphic())
+                        })
+                        || !seen.insert((&t.connection, &t.model, &t.effort))
+                    {
+                        return Err(invalid(format!("{name}: invalid or duplicate target")));
+                    }
+                }
+            }
+        }
         for (name, alias) in &self.aliases {
             if name.is_empty()
                 || name.len() > 128
@@ -370,6 +571,13 @@ mod tests {
         assert_eq!(fs::read(path).unwrap(), bytes);
     }
     #[test]
+    fn empty_settings_are_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, "{}").unwrap();
+        assert_eq!(Snapshot::read(path).unwrap().settings.aliases.len(), 4);
+    }
+    #[test]
     fn validates_routes_and_detects_concurrent_changes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
@@ -386,5 +594,30 @@ mod tests {
         assert!(edit.save().is_err());
         fs::write(&path, "broken").unwrap();
         assert!(Snapshot::read(path).is_err());
+    }
+    #[test]
+    fn route_defaults_and_validation() {
+        let mut settings: Settings = serde_json::from_str(r#"{"aliases":{},"connections":{"cloud":{"provider":"ollama-cloud"}},"routes":{"new":{"preferred":[{"connection":"cloud","model":"m"}]}}}"#).unwrap();
+        assert!(settings.aliases.is_empty());
+        assert_eq!(
+            settings.connections["cloud"].key_env(),
+            Some("OLLAMA_API_KEY")
+        );
+        assert!(!settings.connections["cloud"].allow_paid && !settings.routes["new"].allow_paid);
+        assert_eq!(
+            settings.routes["new"].targets(RouteMode::Saving),
+            settings.routes["new"].preferred
+        );
+        assert_eq!(
+            settings.effective_mode("new", Some(RouteMode::Pinned)),
+            RouteMode::Pinned
+        );
+        assert!(settings.validate().is_ok());
+        settings.routes.get_mut("new").unwrap().policy.weekly = f64::NAN;
+        assert!(settings.validate().is_err());
+        settings.routes.get_mut("new").unwrap().policy.weekly = 5.0;
+        let route = settings.routes.get_mut("new").unwrap();
+        route.preferred.push(route.preferred[0].clone());
+        assert!(settings.validate().is_err());
     }
 }
