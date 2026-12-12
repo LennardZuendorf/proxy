@@ -18,6 +18,7 @@ include = [
 publish = false
 
 [dependencies]
+futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }
 jsonc-parser = { version = "0.34", features = ["cst", "serde"] }
 yaml-edit = { version = "0.3.6", default-features = false }

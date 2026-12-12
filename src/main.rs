@@ -1,13 +1,22 @@
 mod alias_cli;
 mod chatgpt;
 mod connect;
+mod hosted;
 mod install;
 mod menu;
 mod meridian;
+mod named_routes;
+mod ollama_cloud;
+mod opencode_go;
 mod provider_setup;
+mod quota;
+mod quota_identity;
 mod rig_meridian;
+mod route_cli;
+mod route_policy;
 mod routing;
 mod service;
+mod session_routes;
 mod settings;
 
 use std::{env, error::Error, future::IntoFuture, io, net::SocketAddr};
@@ -42,6 +51,8 @@ struct Proxy {
     meridian_verified: Arc<AtomicBool>,
     ensure_meridian: mpsc::Sender<oneshot::Sender<Result<(), StatusCode>>>,
     api_key: Option<HeaderValue>,
+    sessions: Option<Arc<session_routes::SessionRoutes>>,
+    quota: quota::QuotaCache,
 }
 
 impl Proxy {
@@ -156,7 +167,24 @@ async fn run(
         }
     }
     let (ensure_meridian, mut requests) = mpsc::channel(16);
+    let sessions = (|| -> io::Result<_> {
+        let session_path = settings::path()?.with_file_name("session-routes.json");
+        std::fs::create_dir_all(
+            session_path
+                .parent()
+                .ok_or_else(|| io::Error::other("Invalid session path"))?,
+        )?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        session_routes::SessionRoutes::open_at(session_path, now).map(Arc::new)
+    })()
+    .map_err(|_| eprintln!("Session routing unavailable; legacy routes remain available."))
+    .ok();
     let proxy = Proxy {
+        sessions,
+        quota: quota::QuotaCache::default(),
         ensure_meridian,
         client,
         meridian,
@@ -167,6 +195,8 @@ async fn run(
         .route("/v1/messages", post(routing::inference))
         .route("/v1/responses", post(routing::inference))
         .route("/v1/models", get(routing::models))
+        .route("/internal/routes/explain", get(named_routes::explain))
+        .route("/internal/routes/sessions", get(named_routes::sessions))
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
         .with_state(proxy.clone());
     eprintln!(
@@ -218,7 +248,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut args = env::args_os().skip(1);
     if let Some(command) = args.next() {
         const HELP: &str =
-            "Usage: rproxy [aliases|alias|settings|start|status|stop|restart|login chatgpt]
+            "Usage: rproxy [aliases|alias|settings|start|status|stop|restart|login chatgpt|quota|route]
 
   install [omp|opencode] [--dry-run]  Install or preview a client plugin
   provider connect [meridian|chatgpt]  Configure provider routes
@@ -276,6 +306,15 @@ Run without arguments to start the router. Use login chatgpt to connect your acc
                 }
                 _ => Err("Usage: rproxy provider connect [meridian|chatgpt]".into()),
             };
+        }
+        if command == "route" {
+            return route_cli::command(args).await;
+        }
+        if command == "quota" {
+            let args = args
+                .map(|arg| arg.into_string().map_err(|_| "Invalid quota argument."))
+                .collect::<Result<Vec<_>, _>>()?;
+            return quota_identity::command(args).await;
         }
         if command == "settings" {
             return menu::run().await;

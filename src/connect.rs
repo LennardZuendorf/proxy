@@ -141,12 +141,9 @@ impl Change {
             Client::Omp | Client::OpenCode => {
                 let mut models = Vec::new();
                 let mut model_map = serde_json::Map::new();
-                for (id, route) in &settings.aliases {
-                    if route.primary.is_none() {
-                        continue;
-                    }
-                    proposed.insert(id.clone());
-                    let messages = route.transport() == Some("anthropic-messages");
+                for id in crate::routing::alias_names(settings) {
+                    proposed.insert(id.to_owned());
+                    let messages = crate::routing::messages_alias(settings, id);
                     let protocol = if messages {
                         "anthropic-messages"
                     } else {
@@ -188,21 +185,27 @@ impl Change {
             }
             Client::Claude => {
                 let mut options = vec![];
-                for (id, route) in &settings.aliases {
-                    if route.primary.is_none() {
-                        continue;
-                    }
-                    if route.transport() == Some("anthropic-messages") {
-                        proposed.insert(id.clone());
+                for id in crate::routing::alias_names(settings) {
+                    if !settings.routes.contains_key(id)
+                        && settings
+                            .aliases
+                            .get(id)
+                            .is_some_and(|alias| alias.messages())
+                    {
+                        proposed.insert(id.to_owned());
                         options.push(json!({"model":id,"label":format!("rproxy/{id}")}));
                         preview += &format!("  rproxy/{id}  Messages\n");
+                    } else if settings.routes.contains_key(id) {
+                        preview +=
+                            &format!("  Skip {id} (Claude Code picker uses legacy aliases)\n");
                     } else {
                         preview += &format!("  Skip {id} (requires Responses)\n");
                     }
                 }
                 let default = options
                     .iter()
-                    .find(|r| r["model"] == "genius")
+                    .find(|r| r["model"] == old["model"])
+                    .or_else(|| options.iter().find(|r| r["model"] == "genius"))
                     .or(options.first())
                     .ok_or("No Messages-compatible aliases available for Claude Code")?["model"]
                     .clone();
@@ -475,6 +478,41 @@ mod tests {
             "127.0.0.1:8788".parse().unwrap(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn named_routes_are_unioned_and_mixed_routes_are_excluded_from_claude() {
+        let mut settings = Settings::default();
+        let extra: Settings = serde_json::from_value(json!({
+            "aliases": {},
+            "connections": {"ollama": {"provider":"ollama-cloud"}, "go": {"provider":"opencode-go"}},
+            "routes": {
+                "cloud": {"preferred": [{"connection":"ollama", "model":"fixture"}]},
+                "mixed": {"preferred": [{"connection":"ollama", "model":"fixture"}, {"connection":"go", "model":"fixture"}]}
+            }
+        })).unwrap();
+        settings.aliases.get_mut("genius").unwrap().primary = Some(crate::settings::Target {
+            provider: crate::settings::Provider::Meridian,
+            model: "opus".into(),
+        });
+        settings.connections = extra.connections;
+        settings.routes = extra.routes;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, json!({"model":"genius", "other":true}).to_string()).unwrap();
+        let change = Change::prepare(
+            Client::Claude,
+            path,
+            &settings,
+            "127.0.0.1:8788".parse().unwrap(),
+        )
+        .unwrap();
+        let doc: Value = serde_json::from_str(&change.after).unwrap();
+        let models = doc["modelPicker"]["options"].as_array().unwrap();
+        assert!(!models.iter().any(|m| m["model"] == "cloud"));
+        assert!(!models.iter().any(|m| m["model"] == "mixed"));
+        assert_eq!(doc["model"], "genius");
+        assert_eq!(doc["other"], true);
     }
 
     #[test]

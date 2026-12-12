@@ -1,9 +1,9 @@
+# rproxy
+
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="assets/brand/icon-light.svg">
-  <img align="right" src="assets/brand/icon.svg" width="72" height="72" alt="rproxy">
+  <img align="right" src="assets/brand/icon.svg" width="96" height="96" alt="rproxy logo">
 </picture>
-
-# rproxy
 
 rproxy is a local Rust router for coding clients. Its OMP and OpenCode plugins expose your configured model aliases through Meridian or ChatGPT. The client executes tools.
 
@@ -114,6 +114,47 @@ Saved genius.
 `rproxy settings` provides interactive Add, Edit, Test and static Connect actions. Connect previews OMP, OpenCode v2 or Claude Code configuration. Claude Code uses Anthropic Messages and only receives aliases whose primary and optional fallback both use Meridian. Static configurations need Connect run again and the client restarted after alias or protocol changes. Plugins discover mappings on client reload. Routing changes apply to the next request. Reload the client when a change affects transport or its model list.
 
 Settings live in `~/.config/rproxy/settings.json` (or `$XDG_CONFIG_HOME/rproxy/settings.json`). Existing saved settings are retained on upgrade. If upgrading without a settings file, `GENIUS_MODEL` and `CHATGPT_MODEL` no longer seed routes. Map the desired models explicitly with `rproxy provider connect` or `rproxy alias set`. The configuration stores model names, not credentials.
+
+### Named routes and quota diagnostics
+
+Named routes can use `ollama-cloud` and `opencode-go` connections in the same settings JSON. Add `connections` and `routes` alongside existing settings. Use the exact model ID advertised by the provider. `key_env` names an environment variable. The defaults are `OLLAMA_API_KEY` and `OPENCODE_API_KEY`. Keep credentials out of the settings file.
+
+```json
+{
+  "connections": {
+    "cloud": {"provider": "ollama-cloud", "key_env": "OLLAMA_API_KEY"},
+    "go": {"provider": "opencode-go", "key_env": "OPENCODE_API_KEY"}
+  },
+  "routes": {
+    "coding-cloud": {"preferred": [{"connection": "cloud", "model": "EXACT_MODEL_ID"}]},
+    "coding-go": {"preferred": [{"connection": "go", "model": "EXACT_MODEL_ID"}]}
+  }
+}
+```
+
+Live included-only routing and quota forecasts remain disabled until provider identity and billing are verified. Live hosted dispatch currently requires `"allow_paid": true` on both the connection and the route. This explicitly permits paid usage. Fixture verification is synthetic and does not prove a live account. `quota verify` reads quota. Adding `--inference` tests both inference transports only against the fixture, and live inference verification is blocked.
+
+```sh
+rproxy quota verify cloud --json
+rproxy route explain coding-cloud --mode intelligent --json
+rproxy route sessions --json
+```
+
+`route explain` previews a decision without sending inference or reserving quota. It and `route sessions` require the running daemon. Start it with `rproxy start` first. Modes are `default`, `pinned`, `intelligent`, and `saving`. For a fresh percentage bucket, the policy compares remaining percentage minus current reservations and the window allowance with the mode reserve. The defaults are 10 percentage points for five-hour allowance, 5 for weekly and monthly, and reserves of 5 for intelligent and 15 for saving. Missing or stale observations are unknown. If a session cannot move because its history is not portable, start a new session or provide self-contained history.
+
+Use the static Connect action to expose named routes in OMP or OpenCode. Installed plugins and the Claude Code picker use legacy aliases. If a named route shares an ID with a legacy alias, the named route takes priority and the legacy alias is omitted from those pickers. The following tests use loopback fixtures:
+
+```sh
+python3 tests/quota_identity.py target/debug/rproxy --fixture
+python3 tests/quota_routing.py target/debug/rproxy
+python3 tests/smart_quota_routing.py target/debug/rproxy
+python3 tests/corrupt_session_store.py target/debug/rproxy
+python3 tests/native_quota_routing.py target/debug/rproxy
+python3 tests/smoke_claude_code.py target/debug/rproxy
+python3 tests/smoke_omp_opencode.py target/debug/rproxy
+```
+
+The native routing fixtures verify a pinned Claude profile and direct ChatGPT workspace using fixture-only flags. Live native forecasts remain gated. The two smoke tests run installed clients on macOS with temporary configuration and a sandbox closed to external connections. They cover Messages requests and client-owned Read tool loops.
 
 ## Native local plugin installation
 
