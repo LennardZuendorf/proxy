@@ -2,6 +2,7 @@
 """Stage a tap bootstrap or formula update from verified release checksums.
 
 Usage: update-homebrew.py {bootstrap,update} VERSION SHA256SUMS TAP_DIRECTORY
+       update-homebrew.py render VERSION SHA256SUMS OUT_DIR  (writes only OUT_DIR/Formula/rproxy.rb)
 The caller must first verify the public release assets against SHA256SUMS.
 """
 import json
@@ -70,7 +71,18 @@ end
 '''
 
 
+def render(version, sums_path, out):
+    if not VERSION.fullmatch(version):
+        raise ValueError('expected a stable MAJOR.MINOR.PATCH version')
+    generated = formula(version, checksums(sums_path, version))
+    (out / 'Formula').mkdir(parents=True, exist_ok=True)
+    (out / 'Formula/rproxy.rb').write_text(generated)
+    return 'rendered'
+
+
 def run(mode, version, sums_path, tap):
+    if mode == 'render':
+        return render(version, sums_path, tap)
     if mode not in ('bootstrap', 'update') or not VERSION.fullmatch(version):
         raise ValueError('expected bootstrap or update and a stable MAJOR.MINOR.PATCH version')
     sums = checksums(sums_path, version)
