@@ -2,10 +2,11 @@
 # Render the rproxy Homebrew formula for the tap: render <release-dir> <out-dir>
 # Writes only <out-dir>/Formula/rproxy.rb. No network, no token.
 set -eu
+unset CDPATH
 
 [ $# -eq 2 ] || { echo 'usage: render <release-dir> <out-dir>' >&2; exit 2; }
-root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-rel=$(CDPATH= cd -- "$1" && pwd)
+root=$(cd -- "$(dirname -- "$0")/../.." && pwd)
+rel=$(cd -- "$1" && pwd)
 [ -f "$rel/SHA256SUMS" ] || { echo "render: missing $rel/SHA256SUMS" >&2; exit 1; }
 version=$(sed -n 's/^[0-9a-f]\{64\}  rproxy-\([^-]*\)-.*\.tar\.gz$/\1/p' "$rel/SHA256SUMS" | sort -u)
 case $version in
@@ -13,6 +14,6 @@ case $version in
 '*) echo 'render: SHA256SUMS must name exactly one rproxy version' >&2; exit 1 ;;
 esac
 mkdir -p "$2"
-out=$(CDPATH= cd -- "$2" && pwd)
+out=$(cd -- "$2" && pwd)
 
 python3 "$root/scripts/update-homebrew.py" render "$version" "$rel/SHA256SUMS" "$out" >/dev/null
