@@ -113,7 +113,7 @@ async fn meridian_responses(
     }
 }
 
-async fn attempt(
+pub(crate) async fn attempt(
     proxy: &Proxy,
     target: &Target,
     branch: &'static str,
@@ -228,6 +228,17 @@ pub(crate) async fn inference(
             "Invalid rproxy settings. Run rproxy settings to inspect them.",
         );
     };
+    if settings.routes.contains_key(name) {
+        return crate::named_routes::inference(
+            &proxy,
+            &settings,
+            name,
+            &uri,
+            &headers,
+            payload.clone(),
+        )
+        .await;
+    }
     let Some(alias) = settings.aliases.remove(name) else {
         return api_error(
             StatusCode::NOT_FOUND,
@@ -301,10 +312,46 @@ pub(crate) async fn inference(
     primary
 }
 
+pub(crate) fn alias_names(settings: &settings::Settings) -> std::collections::BTreeSet<&str> {
+    settings
+        .aliases
+        .iter()
+        .filter(|(_, alias)| alias.primary.is_some())
+        .map(|(name, _)| name)
+        .chain(settings.routes.keys())
+        .map(String::as_str)
+        .collect()
+}
+
+/// A named route can use native Messages only when every configured target has
+/// the same Messages-capable provider. Mixed routes use portable Responses.
+pub(crate) fn messages_alias(settings: &settings::Settings, name: &str) -> bool {
+    if let Some(route) = settings.routes.get(name) {
+        let mut providers = route
+            .preferred
+            .iter()
+            .chain(route.saving.iter().flatten())
+            .filter_map(|target| {
+                settings
+                    .connections
+                    .get(&target.connection)
+                    .map(|c| c.provider)
+            });
+        let Some(first) = providers.next() else {
+            return false;
+        };
+        return first != settings::ConnectionProvider::Chatgpt && providers.all(|p| p == first);
+    }
+    settings
+        .aliases
+        .get(name)
+        .is_some_and(|alias| alias.messages())
+}
+
 pub(crate) async fn models() -> Response {
     match settings::load() {
         Ok(settings) => Json(
-            json!({"object":"list", "data": settings.aliases.iter().filter(|(_, alias)| alias.primary.is_some()).map(|(name, _)|
+            json!({"object":"list", "data": alias_names(&settings).into_iter().map(|name|
             json!({"id":name,"object":"model","owned_by":"rproxy"})).collect::<Vec<_>>()}),
         )
         .into_response(),
