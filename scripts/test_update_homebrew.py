@@ -1,3 +1,4 @@
+import importlib.util
 import json
 from pathlib import Path
 import shutil
@@ -96,6 +97,32 @@ class UpdaterTest(unittest.TestCase):
         result = subprocess.run(['python3', str(SCRIPT), 'bootstrap', '1.2.3', str(sums), str(self.tap)], capture_output=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.snapshot(), before)
+
+    def test_render_writes_only_the_formula_without_a_registry(self):
+        sums = self.path / 'SHA256SUMS'
+        sums.write_text(''.join(f'{"d" * 64}  rproxy-1.2.3-{t}.tar.gz\n' for t in TARGETS))
+        out = self.path / 'rendered'
+        result = subprocess.run(['python3', str(SCRIPT), 'render', '1.2.3', str(sums), str(out)], text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([str(p.relative_to(out)) for p in out.rglob('*') if p.is_file()], ['Formula/rproxy.rb'])
+        spec = importlib.util.spec_from_file_location('update_homebrew', SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        expected = module.formula('1.2.3', module.checksums(sums, '1.2.3'))
+        self.assertEqual((out / 'Formula/rproxy.rb').read_text(), expected)
+
+    def test_render_entry_point_runs_from_another_cwd_with_relative_arguments(self):
+        rel = self.path / 'rel'
+        rel.mkdir()
+        (rel / 'SHA256SUMS').write_text(''.join(f'{"e" * 64}  rproxy-2.0.1-{t}.tar.gz\n' for t in TARGETS))
+        entry = SCRIPT.parent.parent / 'packaging/homebrew/render'
+        result = subprocess.run(['sh', str(entry), 'rel', 'out'], cwd=self.path, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        files = sorted(str(p.relative_to(self.path / 'out')) for p in (self.path / 'out').rglob('*') if p.is_file())
+        self.assertEqual(files, ['Formula/rproxy.rb'])
+        self.assertIn('releases/download/v2.0.1/rproxy-2.0.1-aarch64-apple-darwin.tar.gz', (self.path / 'out/Formula/rproxy.rb').read_text())
+        bad = subprocess.run(['sh', str(entry), 'missing', 'out2'], cwd=self.path, capture_output=True)
+        self.assertNotEqual(bad.returncode, 0)
 
 if __name__ == '__main__':
     unittest.main()
