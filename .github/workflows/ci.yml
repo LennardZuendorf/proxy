@@ -42,6 +42,16 @@ jobs:
       - name: Build
         run: cargo build --locked
 
+      - name: Packaging tests
+        run: python3 scripts/test_update_homebrew.py
+
+      - name: Shell scripts
+        if: runner.os == 'Linux'
+        run: |
+          sh -n packaging/homebrew/render
+          command -v shellcheck >/dev/null || { echo 'shellcheck missing on the runner'; exit 1; }
+          shellcheck packaging/homebrew/render
+
       - name: Integration tests
         run: |
           python3 tests/meridian_loopback.py target/debug/rproxy

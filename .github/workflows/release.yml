@@ -230,36 +230,17 @@ jobs:
           brew uninstall "$token"
           test "$(cat "$marker")" = '{}'
 
-  tap:
-    name: Propose Homebrew tap update
-    needs: [resolve, publish, brew-linux-arm]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    concurrency:
-      group: rproxy-homebrew-tap
-      cancel-in-progress: false
+  notify:
+    name: Notify the Homebrew tap
+    if: github.event_name == 'push'
+    needs: [publish, brew-linux-arm]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.resolve.outputs.sha }}
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: LennardZuendorf/homebrew-tap
-          ref: main
-          path: tap
-          persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: verified-release
-          path: dist
-      - name: Open or reuse the tap PR
-        env:
-          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-          VERSION: ${{ needs.resolve.outputs.version }}
-        shell: bash
+      - name: Notify the Homebrew tap
+        env: { GH_TOKEN: "${{ secrets.HOMEBREW_TAP_TOKEN }}" }
         run: |
-          set -euo pipefail
-          : "${GH_TOKEN:?Set HOMEBREW_TAP_TOKEN with Contents and Pull requests write access to the tap}"
-          gh auth setup-git --hostname github.com
-          bash scripts/open-homebrew-pr.sh "$VERSION" dist/SHA256SUMS tap
+          if [ -z "$GH_TOKEN" ]; then echo "::error::HOMEBREW_TAP_TOKEN is not set; the release is public but the tap was not notified. Add the secret and re-run this job."; exit 1; fi
+          gh api repos/LennardZuendorf/homebrew-tap/dispatches -f event_type=release -f 'client_payload[project]=LennardZuendorf/proxy' \
+            || { echo "::error::tap dispatch failed; the release is public but the tap was not notified. Re-run this job."; exit 1; }

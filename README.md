@@ -216,10 +216,16 @@ python3 tests/client_plugins.py target/debug/rproxy --installation rproxy
 Use the Release workflow's **Run workflow** option with a candidate ref to
 build and test the four archives without publishing. For a stable release, tag a
 reviewed commit on the public default branch with `v<version>` matching
-`Cargo.toml`. CI verifies the assets on GitHub Releases and proposes the tap
-PR. Configure `HOMEBREW_TAP_TOKEN` on Proxy with Contents and Pull requests
-write access to `LennardZuendorf/homebrew-tap`. Rerun the failed job to resume
-an interrupted release or tap update with the same candidate assets.
+`Cargo.toml`. CI verifies the assets on GitHub Releases, then the `notify` job
+sends a `release` dispatch to `LennardZuendorf/homebrew-tap`. The tap's
+reconciler renders the formula with `packaging/homebrew/render`, opens the PR and
+auto-merges it; Proxy no longer opens tap PRs. See "How releases arrive" in the
+tap README.
+
+`HOMEBREW_TAP_TOKEN` is a fine-grained PAT on `LennardZuendorf/homebrew-tap`
+only, with Contents read/write and Pull requests read/write, stored as a Proxy
+secret. A missing token or a failed dispatch fails the `notify` job; re-running
+that job is the recovery.
 
 ## License
 
