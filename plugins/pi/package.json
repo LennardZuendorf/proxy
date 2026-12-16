@@ -1,0 +1,12 @@
+{
+  "name": "rproxy-pi",
+  "type": "module",
+  "pi": {
+    "extensions": ["./index.ts"],
+    "skills": ["../omp/skills/rproxy"]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*"
+  }
+}

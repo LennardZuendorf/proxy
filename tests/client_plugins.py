@@ -7,6 +7,7 @@ import shutil
 import tempfile
 import pty
 import select
+import shlex
 import time
 from pathlib import Path
 
@@ -178,9 +179,10 @@ providers:
         assert result.returncode == 0, (result.stdout, result.stderr)
         assert '# retain me' in models.read_text() and 'other:' in models.read_text() and '  rproxy:' not in models.read_text()
         env.update(MERIDIAN_ADDR='127.0.0.1:1', RPROXY_TEST_LOGIN_STATUS='absent')
-        def terminal(inputs):
+        def terminal(inputs, client_env=env):
             master, slave = pty.openpty()
-            proc = subprocess.Popen([str(binary), 'install'], cwd=base, env=env, stdin=slave, stdout=slave, stderr=slave)
+            proc = subprocess.Popen([str(binary), 'install'], cwd=base, env=client_env,
+                                    stdin=slave, stdout=slave, stderr=slave)
             os.close(slave)
             output = b''
             try:
@@ -205,6 +207,22 @@ providers:
                     proc.kill()
                     proc.wait()
                 os.close(master)
+        menu_home = base / 'menu-only'
+        menu_home.mkdir()
+        bin_dir = menu_home / 'bin'
+        bin_dir.mkdir()
+        for name in ('omp', 'opencode', 'pi', 'codex'):
+            stub = bin_dir / name
+            stub.write_text('#!/bin/sh\nexit 1\n')
+            stub.chmod(0o755)
+        menu_env = dict(env, HOME=str(menu_home), PATH=str(bin_dir),
+                        XDG_DATA_HOME=str(menu_home / 'data'), XDG_CONFIG_HOME=str(menu_home / 'config'))
+        output = terminal('\n', menu_env)
+        for option in ('1. OMP', '2. OpenCode', '3. Pi', '4. Codex CLI'):
+            assert option in output, output
+        assert list(menu_home.iterdir()) == [bin_dir]
+        help_text = subprocess.check_output([binary, '--help'], env=menu_env, text=True)
+        assert '--catalog' in help_text and 'Pi, or Codex CLI' in help_text, help_text
         settings = base / 'config/rproxy/settings.json'
         terminal('1\nq\n')
         assert not settings.exists()
@@ -281,7 +299,16 @@ with tempfile.TemporaryDirectory(prefix='rproxy-native-') as tmp:
     settings_path.write_text(json.dumps(settings))
     cli('alias', 'set', 'genius', '--fallback', 'chatgpt/model')
     cli('alias', 'set', 'fresh', '--primary', 'meridian/sonnet')
-    expected = {r['id'] for r in json.loads(cli('aliases', '--json'))['aliases'] if r['status'] == 'mapped'}
+    settings = json.loads(settings_path.read_text())
+    settings['connections'] = {'cloud': {'provider': 'ollama-cloud'}, 'go': {'provider': 'opencode-go'}}
+    settings['routes'] = {
+        'named-messages': {'preferred': [{'connection': 'cloud', 'model': 'fixture'}]},
+        'named-responses': {'preferred': [{'connection': 'cloud', 'model': 'fixture'},
+                                          {'connection': 'go', 'model': 'fixture'}]},
+    }
+    settings_path.write_text(json.dumps(settings))
+    expected = {'genius', 'fresh', 'named-messages', 'named-responses'}
+    assert expected == {row['id'] for row in json.loads(cli('aliases', '--catalog'))['models']}
     import re
     reloaded = omp()
     section = reloaded.split('rproxy (', 1)[1]
@@ -326,12 +353,43 @@ with tempfile.TemporaryDirectory(prefix='rproxy-no-path-') as tmp:
     no_path_run('omp', 'plugin', 'link', str(omp_package), '--scope=user')
     missing = no_path_run('omp', 'models', 'list')
     assert 'Put rproxy on PATH' in missing, missing
-    fake = base / 'invalid-feed'
-    fake.write_text("#!/bin/sh\nprintf '%s\\n' '" + json.dumps({'schema_version':1, 'gateway':'http://127.0.0.1:8788', 'aliases':[{'id':'bad','label':'Bad','status':'mapped','primary':None,'fallback':None,'transport':'anthropic-messages'}]}) + "'\n")
-    fake.chmod(0o755)
+    fake = base / 'feed'
+    origin = 'http://127.0.0.1:8788'
+    legacy_row = {'id': 'legacy-fixture', 'label': 'Legacy Fixture', 'status': 'mapped',
+                  'primary': {'provider': 'meridian', 'model': 'opus'}, 'fallback': None,
+                  'transport': 'anthropic-messages'}
+    legacy = {'schema_version': 1, 'gateway': origin, 'aliases': [legacy_row]}
+    old_usage = 'Error: "Usage: rproxy aliases [--json | defaults [--dry-run]] | alias set ALIAS ..."'
+
+    def put_feed(catalog, legacy=legacy):
+        if catalog is None:
+            catalog_command = 'printf "%s\n" ' + shlex.quote(old_usage) + ' >&2; exit 1'
+        else:
+            catalog_command = 'printf "%s\n" ' + shlex.quote(json.dumps(catalog))
+        legacy_command = 'printf "%s\n" ' + shlex.quote(json.dumps(legacy))
+        fake.write_text('#!/bin/sh\nif [ "$2" = "--catalog" ]; then\n'
+                        + catalog_command + '\nelse\n' + legacy_command + '\nfi\n')
+        fake.chmod(0o755)
+        return no_path_run('omp', 'models', 'list')
+
     (omp_package / 'rproxy-install.json').write_text(json.dumps({'rproxyExecutable':str(fake)}))
-    invalid = no_path_run('omp', 'models', 'list')
-    assert 'Invalid rproxy alias row' in invalid, invalid
+    assert 'legacy-fixture' in put_feed(None)
+    assert 'legacy-fixture' in put_feed({'schema_version': 2})
+    invalid_row = {**legacy_row, 'primary': None}
+    invalid_legacy = put_feed(None, {**legacy, 'aliases': [invalid_row]})
+    assert 'Invalid rproxy alias row' in invalid_legacy, invalid_legacy
+    catalog = {'schema_version': 1, 'gateway': origin, 'models': [
+        {'id': 'future-only', 'label': 'Future', 'capabilities': {'transports': ['future']}},
+        {'id': 'supported-fixture', 'label': 'Supported',
+         'capabilities': {'transports': ['future', 'openai-responses']}},
+    ]}
+    supported = put_feed(catalog)
+    assert 'supported-fixture' in supported and 'future-only' not in supported and 'legacy-fixture' not in supported, supported
+    assert 'Invalid rproxy catalog row' in put_feed({**catalog, 'models': catalog['models'] * 2})
+    assert 'Invalid rproxy gateway' in put_feed({**catalog, 'gateway': 'https://example.test'})
+    assert 'Invalid rproxy catalog transports' in put_feed({**catalog, 'models': [
+        {'id': 'empty', 'label': 'Empty', 'capabilities': {'transports': []}},
+    ]})
     (omp_package / 'rproxy-install.json').write_text(json.dumps({'rproxyExecutable':str(binary)}))
     installed = no_path_run('omp', 'models', 'list')
     assert 'genius' in installed, installed

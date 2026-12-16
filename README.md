@@ -5,7 +5,7 @@
   <img align="right" src="assets/brand/icon.svg" width="96" height="96" alt="rproxy logo">
 </picture>
 
-rproxy is a local Rust router for coding clients. Its OMP and OpenCode plugins expose your configured model aliases through Meridian or ChatGPT. The client executes tools.
+rproxy is a local Rust router for coding clients. Its OMP, OpenCode, and Pi plugins expose configured model aliases and named routes. The client executes tools.
 
 ## Install and set up
 
@@ -47,9 +47,11 @@ rproxy install omp --dry-run
 rproxy install omp
 # Or: rproxy install opencode --dry-run
 #     rproxy install opencode
+# Or: rproxy install pi --dry-run
+#     rproxy install pi
 ```
 
-`rproxy install` without a client can select a detected client interactively. The installer registers the plugin and offers provider setup. You can also run `rproxy provider connect` later, or select `meridian` or `chatgpt` as its argument. Choose catalog models, enter a model ID manually, or skip mappings. Review and confirm the staged changes before saving. For ChatGPT on macOS, sign in with `rproxy login chatgpt`. Credentials remain in Keychain.
+`rproxy install` without a client can select a detected client interactively. For plugin clients, the installer registers the package and offers provider setup. You can also run `rproxy provider connect` later, or select `meridian` or `chatgpt` as its argument. Choose catalog models, enter a model ID manually, or skip mappings. Review and confirm the staged changes before saving. For ChatGPT on macOS, sign in with `rproxy login chatgpt`. Credentials remain in Keychain.
 
 A fresh configuration has four unmapped tiers: Ultra (`rproxy/ultra`), Genius (`rproxy/genius`), Responsive (`rproxy/responsive`), and Efficient (`rproxy/efficient`). They appear in the client after mapping. Meridian offers Claude model suggestions during setup. The selected exact model is saved and is not automatically changed by later catalog updates.
 
@@ -111,7 +113,7 @@ ultra                —                                      —
 Saved genius.
 ```
 
-`rproxy settings` provides interactive Add, Edit, Test and static Connect actions. Connect previews OMP, OpenCode v2 or Claude Code configuration. Claude Code uses Anthropic Messages and only receives aliases whose primary and optional fallback both use Meridian. Static configurations need Connect run again and the client restarted after alias or protocol changes. Plugins discover mappings on client reload. Routing changes apply to the next request. Reload the client when a change affects transport or its model list.
+`rproxy settings` provides interactive Add, Edit, Test and static Connect actions. Connect previews OMP, OpenCode v2 or Claude Code configuration. Claude Code uses Anthropic Messages and only receives aliases whose primary and optional fallback both use Meridian. Static configurations need Connect run again and the client restarted after alias or protocol changes. The OMP, OpenCode, and Pi plugins discover models on startup or client reload. Routing changes apply to the next request. Reload the client when a change affects transport or its model list.
 
 Settings live in `~/.config/rproxy/settings.json` (or `$XDG_CONFIG_HOME/rproxy/settings.json`). Existing saved settings are retained on upgrade. If upgrading without a settings file, `GENIUS_MODEL` and `CHATGPT_MODEL` no longer seed routes. Map the desired models explicitly with `rproxy provider connect` or `rproxy alias set`. The configuration stores model names, not credentials.
 
@@ -142,7 +144,11 @@ rproxy route sessions --json
 
 `route explain` previews a decision without sending inference or reserving quota. It and `route sessions` require the running daemon. Start it with `rproxy start` first. Modes are `default`, `pinned`, `intelligent`, and `saving`. For a fresh percentage bucket, the policy compares remaining percentage minus current reservations and the window allowance with the mode reserve. The defaults are 10 percentage points for five-hour allowance, 5 for weekly and monthly, and reserves of 5 for intelligent and 15 for saving. Missing or stale observations are unknown. If a session cannot move because its history is not portable, start a new session or provide self-contained history.
 
-Use the static Connect action to expose named routes in OMP or OpenCode. Installed plugins and the Claude Code picker use legacy aliases. If a named route shares an ID with a legacy alias, the named route takes priority and the legacy alias is omitted from those pickers. The following tests use loopback fixtures:
+OMP, OpenCode, and Pi discover named routes and mapped legacy aliases through `rproxy aliases --catalog`. This offline command lists supported transports for each selectable model. A named route takes priority when it shares an ID with a legacy alias. Existing consumers can continue to use `rproxy aliases --json`. Claude Code's picker uses legacy Messages aliases.
+
+OMP 19.6.1 and OpenCode 2.5.1 use smart routing automatically for primary requests on named routes. A fresh session can start a binding. Tool calls and resumed sessions continue on the bound target. Copied forks carry their own coding identity, and auxiliary calls leave the primary binding alone. If a resumed smart session has lost its binding, start a new session. Older gateways still accept coding identity. A transient lookup failure can reject a resumed turn while the daemon checks for a binding. When the lookup again identifies the route as unmanaged, the same session can continue with identity alone. Pi sends identity for its matching primary session.
+
+The following tests use loopback fixtures.
 
 ```sh
 python3 tests/quota_identity.py target/debug/rproxy --fixture
@@ -158,7 +164,7 @@ The native routing fixtures verify a pinned Claude profile and direct ChatGPT wo
 
 ## Native local plugin installation
 
-For development, link the packages directly from this checkout. Both native plugins require `rproxy` on `PATH`. The `rproxy install` command supplies an absolute executable path. Link OMP with these commands.
+For development, link the packages directly from this checkout. Direct links use `rproxy` on `PATH`. The `rproxy install` command supplies an absolute executable path. Link OMP with these commands.
 
 ```sh
 omp plugin link "$PWD/plugins/omp" --scope=user
@@ -172,6 +178,20 @@ For OpenCode v2, add the absolute path to this checkout's `plugins/opencode` dir
 ```
 
 The verified OpenCode 2.5.1 host resolves the SDK import without a separate npm install. Both hosts retain legacy static providers alongside the plugin. When linking directly, remove only the old `providers.rproxy` block from the relevant client configuration first, preserving other providers. `rproxy install` migrates recognized legacy generated blocks. OpenCode merges global, project and system configuration layers; if another layer contains an overlapping provider or plugin, the installer names that file so you can remove the entry and retry. Alternatively, keep a static configuration and do not install the plugin.
+
+For upstream Pi, link the local package with `pi install "$PWD/plugins/pi"` and run `pi --list-models rproxy`. If Pi already loads rproxy from another package path or a static provider entry, the managed installer reports the overlap so you can select the active registration.
+
+## Codex CLI profile
+
+Use a legacy alias with one ChatGPT primary to create an opt-in Responses profile.
+
+```sh
+rproxy install codex --dry-run
+rproxy install codex
+codex --profile rproxy
+```
+
+The installer selects an eligible alias and writes a dedicated profile under `CODEX_HOME` or `~/.codex`. Rerun the installer after changing the selected alias or the gateway address. The supported build for this profile is Codex CLI 0.178.0-alpha.5. It passed streaming, a shell-tool round trip, and encrypted reasoning replay through rproxy with an isolated ChatGPT fixture. The profile installer accepts legacy aliases with a single ChatGPT primary and an unshadowed name. Hosted named routes can reject Codex namespace tools, and named Responses routing can reject encrypted reasoning history.
 
 ## Static OMP example
 
@@ -204,11 +224,14 @@ python3 tests/aliases_cli.py target/debug/rproxy
 python3 tests/provider_setup.py target/debug/rproxy --network
 ```
 
-With OMP 19.4.11 and OpenCode 2.5.1 available, run the optional host smoke tests. They use temporary homes and loopback fixtures, not real profiles.
+The optional host smoke tests use temporary homes and loopback fixtures. Named route discovery and tool round trips were verified with OMP 19.6.1, OpenCode 2.5.1, and Pi 1.10.0. The Codex wire fixture uses macOS sandboxing.
 
 ```sh
 python3 tests/client_plugins.py target/debug/rproxy --installation native
 python3 tests/client_plugins.py target/debug/rproxy --installation rproxy
+python3 tests/plugin_gateway.py target/debug/rproxy
+python3 tests/pi_plugin.py target/debug/rproxy --pi "$(command -v pi)"
+python3 tests/codex_profile.py target/debug/rproxy --codex "$(command -v codex)"
 ```
 
 ## Release for Homebrew
