@@ -74,6 +74,9 @@ fn upstream_headers(mut headers: HeaderMap, proxy: &Proxy) -> HeaderMap {
         "authorization",
         "x-api-key",
         "cookie",
+        "x-rproxy-client",
+        "x-rproxy-session",
+        "x-rproxy-session-state",
     ] {
         headers.remove(name);
     }
@@ -183,6 +186,7 @@ pub(crate) async fn attempt(
             )
         }
     };
+    response.headers_mut().remove("x-rproxy-session-bound");
     response
         .headers_mut()
         .insert("x-rproxy-route", HeaderValue::from_static(branch));
@@ -238,6 +242,13 @@ pub(crate) async fn inference(
             payload.clone(),
         )
         .await;
+    }
+    if crate::named_routes::explicit_continuation(&headers) {
+        return api_error(
+            StatusCode::CONFLICT,
+            "api_error",
+            "Session route changed; start a new session.",
+        );
     }
     let Some(alias) = settings.aliases.remove(name) else {
         return api_error(

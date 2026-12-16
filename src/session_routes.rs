@@ -33,6 +33,8 @@ pub struct Target {
     pub effort: String,
     pub mode: String,
     pub alias: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
 }
 impl Target {
     pub fn new(
@@ -50,6 +52,7 @@ impl Target {
             effort: effort.into(),
             mode: mode.into(),
             alias: alias.into(),
+            protocol: None,
         }
     }
 }
