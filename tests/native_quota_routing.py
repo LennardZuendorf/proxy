@@ -159,6 +159,40 @@ for line in sys.stdin:
             else:
                 raise AssertionError('proxy did not start')
 
+            def wait_route(expected):
+                result = None
+                for _ in range(300):
+                    try:
+                        conn = http.client.HTTPConnection('127.0.0.1', port, timeout=1)
+                        conn.request('GET', '/internal/routes/explain?alias=smart')
+                        response = conn.getresponse()
+                        result = json.loads(response.read())
+                        conn.close()
+                        known = {row['connection'] for row in result['candidates']
+                                 if row['reason'] != 'account_unverified'}
+                        if known == {'claude', 'chat'} and (result.get('decision') or {}).get('connection') == expected:
+                            return
+                    except (OSError, ValueError, AttributeError):
+                        pass
+                    time.sleep(.025)
+                raise AssertionError(('cached route did not become ready', expected, result))
+
+            def restart(expected, legacy_binding=False):
+                nonlocal process
+                process.terminate()
+                process.wait(timeout=8)
+                if legacy_binding:
+                    store = settings.with_name('session-routes.json')
+                    state = json.loads(store.read_text())
+                    hooks = [binding for key, binding in state['entries'] if key['session'] == 'incumbent']
+                    assert len(hooks) == 1
+                    assert hooks[0]['target'].pop('protocol') == '/v1/responses'
+                    store.write_text(json.dumps(state))
+                process = subprocess.Popen([str(Path(binary).resolve())], env=env)
+                wait_route(expected)
+
+            wait_route('claude')
+
             def post(session, state='new', messages=False):
                 conn = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
                 body = {'model': 'smart', 'input': 'hello', 'stream': True, 'store': False}
@@ -185,28 +219,19 @@ for line in sys.stdin:
             assert status == 200, (status, data)
             assert meridian.calls[-1][1] == '/v1/messages'
             meridian.utilization = 1.0
+            restart('chat', legacy_binding=True)
             status, data = post('incumbent', 'continue')
             assert status == 200, (status, data)
             assert len([c for c in meridian.calls if c[0] == 'POST']) == 3 and not chatgpt.calls
             status, data = post('fresh')
             assert status == 200, (status, data)
             assert len(chatgpt.calls) == 1 and len([c for c in meridian.calls if c[0] == 'POST']) == 3
-            process.terminate()
-            process.wait(timeout=8)
-            process = subprocess.Popen([str(Path(binary).resolve())], env=env)
-            for _ in range(200):
-                try:
-                    with socket.create_connection(('127.0.0.1', port), timeout=.2):
-                        break
-                except OSError:
-                    assert process.poll() is None, 'proxy exited during restart'
-                    time.sleep(.025)
-            else:
-                raise AssertionError('proxy did not restart')
+            restart('chat')
             status, data = post('incumbent', 'continue')
             assert status == 200, (status, data)
             assert len([c for c in meridian.calls if c[0] == 'POST']) == 4 and len(chatgpt.calls) == 1
             meridian.utilization = .1
+            restart('claude')
             status, data = post('fresh', 'continue')
             assert status == 200, (status, data)
             assert len(chatgpt.calls) == 2 and len([c for c in meridian.calls if c[0] == 'POST']) == 4
@@ -222,6 +247,16 @@ for line in sys.stdin:
             meridian.duplicate_receipt = False
             meridian.utilization = 1.0
             account_file.write_text('fixture-other-workspace')
+            quota_count = len([c for c in meridian.calls if c[0] == 'GET' and 'quota' in c[1]])
+            process.terminate()
+            process.wait(timeout=8)
+            process = subprocess.Popen([str(Path(binary).resolve())], env=env)
+            for _ in range(300):
+                if len([c for c in meridian.calls if c[0] == 'GET' and 'quota' in c[1]]) > quota_count:
+                    break
+                time.sleep(.025)
+            else:
+                raise AssertionError('quota refresh did not run')
             status, data = post('wrong-workspace')
             assert status >= 400, (status, data)
             assert len(chatgpt.calls) == 2, chatgpt.calls

@@ -77,10 +77,14 @@ def run(binary):
                     else:
                         raise AssertionError('proxy did not start')
                     assert status == 200, data
-                    status, data = request('GET', '/internal/routes/explain?alias=smart')
-                    assert status == 200, data
-                    explain = json.loads(data)
-                    assert explain['decision']['connection'] == 'cloud', explain
+                    for _ in range(200):
+                        status, data = request('GET', '/internal/routes/explain?alias=smart')
+                        explain = json.loads(data)
+                        if status == 200 and (explain.get('decision') or {}).get('connection') == 'cloud':
+                            break
+                        time.sleep(.025)
+                    else:
+                        raise AssertionError(('cached cloud route did not become ready', data))
                     assert not [call for call in Fixture.calls if call[0] == 'POST'], Fixture.calls
                     body = {'model': 'smart', 'input': 'hello', 'store': False}
                     headers = {'Content-Type': 'application/json', 'x-rproxy-client': 'fixture-client', 'x-rproxy-session': 'session-1', 'x-rproxy-session-state': 'new'}

@@ -83,6 +83,14 @@ def run(binary):
                     else:
                         raise AssertionError('proxy did not start')
                     assert status == 200 and {m['id'] for m in json.loads(data)['data']} == {'legacy', 'cloud-model', 'go-model'}, data
+                    for alias in ('cloud-model', 'go-model'):
+                        for _ in range(200):
+                            status, data = request('GET', '/internal/routes/explain?alias=' + alias)
+                            if status == 200 and isinstance(json.loads(data).get('decision'), dict):
+                                break
+                            time.sleep(.025)
+                        else:
+                            raise AssertionError(('cached route did not become ready', alias, data))
                     for alias, provider, key, prefix in [('cloud-model', 'cloud-fixture', 'fixture-ollama-secret', ''), ('go-model', 'go-fixture', 'fixture-go-secret', '/inference/go')]:
                         for protocol in ('responses', 'messages'):
                             body = {'model': alias, 'input': 'hello', 'store': False} if protocol == 'responses' else {'model': alias, 'messages': [{'role': 'user', 'content': 'hello'}], 'max_tokens': 16}

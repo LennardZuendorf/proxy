@@ -2,12 +2,13 @@ use std::{error::Error, ffi::OsString, time::Duration};
 
 use rig_reqwest::reqwest::{self, Url};
 
-const USAGE: &str =
-    "Usage: rproxy route explain ALIAS [--mode MODE] [--json] | rproxy route sessions [--json]";
+const USAGE: &str = "Usage: rproxy route explain ALIAS [--mode MODE] [--protocol messages|responses] [--tools] [--json] | rproxy route sessions [--json]";
 
 struct Command {
     alias: Option<String>,
     mode: Option<String>,
+    protocol: Option<String>,
+    tools: bool,
     json: bool,
 }
 
@@ -24,6 +25,12 @@ impl Command {
             query.append_pair("alias", alias);
             if let Some(mode) = &self.mode {
                 query.append_pair("mode", mode);
+            }
+            if let Some(protocol) = &self.protocol {
+                query.append_pair("protocol", protocol);
+            }
+            if self.tools {
+                query.append_pair("tools", "true");
             }
         }
         match url.query() {
@@ -53,6 +60,8 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, Box<dyn Error>
     let mut cmd = Command {
         alias,
         mode: None,
+        protocol: None,
+        tools: false,
         json: false,
     };
     while let Some(arg) = args.next() {
@@ -68,6 +77,14 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, Box<dyn Error>
                 }
                 cmd.mode = Some(mode);
             }
+            "--protocol" if cmd.alias.is_some() && cmd.protocol.is_none() => {
+                let protocol = args.next().ok_or(USAGE)?;
+                if !matches!(protocol.as_str(), "messages" | "responses") {
+                    return Err(USAGE.into());
+                }
+                cmd.protocol = Some(protocol);
+            }
+            "--tools" if cmd.alias.is_some() && !cmd.tools => cmd.tools = true,
             _ => return Err(USAGE.into()),
         }
     }
@@ -126,12 +143,15 @@ mod tests {
             "model/a & b",
             "--mode",
             "saving",
+            "--protocol",
+            "messages",
+            "--tools",
             "--json",
         ]))
         .unwrap();
         assert_eq!(
             cmd.path(),
-            "/internal/routes/explain?alias=model%2Fa+%26+b&mode=saving"
+            "/internal/routes/explain?alias=model%2Fa+%26+b&mode=saving&protocol=messages&tools=true"
         );
         assert!(cmd.json);
     }
@@ -144,6 +164,9 @@ mod tests {
             vec!["sessions", "extra"],
             vec!["sessions", "--mode", "saving"],
             vec!["explain", "x", "--mode"],
+            vec!["explain", "x", "--protocol", "unknown"],
+            vec!["explain", "x", "--tools", "--tools"],
+            vec!["sessions", "--tools"],
             vec!["explain", "x", "--json", "--json"],
             vec!["explain", "--json"],
         ] {

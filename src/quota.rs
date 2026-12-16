@@ -73,6 +73,29 @@ pub struct Observation {
     pub freshness: Freshness,
     pub observed_at: SystemTime,
 }
+impl Observation {
+    pub fn age(&mut self, now: SystemTime) {
+        if matches!(self.freshness, Freshness::Fresh | Freshness::Inapplicable)
+            && now.duration_since(self.observed_at).unwrap_or_default() > Duration::from_secs(120)
+        {
+            self.freshness = Freshness::Stale;
+        }
+        for bucket in &mut self.buckets {
+            if bucket.freshness == Freshness::Fresh
+                && (now.duration_since(bucket.observed_at).unwrap_or_default()
+                    > Duration::from_secs(120)
+                    || bucket.reset_at.is_some_and(|t| t <= now))
+            {
+                bucket.freshness = Freshness::Stale;
+            }
+        }
+        if self.freshness == Freshness::Fresh
+            && self.buckets.iter().any(|b| b.freshness == Freshness::Stale)
+        {
+            self.freshness = Freshness::Stale;
+        }
+    }
+}
 #[derive(Clone, Debug)]
 pub struct ReadError {
     pub retry_at: Option<SystemTime>,
@@ -122,33 +145,7 @@ impl Entry {
             freshness: Freshness::Unavailable,
             observed_at: now,
         });
-        if matches!(
-            observation.freshness,
-            Freshness::Fresh | Freshness::Inapplicable
-        ) && now
-            .duration_since(observation.observed_at)
-            .unwrap_or_default()
-            > Duration::from_secs(120)
-        {
-            observation.freshness = Freshness::Stale;
-        }
-        for bucket in &mut observation.buckets {
-            if bucket.freshness == Freshness::Fresh
-                && (now.duration_since(bucket.observed_at).unwrap_or_default()
-                    > Duration::from_secs(120)
-                    || bucket.reset_at.is_some_and(|t| t <= now))
-            {
-                bucket.freshness = Freshness::Stale;
-            }
-        }
-        if observation.freshness == Freshness::Fresh
-            && observation
-                .buckets
-                .iter()
-                .any(|b| b.freshness == Freshness::Stale)
-        {
-            observation.freshness = Freshness::Stale;
-        }
+        observation.age(now);
         QuotaSnapshot {
             account,
             generation: self.generation,
@@ -168,9 +165,21 @@ pub struct QuotaCache {
     entries: Arc<Mutex<HashMap<QuotaAccountKey, Entry>>>,
 }
 impl QuotaCache {
+    /// Return the current view only for the exact active identity generation.
+    pub fn snapshot(
+        &self,
+        account: &QuotaAccountKey,
+        generation: u64,
+        now: SystemTime,
+    ) -> Option<QuotaSnapshot> {
+        let entries = self.entries.lock().unwrap();
+        let entry = entries.get(account)?;
+        (entry.generation == generation && !entry.retired)
+            .then(|| entry.snapshot(account.clone(), now))
+    }
+
     /// Advance only to a strictly newer verified generation. Returns false for
     /// stale or duplicate changes, including attempts to reopen a retired key.
-    #[allow(dead_code)] // Used when a provider identity changes.
     pub fn invalidate(&self, account: &QuotaAccountKey, generation: u64, now: SystemTime) -> bool {
         let mut entries = self.entries.lock().unwrap();
         if entries
@@ -187,7 +196,6 @@ impl QuotaCache {
     /// tombstone prevents ordinary reads and blocks from recreating it; only
     /// explicit invalidation with a strictly higher verified generation can
     /// make the same key active again.
-    #[allow(dead_code)] // Used when a provider identity is retired.
     pub fn retire(&self, account: &QuotaAccountKey, generation: u64, now: SystemTime) -> bool {
         let mut entries = self.entries.lock().unwrap();
         if entries.get(account).is_some_and(|entry| {
@@ -383,6 +391,37 @@ mod quota_cache {
             freshness: Freshness::Fresh,
             observed_at: at(100),
         }
+    }
+
+    #[tokio::test]
+    async fn passive_snapshot_requires_active_exact_identity_and_ages() {
+        let cache = QuotaCache::default();
+        let account = key();
+        assert!(cache.snapshot(&account, 1, at(100)).is_none());
+        cache
+            .get_or_refresh(
+                account.clone(),
+                1,
+                at(100),
+                Duration::ZERO,
+                || at(100),
+                || async { Ok(reading()) },
+            )
+            .await;
+        assert_eq!(
+            cache.snapshot(&account, 1, at(100)).unwrap().freshness,
+            Freshness::Fresh
+        );
+        assert_eq!(
+            cache.snapshot(&account, 1, at(221)).unwrap().freshness,
+            Freshness::Stale
+        );
+        assert!(cache.snapshot(&account, 2, at(100)).is_none());
+        let mut other = account.clone();
+        other.workspace = Some("other".into());
+        assert!(cache.snapshot(&other, 1, at(100)).is_none());
+        assert!(cache.retire(&account, 1, at(101)));
+        assert!(cache.snapshot(&account, 1, at(101)).is_none());
     }
 
     #[tokio::test]
