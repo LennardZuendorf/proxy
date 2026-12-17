@@ -234,13 +234,8 @@ jobs:
     name: Notify the Homebrew tap
     if: github.event_name == 'push'
     needs: [publish, brew-linux-arm]
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions: {}
-    steps:
-      - name: Notify the Homebrew tap
-        env: { GH_TOKEN: "${{ secrets.HOMEBREW_TAP_TOKEN }}" }
-        run: |
-          if [ -z "$GH_TOKEN" ]; then echo "::error::HOMEBREW_TAP_TOKEN is not set; the release is public but the tap was not notified. Add the secret and re-run this job."; exit 1; fi
-          gh api repos/LennardZuendorf/homebrew-tap/dispatches -f event_type=release -f 'client_payload[project]=LennardZuendorf/proxy' \
-            || { echo "::error::tap dispatch failed; the release is public but the tap was not notified. Re-run this job."; exit 1; }
+    # The tap's shared notify: dispatch only, never wait for the tap (homebrew-tap README,
+    # "How releases arrive"). A missing token or a failed dispatch fails this job; re-run it.
+    uses: LennardZuendorf/homebrew-tap/.github/workflows/notify.yml@main
+    secrets:
+      token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
