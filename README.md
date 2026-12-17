@@ -217,7 +217,8 @@ Use the Release workflow's **Run workflow** option with a candidate ref to
 build and test the four archives without publishing. For a stable release, tag a
 reviewed commit on the public default branch with `v<version>` matching
 `Cargo.toml`. CI verifies the assets on GitHub Releases, then the `notify` job
-sends a `release` dispatch to `LennardZuendorf/homebrew-tap`. The tap's
+calls the tap's shared `notify.yml`, which sends a `release` dispatch to
+`LennardZuendorf/homebrew-tap` and does not wait for the tap. The tap's
 reconciler renders the formula with `packaging/homebrew/render`, opens the PR and
 auto-merges it; Proxy no longer opens tap PRs. See "How releases arrive" in the
 tap README.
@@ -225,7 +226,8 @@ tap README.
 `HOMEBREW_TAP_TOKEN` is a fine-grained PAT on `LennardZuendorf/homebrew-tap`
 only, with Contents read/write and Pull requests read/write, stored as a Proxy
 secret. A missing token or a failed dispatch fails the `notify` job; re-running
-that job is the recovery.
+that job is the recovery. Published assets are never replaced: a broken release
+gets a new patch version.
 
 ## License
 
