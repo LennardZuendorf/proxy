@@ -13,7 +13,7 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAccessibility, NSApplicationDidChangeScreenParametersNotification, NSEvent, NSEventMask,
-    NSImage, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+    NSEventModifierFlags, NSImage, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
     NSWindowDidResignKeyNotification,
 };
 use objc2_foundation::{
@@ -29,7 +29,7 @@ use tauri::{
     ipc::Channel,
 };
 
-use crate::panel::{LABEL, Panel};
+use crate::panel::{LABEL, Panel, status_item_contains};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -193,11 +193,19 @@ fn defer(action: impl Fn() + 'static) {
 
 fn defer_focus_loss() {
     let generation = INPUT_GENERATION.with(Cell::get);
+    let normal_click = NSEvent::pressedMouseButtons() & 1 != 0
+        && !NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Command);
+    let click_location = normal_click.then(NSEvent::mouseLocation);
     defer(move || {
-        // A status button click consumes the focus loss from the same event.
         if INPUT_GENERATION.with(Cell::get) == generation {
             let _ = with_status(|status| {
-                if !status.panel.window.is_focused().unwrap_or(false) {
+                // The menu bar can take focus before delivering its button action.
+                let status_click = click_location.is_some_and(|point| {
+                    status
+                        .button()
+                        .is_ok_and(|button| status_item_contains(&button, point))
+                });
+                if !status_click && !status.panel.window.is_focused().unwrap_or(false) {
                     status.dismiss().map_err(|error| error.to_string())?;
                 }
                 Ok(())

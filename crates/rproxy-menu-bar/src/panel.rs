@@ -1,5 +1,5 @@
 use objc2_app_kit::{NSColor, NSStatusBarButton, NSWindow};
-use objc2_foundation::{NSPoint, NSRect, NSSize};
+use objc2_foundation::{NSPoint, NSPointInRect, NSRect, NSSize};
 use tauri::{WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 pub const LABEL: &str = "rproxy-status";
@@ -20,6 +20,16 @@ fn panel_frame(anchor: NSRect, visible: NSRect) -> NSRect {
         visible.origin.x + visible.size.width - width,
     );
     NSRect::new(NSPoint::new(x, top - height), NSSize::new(width, height))
+}
+
+fn screen_rect(button: &NSStatusBarButton, window: &NSWindow) -> NSRect {
+    window.convertRectToScreen(button.convertRect_toView(button.bounds(), None))
+}
+
+pub fn status_item_contains(button: &NSStatusBarButton, point: NSPoint) -> bool {
+    button
+        .window()
+        .is_some_and(|window| NSPointInRect(point, screen_rect(button, &window)))
 }
 
 pub struct Panel {
@@ -72,8 +82,7 @@ impl Panel {
     pub fn refit(&self, button: &NSStatusBarButton) -> tauri::Result<()> {
         let button_window = button.window().ok_or(tauri::Error::WindowNotFound)?;
         let screen = button_window.screen().ok_or(tauri::Error::WindowNotFound)?;
-        let anchor =
-            button_window.convertRectToScreen(button.convertRect_toView(button.bounds(), None));
+        let anchor = screen_rect(button, &button_window);
         let frame = panel_frame(anchor, screen.visibleFrame());
         if frame.size.width <= 0.0 || frame.size.height <= 0.0 {
             return Err(tauri::Error::WindowNotFound);
