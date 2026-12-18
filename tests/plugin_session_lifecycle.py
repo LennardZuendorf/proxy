@@ -203,23 +203,29 @@ def check_opencode_host_lookup(sandbox, env, work, config, opencode_plugin, args
     }))
     (failing_plugin / "index.ts").write_text(
         f"import plugin from {json.dumps(str(opencode_plugin / 'index.ts'))};\n"
-        "export default { ...plugin, setup: (ctx) => plugin.setup({\n"
-        "  ...ctx, session: { ...ctx.session, get: async () => {\n"
-        "    throw new Error('fixture host lookup failure');\n"
-        "  } },\n"
-        "}) };\n"
+        "export default { ...plugin, setup: (ctx) => {\n"
+        "  let reads = 0;\n"
+        "  return plugin.setup({ ...ctx, session: { ...ctx.session, get: async (args) => {\n"
+        "    if (++reads === Number(process.env.RPROXY_FIXTURE_FAIL_SESSION_READ)) {\n"
+        "      throw new Error('fixture host lookup failure');\n"
+        "    }\n"
+        "    return ctx.session.get(args);\n"
+        "  } } });\n"
+        "} };\n"
     )
     config.write_text(json.dumps({"plugins": [str(failing_plugin)]}))
     before = len(wire.calls)
     try:
-        failed = subprocess.run(
-            [*sandbox, *args, "host lookup outage"], cwd=work, env=env,
-            capture_output=True, text=True, timeout=70,
-        )
-        assert "OpenCode could not read this session" in failed.stdout + failed.stderr, (
-            failed.returncode, failed.stdout, failed.stderr,
-        )
-        assert len(wire.calls) == before, wire.calls[before:]
+        for read in ("1", "2"):
+            failed = subprocess.run(
+                [*sandbox, *args, "host lookup outage"], cwd=work,
+                env={**env, "RPROXY_FIXTURE_FAIL_SESSION_READ": read},
+                capture_output=True, text=True, timeout=70,
+            )
+            assert "OpenCode could not read this session" in failed.stdout + failed.stderr, (
+                read, failed.returncode, failed.stdout, failed.stderr,
+            )
+            assert len(wire.calls) == before, wire.calls[before:]
     finally:
         config.write_text(json.dumps({"plugins": [str(opencode_plugin)]}))
     recovered = subprocess.run(

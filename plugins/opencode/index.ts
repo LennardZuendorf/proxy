@@ -39,25 +39,24 @@ export default Plugin.define({
       description: "Inspect and configure rproxy aliases and providers.",
       path: Skill.Info.fields.path.make(fileURLToPath(path)), content: readFileSync(path, "utf8"),
     }));
-    const firstPrompts = new Set<string>();
+    const promptAdmissions = new Map<string, "new" | "lookup-error">();
     const hooks = [
       await ctx.session.hook("prompt", async ({ sessionID }) => {
-        firstPrompts.delete(sessionID);
-        try {
-          const session = await ctx.session.get({ sessionID });
+        promptAdmissions.delete(sessionID);
+        const session = await ctx.session.get({ sessionID }).catch(() => undefined);
+        if (session) {
           if (session.parentID || session.fork || session.time.busy || session.time.idle) return;
-          const history = await ctx.session.context({ sessionID });
-          if (history.length !== 0) return;
-          // Cancelled admissions may never reach the provider hook.
-          if (firstPrompts.size >= 256) firstPrompts.delete(firstPrompts.values().next().value!);
-          firstPrompts.add(sessionID);
-        } catch {
-          // A prompt without verifiable history cannot open a route binding.
+          const history = await ctx.session.context({ sessionID }).catch(() => undefined);
+          if (history?.length !== 0) return;
         }
+        // Cancelled admissions may never reach the provider hook.
+        if (promptAdmissions.size >= 256) promptAdmissions.delete(promptAdmissions.keys().next().value!);
+        promptAdmissions.set(sessionID, session ? "new" : "lookup-error");
       }),
       await ctx.session.hook("context", ({ sessionID, model, messages }) => {
-        if (model.providerID !== id || messages.length !== 1 || messages[0].role !== "user") {
-          firstPrompts.delete(sessionID);
+        const firstPrompt = messages.length === 1 && messages[0].role === "user";
+        if (model.providerID !== id || (!firstPrompt && promptAdmissions.get(sessionID) === "new")) {
+          promptAdmissions.delete(sessionID);
         }
       }),
       await ctx.session.hook("retry", (event) => {
@@ -103,15 +102,17 @@ export default Plugin.define({
         }
         headers.set("x-opencode-session", sessionID);
         if (!headers.has("session-id")) headers.set("session-id", sessionID);
-        const session = await ctx.session.get({ sessionID }).catch(() => {
+        const admission = promptAdmissions.get(sessionID);
+        const session = await ctx.session.get({ sessionID }).catch(() => undefined);
+        if (!session || admission === "lookup-error") {
           throw new Error("OpenCode could not read this session. Retry the request.");
-        });
+        }
         if (session.parentID) {
           // A child keeps its own legacy Go identity without opening a primary binding.
           headers.set("session-id", sessionID);
           return;
         }
-        const lifecycle = session.fork ? "fork" : firstPrompts.has(sessionID) ? "new" : "resume";
+        const lifecycle = session.fork ? "fork" : admission === "new" ? "new" : "resume";
         const metadata = await sessionHeaders(gateway, "opencode", sessionID, model.id, protocol, lifecycle);
         for (const [key, value] of Object.entries(metadata)) headers.set(key, value);
       }, { providerID: id }),
