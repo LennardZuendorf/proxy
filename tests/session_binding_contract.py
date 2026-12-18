@@ -31,11 +31,22 @@ class BindingFixture(Fixture):
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         self.record(body)
         self.server.posts.append((self.path, body['model']))
-        if self.path == GO and body.get('input') == 'ambiguous failure':
+        prompt = body.get('input')
+        if self.path == GO and prompt == 'ambiguous failure':
+            self.close_connection = True
+            return
+        if prompt == 'throttled' or (
+                self.path == GO and prompt in ('fallback', 'rejected fallback', 'ambiguous fallback')):
+            self.send_error(429)
+            return
+        if prompt == 'rejected start' or (self.path == CLOUD and prompt == 'rejected fallback'):
+            self.send_error(400)
+            return
+        if prompt == 'unavailable start':
             self.send_error(503)
             return
-        if self.path == GO and body.get('input') == 'fallback':
-            self.send_error(429)
+        if self.path == CLOUD and prompt == 'ambiguous fallback':
+            self.send_error(502)
             return
         if self.path == GO and body.get('input') == 'broken stream':
             frame = b'event: response.created\ndata: {"type":"response.created"}\n\n'
@@ -131,20 +142,28 @@ def run(binary):
             assert status == 200 and len(BindingFixture.calls) == before, data
             return json.loads(data)['state']
 
+        bindings = config.with_name('session-routes.json')
+
+        def binding_for(session):
+            return next(binding for key, binding in json.loads(bindings.read_text())['entries']
+                        if key == {'namespace': 'fixture-client', 'session': session})
+
+        def ready(proc):
+            for _ in range(160):
+                try:
+                    result = json.loads(request('/internal/routes/explain?alias=smart&mode=intelligent')[2])
+                    rows = result['candidates']
+                    if len(rows) == 2 and all(row['classification'] == 'healthy' for row in rows):
+                        return
+                except OSError:
+                    assert proc.poll() is None, 'router exited at startup'
+                time.sleep(.025)
+            raise AssertionError('fixture catalog and quota did not become ready')
+
         try:
             with subprocess.Popen([binary], env=env) as proc:
                 try:
-                    for _ in range(160):
-                        try:
-                            result = json.loads(request('/internal/routes/explain?alias=smart')[2])
-                            rows = result['candidates']
-                            if len(rows) == 2 and all(row['classification'] == 'healthy' for row in rows):
-                                break
-                        except OSError:
-                            assert proc.poll() is None, 'router exited at startup'
-                        time.sleep(.025)
-                    else:
-                        raise AssertionError('fixture catalog and quota did not become ready')
+                    ready(proc)
 
                     assert lookup('default', 'session') == 'unmanaged'
                     assert lookup('smart', 'session') == 'unbound'
@@ -170,13 +189,49 @@ def run(binary):
                         assert (status, marker) == (400, None)
                     assert server.posts == before
 
-                    assert dispatch('smart', 'pending', 'new', 'ambiguous failure') == (502, None)
-                    assert lookup('smart', 'pending') == 'pending'
-                    pending_attempts = len(server.posts)
-                    assert dispatch('smart', 'pending', 'continue') == (409, None)
-                    assert len(server.posts) == pending_attempts
-                    assert dispatch('smart', 'pending', 'new') == (200, '1')
-                    assert lookup('smart', 'pending') == 'bound'
+                    before = len(server.posts)
+                    assert dispatch('smart', 'rejected', 'new', 'rejected start') == (400, None)
+                    assert server.posts[before:] == [(GO, 'go-fixture')]
+                    assert lookup('smart', 'rejected') == 'pending'
+                    assert binding_for('rejected')['reservations'] == []
+                    assert binding_for('rejected')['lease_until'] == 0
+                    before = len(server.posts)
+                    assert dispatch('smart', 'rejected', 'continue', 'rejected start') == (400, None)
+                    assert server.posts[before:] == [(GO, 'go-fixture')]
+                    assert binding_for('rejected')['lease_until'] == 0
+                    assert dispatch('smart', 'rejected', 'continue') == (200, '1')
+                    assert server.posts[-1] == (GO, 'go-fixture')
+                    assert dispatch('smart', 'rejected', 'continue', 'rejected start') == (400, None)
+                    assert lookup('smart', 'rejected') == 'bound'
+                    assert dispatch('smart', 'rejected', 'continue') == (200, '1')
+
+                    primary_attempt = [(GO, 'go-fixture')]
+                    fallback_attempts = primary_attempt + [(CLOUD, 'cloud-fixture')]
+                    for prompt, status in (('rejected fallback', 400), ('throttled', 429)):
+                        before = len(server.posts)
+                        assert dispatch('smart', prompt, 'new', prompt) == (status, None)
+                        assert server.posts[before:] == fallback_attempts
+                        assert lookup('smart', prompt) == 'pending'
+                        assert binding_for(prompt)['reservations'] == []
+                        assert binding_for(prompt)['lease_until'] == 0
+                        before = len(server.posts)
+                        assert dispatch('smart', prompt, 'continue') == (200, '1')
+                        assert server.posts[before:] == fallback_attempts[-1:]
+
+                    for prompt, attempts in (
+                        ('ambiguous failure', primary_attempt),
+                        ('unavailable start', primary_attempt),
+                        ('ambiguous fallback', fallback_attempts),
+                    ):
+                        before = len(server.posts)
+                        assert dispatch('smart', prompt, 'new', prompt) == (502, None)
+                        assert server.posts[before:] == attempts
+                        assert lookup('smart', prompt) == 'pending'
+                        assert binding_for(prompt)['lease_until'] > 0
+                        before = len(server.posts)
+                        assert dispatch('smart', prompt, 'continue') == (200, '1')
+                        assert server.posts[before:] == attempts[-1:]
+                        assert lookup('smart', prompt) == 'bound'
 
                     before_stream = len(server.posts)
                     assert dispatch('smart', 'stream', 'new', 'broken stream') == (200, '1')
@@ -206,6 +261,46 @@ def run(binary):
                     latest = json.loads(config.read_text())
                     latest['routes']['smart']['mode'] = 'default'
                     config.write_text(json.dumps(latest))
+                    assert dispatch('smart', 'switch', 'continue') == (200, '1')
+                    assert server.posts[-1] == (CLOUD, 'cloud-fixture')
+                finally:
+                    proc.terminate()
+                    proc.wait(timeout=5)
+            # Bindings created by pre-fix daemons used an unverifiable
+            # process-local account ID. They must never attach to a new key.
+            persisted = json.loads(bindings.read_text())
+            for key, binding in persisted['entries']:
+                if key['session'] == 'rejected':
+                    binding['target']['account'] = '0123456789abcdef:1'
+                    break
+            else:
+                raise AssertionError('missing installed compatibility fixture')
+            assert env['OPENCODE_API_KEY'] not in json.dumps(persisted)
+            assert env['OLLAMA_API_KEY'] not in json.dumps(persisted)
+            bindings.write_text(json.dumps(persisted))
+
+            # A trailing slash selects the same transported endpoint.
+            restart_env = dict(env, RPROXY_QUOTA_TEST_BASE_URL=env['RPROXY_QUOTA_TEST_BASE_URL'] + '/')
+            with subprocess.Popen([binary], env=restart_env) as proc:
+                try:
+                    ready(proc)
+                    before = len(server.posts)
+                    assert dispatch('smart', 'rejected', 'continue') == (409, None)
+                    assert len(server.posts) == before
+                    assert dispatch('smart', 'switch', 'continue') == (200, '1')
+                    assert server.posts[-1] == (CLOUD, 'cloud-fixture')
+                    assert dispatch('smart', 'stream', 'continue') == (200, '1')
+                    assert server.posts[-1] == (GO, 'go-fixture')
+                finally:
+                    proc.terminate()
+                    proc.wait(timeout=5)
+
+            with subprocess.Popen([binary], env=dict(env, OPENCODE_API_KEY='fixture-rotated-go')) as proc:
+                try:
+                    ready(proc)
+                    before = len(server.posts)
+                    assert dispatch('smart', 'stream', 'continue') == (409, None)
+                    assert len(server.posts) == before
                     assert dispatch('smart', 'switch', 'continue') == (200, '1')
                     assert server.posts[-1] == (CLOUD, 'cloud-fixture')
                 finally:
