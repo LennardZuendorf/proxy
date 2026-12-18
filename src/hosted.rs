@@ -5,7 +5,10 @@ use rig_reqwest::reqwest::{
     header::{AUTHORIZATION, HeaderValue, USER_AGENT},
 };
 use serde_json::Value;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    collections::{HashMap, HashSet},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostedProvider {
@@ -28,6 +31,85 @@ pub enum HostedError {
     Unavailable,
     InvalidResponse,
 }
+pub struct ModelCapabilities {
+    text: bool,
+    tools: bool,
+    efforts: Vec<String>,
+}
+
+impl ModelCapabilities {
+    pub fn compatible(
+        &self,
+        provider: HostedProvider,
+        tools: bool,
+        effort: Option<&str>,
+    ) -> Result<(), &'static str> {
+        if !self.text {
+            return Err("text_unsupported");
+        }
+        if tools && !self.tools {
+            return Err("tools_unverified");
+        }
+        if provider == HostedProvider::Go
+            && effort.is_some_and(|effort| !self.efforts.iter().any(|value| value == effort))
+        {
+            return Err("effort_unverified");
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn models(
+    provider: HostedProvider,
+    catalog: &Value,
+) -> Result<HashMap<String, ModelCapabilities>, HostedError> {
+    let (list_key, id_key) = match provider {
+        HostedProvider::Ollama => ("models", "name"),
+        HostedProvider::Go => ("data", "id"),
+    };
+    let rows = catalog[list_key]
+        .as_array()
+        .ok_or(HostedError::InvalidResponse)?;
+    let mut models = HashMap::new();
+    let mut seen = HashSet::new();
+    for row in rows {
+        let Some(id) = row[id_key].as_str().filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        if !seen.insert(id) {
+            models.remove(id);
+            continue;
+        }
+        let text = |side| {
+            row.pointer(side)
+                .and_then(Value::as_array)
+                .is_some_and(|values| values.iter().any(|value| value.as_str() == Some("text")))
+        };
+        let caps = ModelCapabilities {
+            text: provider == HostedProvider::Ollama
+                || (row["type"].as_str() == Some("chat")
+                    && text("/modalities/input")
+                    && text("/modalities/output")),
+            tools: provider == HostedProvider::Ollama
+                || row
+                    .pointer("/capabilities/tools/supported")
+                    .and_then(Value::as_bool)
+                    == Some(true),
+            efforts: row
+                .pointer("/capabilities/reasoning/effort")
+                .or_else(|| row.pointer("/capabilities/reasoning/efforts"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+        };
+        models.insert(id.to_owned(), caps);
+    }
+    Ok(models)
+}
+
 #[derive(Clone)]
 pub struct HostedConnection {
     provider: HostedProvider,
@@ -153,13 +235,14 @@ impl HostedConnection {
             _ => HostedError::Unavailable,
         })
     }
-    pub async fn catalog(&self) -> Result<Value, HostedError> {
+    pub async fn catalog(&self) -> Result<HashMap<String, ModelCapabilities>, HostedError> {
         let path = match self.provider {
             HostedProvider::Ollama => "/api/tags",
             HostedProvider::Go => "/inference/go/v1/models",
         };
         tokio::time::timeout(Duration::from_secs(15), async {
-            limited_json(self.request(path, None, None, None).await?).await
+            let response = limited_json(self.request(path, None, None, None).await?).await?;
+            models(self.provider, &response)
         })
         .await
         .map_err(|_| HostedError::Unavailable)?
@@ -425,6 +508,31 @@ pub fn bucket(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_keeps_valid_models_and_omits_ambiguous_ids() {
+        use serde_json::json;
+
+        for (provider, list, id) in [
+            (HostedProvider::Ollama, "models", "name"),
+            (HostedProvider::Go, "data", "id"),
+        ] {
+            let catalog = json!({ (list): [
+                { (id): "good-a" }, { (id): "duplicate" }, {}, { (id): "" },
+                { (id): "duplicate" }, { (id): 42 }, { (id): "good-b" }, { (id): "duplicate" },
+            ] });
+            let parsed = models(provider, &catalog).expect("catalog with usable records");
+            assert_eq!(parsed.len(), 2);
+            assert!(parsed.contains_key("good-a"));
+            assert!(parsed.contains_key("good-b"));
+
+            assert!(matches!(
+                models(provider, &json!({ (list): {} })),
+                Err(HostedError::InvalidResponse)
+            ));
+        }
+    }
+
     #[test]
     fn detects_paid_final_event_across_chunk_boundaries() {
         let mut observer = PaidObserver::default();

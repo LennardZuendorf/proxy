@@ -1,10 +1,11 @@
 use crate::{
     Proxy, api_error,
     hosted::{HostedConnection, HostedError, HostedProvider, Protocol},
-    quota::{QuotaAccountKey, QuotaSnapshot, ReadError, Scope, Window},
+    provider_runtime::{NativeTransport, unavailable},
+    quota::{Freshness, QuotaAccountKey, QuotaSnapshot, Scope, Window},
     route_policy::{self, BillingEligibility, Candidate},
     session_routes::{Reservation, SessionKey, Target},
-    settings::{ConnectionProvider, NamedTarget, RouteMode, Settings},
+    settings::{ConnectionProvider, NamedTarget, RouteConfig, RouteMode, Settings},
 };
 use axum::{
     Json,
@@ -15,10 +16,7 @@ use axum::{
 };
 use futures_util::StreamExt;
 use serde_json::{Map, Value, json};
-use std::{
-    hash::{BuildHasher, Hash, Hasher},
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 enum Transport {
     Hosted(HostedConnection),
@@ -26,10 +24,6 @@ enum Transport {
     MeridianFixture { profile: String, generation: String },
     ChatgptFixture(Box<rig_core::providers::openai::OpenAIConfig>),
 }
-static PAID_GO_ACCOUNTS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashSet<QuotaAccountKey>>,
-> = std::sync::LazyLock::new(Default::default);
-
 struct OptionTarget {
     spec: NamedTarget,
     transport: Transport,
@@ -41,20 +35,6 @@ fn now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
-}
-fn generation(key: &str) -> String {
-    static HASHER: std::sync::OnceLock<std::collections::hash_map::RandomState> =
-        std::sync::OnceLock::new();
-    format!(
-        "{:016x}",
-        HASHER.get_or_init(Default::default).hash_one(key)
-    )
-}
-fn fixture_generation(identity: &str) -> String {
-    let mut hash = std::collections::hash_map::DefaultHasher::new();
-    "rproxy-native-fixture-v1".hash(&mut hash);
-    identity.hash(&mut hash);
-    format!("native-fixture-{:016x}", hash.finish())
 }
 fn error(status: StatusCode, message: &str) -> Response {
     api_error(status, "api_error", message)
@@ -104,6 +84,7 @@ fn target(item: &OptionTarget, alias: &str, mode: RouteMode) -> Target {
     )
 }
 fn choose(
+    proxy: &Proxy,
     items: &[OptionTarget],
     mode: RouteMode,
     counts: &crate::session_routes::Counts,
@@ -122,264 +103,172 @@ fn choose(
             c
         })
         .collect();
-    let snapshots: Vec<_> = items.iter().map(|x| x.snapshot.clone()).collect();
-    route_policy::select_route(mode, &candidates, &snapshots, counts, SystemTime::now()).selected
-}
-async fn prepare(
-    proxy: &Proxy,
-    settings: &Settings,
-    name: &str,
-    mode: RouteMode,
-    requires_tools: bool,
-) -> Vec<OptionTarget> {
-    let Some(route) = settings.routes.get(name) else {
-        return vec![];
-    };
-    if mode == RouteMode::Pinned && route.targets(mode).len() != 1 {
-        return vec![];
-    }
-    let mut out = Vec::new();
-    for spec in route.targets(mode) {
-        let Some(c) = settings.connections.get(&spec.connection) else {
-            continue;
-        };
-        if mode != RouteMode::Default {
-            let fixture = match c.provider {
-                ConnectionProvider::Meridian => {
-                    if let Some(profile) = &c.profile
-                        && spec.model != "auto"
-                    {
-                        crate::meridian::fixture_quota_identity(proxy, profile)
-                            .await
-                            .map(|(generation, observation)| {
-                                (
-                                    format!("meridian:{}:{}", profile, generation),
-                                    observation,
-                                    Transport::MeridianFixture {
-                                        profile: profile.clone(),
-                                        generation,
-                                    },
-                                )
-                            })
-                    } else {
-                        None
-                    }
-                }
-                ConnectionProvider::Chatgpt => {
-                    if let Some(config) = crate::chatgpt::fixture_config() {
-                        crate::chatgpt::fixture_quota_identity(&config).await.map(
-                            |(identity, observation)| {
-                                (
-                                    format!("chatgpt:{}", identity),
-                                    observation,
-                                    Transport::ChatgptFixture(Box::new(config)),
-                                )
-                            },
-                        )
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            };
-            if let Some((identity, observation, transport)) = fixture {
-                let id = fixture_generation(&identity);
-                let account = QuotaAccountKey {
-                    provider: format!("{:?}", c.provider),
-                    account: id.clone(),
-                    workspace: None,
-                };
-                let snapshot = QuotaSnapshot {
-                    account: account.clone(),
-                    generation: 1,
-                    buckets: observation.buckets,
-                    freshness: observation.freshness,
-                    blocks: vec![],
-                };
-                out.push(OptionTarget {
-                    spec: spec.clone(),
-                    transport,
-                    candidate: Candidate {
-                        account,
-                        reservation_account: id,
-                        model: spec.model.clone(),
-                        billing: BillingEligibility::Included,
-                        policy: route.policy.clone(),
-                    },
-                    snapshot,
-                });
-                continue;
-            }
-        }
-        let native = match c.provider {
-            ConnectionProvider::Meridian if c.profile.is_none() => {
-                Some(crate::settings::Provider::Meridian)
-            }
-            ConnectionProvider::Chatgpt => Some(crate::settings::Provider::Chatgpt),
-            _ => None,
-        };
-        if let Some(provider) = native {
-            // Authentication scope cannot yet be pinned safely across requests.
-            if mode != RouteMode::Default {
-                continue;
-            }
-            let account = QuotaAccountKey {
-                provider: provider.to_string(),
-                account: spec.connection.clone(),
-                workspace: None,
-            };
-            let snapshot = QuotaSnapshot {
-                account: account.clone(),
-                generation: 0,
-                buckets: vec![],
-                freshness: crate::quota::Freshness::Unavailable,
-                blocks: vec![],
-            };
-            out.push(OptionTarget {
-                spec: spec.clone(),
-                transport: Transport::Native(provider),
-                candidate: Candidate {
-                    account,
-                    reservation_account: spec.connection.clone(),
-                    model: spec.model.clone(),
-                    billing: BillingEligibility::Included,
-                    policy: route.policy.clone(),
-                },
-                snapshot,
-            });
-            continue;
-        }
-        let provider = match c.provider {
-            ConnectionProvider::Ollama => HostedProvider::Ollama,
-            ConnectionProvider::OpencodeGo => HostedProvider::Go,
-            _ => continue,
-        };
-        // Live included-only billing cannot be tied to a verified workspace yet.
-        // Synthetic fixture credentials provide an isolated proof context.
-        let paid = c.allow_paid && route.allow_paid;
-        let fixture = std::env::var("RPROXY_QUOTA_TEST_BASE_URL").ok();
-        if !paid && !(c.included_only_confirmed && fixture.is_some()) {
-            continue;
-        }
-        let Some(key) = c.key_env().and_then(|v| std::env::var(v).ok()) else {
-            continue;
-        };
-        let Ok(transport) = HostedConnection::new(provider, &key, fixture.as_deref()) else {
-            continue;
-        };
-        let Ok(catalog) = transport.catalog().await else {
-            continue;
-        };
-        let eligible = match provider {
-            HostedProvider::Ollama => {
-                catalog
-                    .get("models")
-                    .and_then(Value::as_array)
-                    .is_some_and(|models| {
-                        models.iter().any(|m| {
-                            m.get("name").and_then(Value::as_str) == Some(spec.model.as_str())
-                        })
-                    })
-            }
-            HostedProvider::Go => {
-                catalog
-                    .get("data")
-                    .and_then(Value::as_array)
-                    .is_some_and(|models| {
-                        models.iter().any(|m| {
-                            m.get("id").and_then(Value::as_str) == Some(spec.model.as_str())
-                                && m.get("type").and_then(Value::as_str) == Some("chat")
-                                && ["input", "output"].iter().all(|side| {
-                                    m.pointer(&format!("/modalities/{side}"))
-                                        .and_then(Value::as_array)
-                                        .is_some_and(|a| {
-                                            a.iter().any(|v| v.as_str() == Some("text"))
-                                        })
-                                })
-                                && (!requires_tools
-                                    || m.pointer("/capabilities/tools/supported")
-                                        .and_then(Value::as_bool)
-                                        == Some(true))
-                                && spec.effort.as_ref().is_none_or(|effort| {
-                                    m.pointer("/capabilities/reasoning/effort")
-                                        .or_else(|| m.pointer("/capabilities/reasoning/efforts"))
-                                        .and_then(Value::as_array)
-                                        .is_some_and(|a| {
-                                            a.iter().any(|v| v.as_str() == Some(effort))
-                                        })
-                                })
-                        })
-                    })
-            }
-        };
-        if !eligible {
-            continue;
-        }
-        let id = generation(&format!("{:?}:{}", provider, key));
-        let account = QuotaAccountKey {
-            provider: format!("{:?}", provider),
-            account: id.clone(),
-            workspace: None,
-        };
-        if provider == HostedProvider::Go
-            && !paid
-            && PAID_GO_ACCOUNTS.lock().unwrap().contains(&account)
-        {
-            continue;
-        }
-        let snapshot = if fixture.is_some() {
-            let fetcher = transport.clone();
+    let snapshots: Vec<_> = items
+        .iter()
+        .map(|x| {
             proxy
                 .quota
-                .get_or_refresh(
-                    account.clone(),
-                    1,
+                .snapshot(
+                    &x.candidate.account,
+                    x.snapshot.generation,
                     SystemTime::now(),
-                    Duration::from_secs(if provider == HostedProvider::Ollama {
-                        60
-                    } else {
-                        30
-                    }),
-                    SystemTime::now,
-                    move || async move {
-                        fetcher.quota().await.map_err(|err| ReadError {
-                            retry_at: match err {
-                                HostedError::Throttled { retry_at }
-                                | HostedError::GoQuota { retry_at } => retry_at,
-                                _ => None,
-                            },
-                        })
-                    },
                 )
-                .await
-        } else {
-            QuotaSnapshot {
-                account: account.clone(),
-                generation: 1,
-                buckets: vec![],
-                freshness: crate::quota::Freshness::Unavailable,
-                blocks: vec![],
-            }
-        };
-        out.push(OptionTarget {
-            spec: spec.clone(),
-            transport: Transport::Hosted(transport),
-            candidate: Candidate {
-                account,
-                reservation_account: id,
-                model: spec.model.clone(),
-                billing: if c.allow_paid && route.allow_paid {
-                    BillingEligibility::PaidAllowed
-                } else {
-                    BillingEligibility::Included
-                },
-                policy: route.policy.clone(),
-            },
-            snapshot,
-        });
-    }
-    out
+                .unwrap_or_else(|| x.snapshot.clone())
+        })
+        .collect();
+    route_policy::select_route(mode, &candidates, &snapshots, counts, SystemTime::now()).selected
 }
+#[derive(Clone, Copy)]
+struct Requirements<'a> {
+    protocol: Protocol,
+    tools: bool,
+    binding: Option<&'a Target>,
+}
+
+struct Prepared<'a> {
+    items: Vec<OptionTarget>,
+    excluded: Vec<(usize, &'a NamedTarget, &'static str)>,
+}
+
+fn prepare<'a>(
+    proxy: &Proxy,
+    settings: &'a Settings,
+    name: &str,
+    mode: RouteMode,
+    requirements: Requirements<'_>,
+) -> Prepared<'a> {
+    let mut prepared = Prepared {
+        items: vec![],
+        excluded: vec![],
+    };
+    let Some(route) = settings.routes.get(name) else {
+        return prepared;
+    };
+    let targets = route.targets(mode);
+    for (index, spec) in targets.iter().enumerate() {
+        let eligible = if mode == RouteMode::Pinned && targets.len() != 1 {
+            Err("invalid_pin")
+        } else if requirements.protocol == Protocol::Messages
+            && !crate::routing::messages_alias(settings, name)
+        {
+            Err("protocol_unsupported")
+        } else {
+            prepare_target(proxy, settings, route, spec, mode, requirements)
+        };
+        match eligible {
+            Ok(item) => prepared.items.push(item),
+            Err(reason) => prepared.excluded.push((index, spec, reason)),
+        }
+    }
+    prepared
+}
+
+fn prepare_target(
+    proxy: &Proxy,
+    settings: &Settings,
+    route: &RouteConfig,
+    spec: &NamedTarget,
+    mode: RouteMode,
+    requirements: Requirements<'_>,
+) -> Result<OptionTarget, &'static str> {
+    let connection = settings
+        .connections
+        .get(&spec.connection)
+        .ok_or("connection_missing")?;
+    let now = SystemTime::now();
+    let (transport, snapshot, identity, billing) = match connection.provider {
+        ConnectionProvider::Ollama | ConnectionProvider::OpencodeGo => {
+            let paid = connection.allow_paid && route.allow_paid;
+            let context = proxy.providers.hosted(connection, paid)?;
+            let identity = context.account.account.clone();
+            let bound = requirements.binding.is_some_and(|target| {
+                target.connection == spec.connection
+                    && target.account == identity
+                    && target.model == spec.model
+                    && target.effort == spec.effort.as_deref().unwrap_or("")
+            });
+            context.compatible(
+                &spec.model,
+                requirements.tools,
+                spec.effort.as_deref(),
+                bound,
+                Instant::now(),
+            )?;
+            let snapshot = proxy
+                .quota
+                .snapshot(&context.account, context.generation, now)
+                .unwrap_or_else(|| unavailable(context.account.clone(), context.generation));
+            let billing = if paid {
+                BillingEligibility::PaidAllowed
+            } else {
+                BillingEligibility::Included
+            };
+            (
+                Transport::Hosted(context.transport.clone()),
+                snapshot,
+                identity,
+                billing,
+            )
+        }
+        provider if mode != RouteMode::Default => {
+            if provider == ConnectionProvider::Meridian && spec.model == "auto" {
+                return Err("model_unverified");
+            }
+            let native = proxy
+                .providers
+                .native(connection)
+                .ok_or("account_unverified")?;
+            let snapshot = native.quota(now);
+            let identity = snapshot.account.account.clone();
+            let transport = match native.transport {
+                NativeTransport::Meridian {
+                    profile,
+                    generation,
+                } => Transport::MeridianFixture {
+                    profile,
+                    generation,
+                },
+                NativeTransport::Chatgpt(config) => Transport::ChatgptFixture(config),
+            };
+            (transport, snapshot, identity, BillingEligibility::Included)
+        }
+        ConnectionProvider::Meridian if connection.profile.is_some() => {
+            return Err("account_unverified");
+        }
+        provider => {
+            let provider = match provider {
+                ConnectionProvider::Meridian => crate::settings::Provider::Meridian,
+                ConnectionProvider::Chatgpt => crate::settings::Provider::Chatgpt,
+                _ => unreachable!(),
+            };
+            let identity = spec.connection.clone();
+            let account = QuotaAccountKey {
+                provider: provider.to_string(),
+                account: identity.clone(),
+                workspace: None,
+            };
+            (
+                Transport::Native(provider),
+                unavailable(account, 0),
+                identity,
+                BillingEligibility::Included,
+            )
+        }
+    };
+    Ok(OptionTarget {
+        spec: spec.clone(),
+        transport,
+        candidate: Candidate {
+            account: snapshot.account.clone(),
+            reservation_account: identity,
+            model: spec.model.clone(),
+            billing,
+            policy: route.policy.clone(),
+        },
+        snapshot,
+    })
+}
+
 fn portable(payload: &Map<String, Value>) -> bool {
     if ["previous_response_id", "conversation", "prompt"]
         .iter()
@@ -473,24 +362,52 @@ fn upstream_error(err: HostedError) -> Response {
     };
     error(status, message)
 }
-fn metadata(headers: &HeaderMap) -> Option<(SessionKey, bool)> {
-    let id = headers.get("x-rproxy-session")?.to_str().ok()?;
-    let state = headers.get("x-rproxy-session-state")?.to_str().ok()?;
-    let client = headers
-        .get("x-rproxy-client")
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or("client");
-    if id.is_empty() || id.len() > 256 || client.is_empty() || client.len() > 64 {
-        return None;
+fn session_identity(headers: &HeaderMap) -> Result<SessionKey, ()> {
+    if headers.get_all("x-rproxy-session").iter().count() != 1
+        || headers.get_all("x-rproxy-client").iter().count() > 1
+    {
+        return Err(());
     }
-    Some((
-        SessionKey::new(client, id),
-        match state {
-            "new" => false,
-            "continue" => true,
-            _ => return None,
-        },
-    ))
+    let id = headers
+        .get("x-rproxy-session")
+        .ok_or(())?
+        .to_str()
+        .map_err(|_| ())?;
+    let client = match headers.get("x-rproxy-client") {
+        Some(header) => header.to_str().map_err(|_| ())?,
+        None => "client",
+    };
+    if id.is_empty() || id.len() > 256 || client.is_empty() || client.len() > 64 {
+        return Err(());
+    }
+    Ok(SessionKey::new(client, id))
+}
+
+fn metadata(headers: &HeaderMap) -> Result<Option<(SessionKey, bool)>, ()> {
+    let Some(state) = headers.get("x-rproxy-session-state") else {
+        return Ok(None);
+    };
+    if headers.get_all("x-rproxy-session-state").iter().count() != 1 {
+        return Err(());
+    }
+    let continuation = match state.to_str().map_err(|_| ())? {
+        "continue" => true,
+        "new" => false,
+        _ => return Err(()),
+    };
+    Ok(Some((session_identity(headers)?, continuation)))
+}
+
+pub(crate) fn explicit_continuation(headers: &HeaderMap) -> bool {
+    matches!(metadata(headers), Ok(Some((_, true))))
+}
+
+fn bound(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        "x-rproxy-session-bound",
+        axum::http::HeaderValue::from_static("1"),
+    );
+    response
 }
 async fn send(
     proxy: &Proxy,
@@ -559,6 +476,7 @@ async fn send(
         _ => None,
     };
     if let Some(mut response) = fixture_response {
+        response.headers_mut().remove("x-rproxy-session-bound");
         response.headers_mut().remove("x-meridian-served-profile");
         response
             .headers_mut()
@@ -585,12 +503,13 @@ async fn send(
             provider: *provider,
             model: item.spec.model.clone(),
         };
-        return Ok(
+        let mut response =
             crate::routing::attempt(proxy, &target, "named", uri, headers, payload, None)
                 .await
                 .expect("no target is skipped")
-                .0,
-        );
+                .0;
+        response.headers_mut().remove("x-rproxy-session-bound");
+        return Ok(response);
     }
     let Transport::Hosted(transport) = &item.transport else {
         unreachable!()
@@ -626,9 +545,10 @@ async fn send(
     let observe_paid = transport.provider() == HostedProvider::Go
         && item.candidate.billing == BillingEligibility::Included;
     let account = item.candidate.account.clone();
+    let providers = proxy.providers.clone();
     let stream = response.bytes_stream().inspect(move |chunk| {
         if observe_paid && chunk.as_ref().is_ok_and(|bytes| observer.observe(bytes)) {
-            PAID_GO_ACCOUNTS.lock().unwrap().insert(account.clone());
+            providers.record_paid_go(account.clone());
         }
     });
     let mut result = Response::new(Body::from_stream(stream));
@@ -660,10 +580,44 @@ pub async fn inference(
     headers: &HeaderMap,
     payload: Map<String, Value>,
 ) -> Response {
-    let requested_metadata = metadata(headers);
-    let existing_mode = requested_metadata
+    let requested_metadata = match metadata(headers) {
+        Ok(value) => value,
+        Err(()) => return error(StatusCode::BAD_REQUEST, "Invalid session metadata."),
+    };
+    let _guard = if let (Some((key, _)), Some(sessions)) = (&requested_metadata, &proxy.sessions) {
+        Some(sessions.acquire_start(key).await)
+    } else {
+        None
+    };
+    let existing = requested_metadata
         .as_ref()
-        .and_then(|(key, _)| proxy.sessions.as_ref()?.get_at(key, now()))
+        .and_then(|(key, _)| proxy.sessions.as_ref()?.get_at(key, now()));
+    if requested_metadata
+        .as_ref()
+        .is_some_and(|(_, continuation)| *continuation)
+        && existing.is_none()
+    {
+        return error(
+            StatusCode::CONFLICT,
+            "Session route is unavailable; start a new session.",
+        );
+    }
+    let protocol = uri.path().to_string();
+    if existing.as_ref().is_some_and(|binding| {
+        binding.target.alias != name
+            || binding
+                .target
+                .protocol
+                .as_ref()
+                .is_some_and(|stored| stored != &protocol)
+    }) {
+        return error(
+            StatusCode::CONFLICT,
+            "Session route changed; start a new session.",
+        );
+    }
+    let existing_mode = existing
+        .as_ref()
         .and_then(|binding| match binding.target.mode.as_str() {
             "default" => Some(RouteMode::Default),
             "pinned" => Some(RouteMode::Pinned),
@@ -671,12 +625,24 @@ pub async fn inference(
             "saving" => Some(RouteMode::Saving),
             _ => None,
         });
-    let mode = existing_mode.unwrap_or_else(|| settings.effective_mode(name, None));
-    let requires_tools = payload
-        .get("tools")
-        .and_then(Value::as_array)
-        .is_some_and(|a| !a.is_empty());
-    let mut items = prepare(proxy, settings, name, mode, requires_tools).await;
+    let mode = if requested_metadata.is_some() {
+        existing_mode.unwrap_or_else(|| settings.effective_mode(name, None))
+    } else {
+        RouteMode::Default
+    };
+    let requirements = Requirements {
+        protocol: if uri.path() == "/v1/messages" {
+            Protocol::Messages
+        } else {
+            Protocol::Responses
+        },
+        tools: payload
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty()),
+        binding: existing.as_ref().map(|binding| &binding.target),
+    };
+    let mut items = prepare(proxy, settings, name, mode, requirements).items;
     let coding_id = [
         "x-opencode-session",
         "session-id",
@@ -711,22 +677,23 @@ pub async fn inference(
     let metadata = if mode == RouteMode::Default {
         None
     } else {
-        metadata(headers)
+        requested_metadata
     };
-    if metadata.is_none() && mode != RouteMode::Default {
-        items = prepare(proxy, settings, name, RouteMode::Default, requires_tools).await;
-        if !coding_id {
-            items.retain(|i| !matches!(&i.transport, Transport::Hosted(t) if t.provider() == HostedProvider::Go));
-        }
-    }
     if items.is_empty() {
-        return error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "No eligible route is available.",
-        );
+        return if existing.is_some() {
+            error(
+                StatusCode::CONFLICT,
+                "Session route is unavailable; start a new session.",
+            )
+        } else {
+            error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "No eligible route is available.",
+            )
+        };
     }
     let Some((key, continuation)) = metadata else {
-        let Some(i) = choose(&items, RouteMode::Default, &Default::default(), None) else {
+        let Some(i) = choose(proxy, &items, RouteMode::Default, &Default::default(), None) else {
             return error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "No eligible route is available.",
@@ -741,8 +708,13 @@ pub async fn inference(
                         .is_none()
                     && portable(&payload) =>
             {
-                if let Some(next) = choose(&items, RouteMode::Default, &Default::default(), Some(i))
-                {
+                if let Some(next) = choose(
+                    proxy,
+                    &items,
+                    RouteMode::Default,
+                    &Default::default(),
+                    Some(i),
+                ) {
                     send(proxy, &items[next], uri, headers, payload)
                         .await
                         .unwrap_or_else(upstream_error)
@@ -752,8 +724,13 @@ pub async fn inference(
             }
             Ok(response) => response,
             Err(err) if retryable(&err, &payload) => {
-                if let Some(next) = choose(&items, RouteMode::Default, &Default::default(), Some(i))
-                {
+                if let Some(next) = choose(
+                    proxy,
+                    &items,
+                    RouteMode::Default,
+                    &Default::default(),
+                    Some(i),
+                ) {
                     send(proxy, &items[next], uri, headers, payload)
                         .await
                         .unwrap_or_else(upstream_error)
@@ -770,7 +747,6 @@ pub async fn inference(
             "Session routing is unavailable.",
         );
     };
-    let _guard = sessions.acquire_start(&key).await;
     let mut created = false;
     let binding = sessions.begin_or_resume(
         &key,
@@ -782,12 +758,21 @@ pub async fn inference(
             if let Some(old) = old {
                 return items
                     .iter()
-                    .find(|x| target(x, name, mode) == old.target)
+                    .find(|x| {
+                        let mut t = target(x, name, mode);
+                        t.protocol = old.target.protocol.clone();
+                        t == old.target
+                            && old.target.protocol.as_ref().is_none_or(|p| p == &protocol)
+                    })
                     .map(|item| (old.target.clone(), grants(item)));
             }
             created = true;
-            let i = choose(&items, mode, counts, None)?;
-            Some((target(&items[i], name, mode), grants(&items[i])))
+            let i = choose(proxy, &items, mode, counts, None)?;
+            {
+                let mut t = target(&items[i], name, mode);
+                t.protocol = Some(protocol.clone());
+                Some((t, grants(&items[i])))
+            }
         },
     );
     let Ok(binding) = binding else {
@@ -796,10 +781,16 @@ pub async fn inference(
             "Session route is unavailable; start a new session.",
         );
     };
-    let Some(mut i) = items
-        .iter()
-        .position(|x| target(x, name, mode) == binding.target)
-    else {
+    let Some(i) = items.iter().position(|x| {
+        let mut t = target(x, name, mode);
+        t.protocol = binding.target.protocol.clone();
+        t == binding.target
+            && binding
+                .target
+                .protocol
+                .as_ref()
+                .is_none_or(|p| p == &protocol)
+    }) else {
         return error(
             StatusCode::CONFLICT,
             "Session route changed; start a new session.",
@@ -807,60 +798,135 @@ pub async fn inference(
     };
     let result = send(proxy, &items[i], uri, headers, payload.clone()).await;
     match result {
-        Ok(response) => {
+        Ok(response) if response.status().is_success() => {
             if sessions.commit(&key, now()).is_err() {
                 return error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "Could not save session route.",
                 );
             }
-            response
+            bound(response)
         }
+        Ok(response) => response,
         Err(err) => {
             let retry = retryable(&err, &payload);
             if created && retry && mode != RouteMode::Pinned {
                 let replacement = sessions.replace_failed_start(&key, now(), |counts| {
-                    let next = choose(&items, mode, counts, Some(i))?;
-                    Some((target(&items[next], name, mode), grants(&items[next])))
+                    let next = choose(proxy, &items, mode, counts, Some(i))?;
+                    {
+                        let mut t = target(&items[next], name, mode);
+                        t.protocol = Some(protocol.clone());
+                        Some((t, grants(&items[next])))
+                    }
                 });
-                match replacement {
-                    Ok(binding) => {
-                        if let Some(next) = items
-                            .iter()
-                            .position(|x| target(x, name, mode) == binding.target)
-                        {
-                            i = next;
-                            match send(proxy, &items[i], uri, headers, payload).await {
-                                Ok(response) => {
-                                    if sessions.commit(&key, now()).is_ok() {
-                                        return response;
-                                    }
-                                    return error(
-                                        StatusCode::INTERNAL_SERVER_ERROR,
-                                        "Could not save session route.",
-                                    );
-                                }
-                                Err(next_error) => {
-                                    if definitive(&next_error) {
-                                        let _ = sessions.release_failed_start(&key);
-                                    }
-                                    return upstream_error(next_error);
-                                }
+                if let Ok(binding) = replacement
+                    && let Some(next) = items.iter().position(|x| {
+                        let mut t = target(x, name, mode);
+                        t.protocol = binding.target.protocol.clone();
+                        t == binding.target
+                            && binding
+                                .target
+                                .protocol
+                                .as_ref()
+                                .is_none_or(|p| p == &protocol)
+                    })
+                {
+                    return match send(proxy, &items[next], uri, headers, payload).await {
+                        Ok(response) if response.status().is_success() => {
+                            if sessions.commit(&key, now()).is_ok() {
+                                bound(response)
+                            } else {
+                                error(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    "Could not save session route.",
+                                )
                             }
                         }
-                    }
-                    Err(_) => {
-                        let _ = sessions.release_failed_start(&key);
-                    }
+                        Ok(response) => response,
+                        Err(next_error) => {
+                            if definitive(&next_error) {
+                                let _ = sessions.release_failed_start_reservations(&key);
+                            }
+                            upstream_error(next_error)
+                        }
+                    };
                 }
             }
-            if created && definitive(&err) {
-                let _ = sessions.release_failed_start(&key);
+            if !binding.committed && definitive(&err) {
+                let _ = sessions.release_failed_start_reservations(&key);
             }
             upstream_error(err)
         }
     }
 }
+pub async fn binding(State(proxy): State<Proxy>, uri: Uri, headers: HeaderMap) -> Response {
+    let Ok(key) = session_identity(&headers) else {
+        return error(StatusCode::BAD_REQUEST, "Invalid session identity.");
+    };
+    let Ok(query) = rig_reqwest::reqwest::Url::parse(&format!(
+        "http://localhost/?{}",
+        uri.query().unwrap_or_default()
+    )) else {
+        return error(StatusCode::BAD_REQUEST, "Invalid binding query.");
+    };
+    let mut alias = None;
+    let mut protocol = None;
+    for (name, value) in query.query_pairs() {
+        match (name.as_ref(), value.as_ref()) {
+            ("alias", value) if alias.is_none() && !value.is_empty() => {
+                alias = Some(value.to_owned());
+            }
+            ("protocol", "messages") if protocol.is_none() => protocol = Some("/v1/messages"),
+            ("protocol", "responses") if protocol.is_none() => protocol = Some("/v1/responses"),
+            _ => return error(StatusCode::BAD_REQUEST, "Invalid binding query."),
+        }
+    }
+    let (Some(alias), Some(protocol)) = (alias, protocol) else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "A route alias and protocol are required.",
+        );
+    };
+    let Some(sessions) = &proxy.sessions else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Session routing is unavailable.",
+        );
+    };
+    let Ok(settings) = crate::settings::load() else {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Invalid rproxy settings.",
+        );
+    };
+    let state = match sessions.get_at(&key, now()) {
+        Some(binding)
+            if !settings.routes.contains_key(&alias)
+                || binding.target.alias != alias
+                || binding
+                    .target
+                    .protocol
+                    .as_deref()
+                    .is_some_and(|p| p != protocol) =>
+        {
+            "conflict"
+        }
+        Some(binding) if binding.committed => "bound",
+        Some(_) => "pending",
+        None if settings.routes.contains_key(&alias)
+            && settings.effective_mode(&alias, None) != RouteMode::Default =>
+        {
+            "unbound"
+        }
+        None => "unmanaged",
+    };
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(json!({ "state": state })),
+    )
+        .into_response()
+}
+
 pub async fn sessions(State(proxy): State<Proxy>) -> impl IntoResponse {
     let Some(sessions) = &proxy.sessions else {
         return (
@@ -907,7 +973,24 @@ pub async fn explain(State(proxy): State<Proxy>, uri: Uri) -> impl IntoResponse 
             _ => None,
         });
     let mode = settings.effective_mode(alias, requested);
-    let items = prepare(&proxy, &settings, alias, mode, false).await;
+    let protocol = match pairs
+        .iter()
+        .find(|(k, _)| k == "protocol")
+        .map(|(_, v)| v.as_str())
+    {
+        Some("messages") => Protocol::Messages,
+        Some("responses") => Protocol::Responses,
+        None if crate::routing::messages_alias(&settings, alias) => Protocol::Messages,
+        _ => Protocol::Responses,
+    };
+    let requirements = Requirements {
+        protocol,
+        tools: pairs
+            .iter()
+            .any(|(key, value)| key == "tools" && value == "true"),
+        binding: None,
+    };
+    let Prepared { items, excluded } = prepare(&proxy, &settings, alias, mode, requirements);
     let candidates: Vec<_> = items.iter().map(|x| x.candidate.clone()).collect();
     let snapshots: Vec<_> = items.iter().map(|x| x.snapshot.clone()).collect();
     let decide = |counts: &crate::session_routes::Counts| {
@@ -918,7 +1001,30 @@ pub async fn explain(State(proxy): State<Proxy>, uri: Uri) -> impl IntoResponse 
     } else {
         decide(&Default::default())
     };
-    let rows: Vec<_> = items.iter().zip(decision.assessments.iter()).map(|(item,a)| json!({"connection":item.spec.connection,"model":item.spec.model,"effort":item.spec.effort,"classification":format!("{:?}",a.class).to_lowercase(),"reason":a.reason,"limiting_buckets":a.limiting_buckets})).collect();
+    let mut rows: Vec<_> = items.iter().zip(&decision.assessments).map(|(item, assessment)| {
+        let freshness = item.snapshot.freshness;
+        let reason = if assessment.reason == "unknown_quota" && freshness == Freshness::Stale {
+            "stale_quota"
+        } else {
+            assessment.reason
+        };
+        json!({
+            "connection": item.spec.connection, "model": item.spec.model, "effort": item.spec.effort,
+            "classification": format!("{:?}", assessment.class).to_lowercase(), "reason": reason,
+            "quota_freshness": format!("{freshness:?}").to_lowercase(),
+            "limiting_buckets": assessment.limiting_buckets,
+        })
+    }).collect();
+    for (index, spec, reason) in excluded {
+        rows.insert(
+            index,
+            json!({
+                "connection": spec.connection, "model": spec.model, "effort": spec.effort,
+                "classification": "excluded", "reason": reason, "quota_freshness": "unavailable",
+                "limiting_buckets": [],
+            }),
+        );
+    }
     Json(
         json!({"alias":alias,"mode":mode_name(mode),"decision":decision.selected.map(|i| json!({"connection":items[i].spec.connection,"model":items[i].spec.model})).unwrap_or(Value::Null),"candidates":rows}),
     )
