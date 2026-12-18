@@ -27,6 +27,10 @@ jobs:
         with:
           python-version: '3.12'
 
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
       - name: Install formatting and lint components
         run: rustup component add rustfmt clippy
 
@@ -63,3 +67,53 @@ jobs:
           python3 tests/background_control.py target/debug/rproxy
           python3 tests/aliases_cli.py target/debug/rproxy
           python3 tests/provider_setup.py target/debug/rproxy --network
+
+      - name: Install OMP, OpenCode, and Pi
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          if ! command -v rg >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ripgrep
+          fi
+          harness_dir="$RUNNER_TEMP/rproxy-harnesses"
+          mkdir -p "$harness_dir/bin"
+          cd "$harness_dir"
+          curl --fail --silent --show-error --location --retry 3 --output omp \
+            https://build.stencil.so/d/omp/20261214-071403-5ab17fa/omp-linux-x64
+          curl --fail --silent --show-error --location --retry 3 --output opencode.tar.gz \
+            https://opencode.ai/files/bin/2.5.1/opencode-linux-x64-baseline.tar.gz
+          sha256sum --check <<'CHECKSUMS'
+          ce184ced5af38482d20be7ae5dabe8080ef175e30c1befe7cd6667887bd255a3  omp
+          44fb9fb3de611c98ea42a1f5b5fc016952044f69afafd392b86f867b64291def  opencode.tar.gz
+          CHECKSUMS
+          install -m 755 omp bin/omp
+          tar -xzf opencode.tar.gz --directory bin opencode
+          npm install --prefix "$harness_dir" --ignore-scripts --no-audit --no-fund \
+            @earendil-works/pi-coding-agent@1.10.0
+          printf '%s\n' "$harness_dir/bin" "$harness_dir/node_modules/.bin" >> "$GITHUB_PATH"
+
+      - name: OMP, OpenCode, and Pi gateway tests
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          version_home=$(mktemp -d "$RUNNER_TEMP/rproxy-harness-versions.XXXXXX")
+          env HOME="$version_home" omp --version | grep -Fx 'omp/19.6.1'
+          env HOME="$version_home" OPENCODE_DISABLE_MODELS_FETCH=true opencode --version | grep -Fx 'opencode v2.5.1'
+          env HOME="$version_home" PI_OFFLINE=1 pi --version | grep -Fx '1.10.0'
+          python3 tests/plugin_gateway.py target/debug/rproxy
+          python3 tests/plugin_session_lifecycle.py target/debug/rproxy
+          python3 tests/pi_plugin.py target/debug/rproxy --pi "$(command -v pi)"
+          python3 tests/codex_profile.py target/debug/rproxy
+
+      - name: Codex profile and gateway tests
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          harness_dir="$RUNNER_TEMP/rproxy-harnesses"
+          npm install --prefix "$harness_dir" --ignore-scripts --no-audit --no-fund \
+            @openai/codex@0.178.0-alpha.5
+          codex="$harness_dir/node_modules/.bin/codex"
+          version_home=$(mktemp -d "$RUNNER_TEMP/rproxy-codex-version.XXXXXX")
+          env HOME="$version_home" "$codex" --version | grep -Fx 'codex-cli 0.178.0-alpha.5'
+          python3 tests/codex_profile.py target/debug/rproxy --codex "$codex"

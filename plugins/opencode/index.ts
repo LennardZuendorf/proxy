@@ -103,13 +103,15 @@ export default Plugin.define({
         }
         headers.set("x-opencode-session", sessionID);
         if (!headers.has("session-id")) headers.set("session-id", sessionID);
-        const session = await ctx.session.get({ sessionID }).catch(() => undefined);
-        if (session?.parentID) {
+        const session = await ctx.session.get({ sessionID }).catch(() => {
+          throw new Error("OpenCode could not read this session. Retry the request.");
+        });
+        if (session.parentID) {
           // A child keeps its own legacy Go identity without opening a primary binding.
           headers.set("session-id", sessionID);
           return;
         }
-        const lifecycle = session?.fork ? "fork" : session && firstPrompts.has(sessionID) ? "new" : "resume";
+        const lifecycle = session.fork ? "fork" : firstPrompts.has(sessionID) ? "new" : "resume";
         const metadata = await sessionHeaders(gateway, "opencode", sessionID, model.id, protocol, lifecycle);
         for (const [key, value] of Object.entries(metadata)) headers.set(key, value);
       }, { providerID: id }),

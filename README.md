@@ -146,7 +146,7 @@ rproxy route sessions --json
 
 OMP, OpenCode, and Pi discover named routes and mapped legacy aliases through `rproxy aliases --catalog`. This offline command lists supported transports for each selectable model. A named route takes priority when it shares an ID with a legacy alias. Existing consumers can continue to use `rproxy aliases --json`. Claude Code's picker uses legacy Messages aliases.
 
-OMP 19.6.1 and OpenCode 2.5.1 use smart routing automatically for primary requests on named routes. A fresh session can start a binding. Tool calls and resumed sessions continue on the bound target. Copied forks carry their own coding identity, and auxiliary calls leave the primary binding alone. A bound session keeps its model alias and API protocol. Start a new session to use a different model alias or protocol. Trying to switch within a bound session returns HTTP 409. If a resumed smart session has lost its binding, start a new session. Older gateways still accept coding identity. A transient binding lookup failure can reject a resumed turn with HTTP 409, including on an unmanaged route. When the lookup again identifies the route as unmanaged, the same session can continue with identity alone. Pi sends identity for its matching primary session.
+OMP 19.6.1 and OpenCode 2.5.1 use smart routing automatically for primary requests on named routes. A fresh session can start a binding. Tool calls and resumed sessions continue on the bound target. Copied forks carry their own coding identity, and auxiliary calls leave the primary binding alone. A bound session keeps its model alias and API protocol. Start a new session to use a different model alias or protocol. Trying to switch within a bound session returns HTTP 409. After a first turn fails upstream, retrying in the same session keeps its provisional target. If a resumed smart session has lost its binding, start a new session. Older gateways still accept coding identity. A transient binding lookup failure can reject a resumed turn with HTTP 409, including on an unmanaged route. When the lookup again identifies the route as unmanaged, the same session can continue with identity alone. If OpenCode cannot read the local session, it reports an error and asks you to retry that turn. Pi sends identity for its matching primary session.
 
 A hosted target becomes eligible after its first successful background catalog refresh. After startup, restart, or adding a connection, a named route with no eligible target can return HTTP 503. A resumed bound session can receive HTTP 409 during that window.
 
@@ -226,12 +226,13 @@ python3 tests/aliases_cli.py target/debug/rproxy
 python3 tests/provider_setup.py target/debug/rproxy --network
 ```
 
-The optional host smoke tests use temporary homes and loopback fixtures. Named route discovery and tool round trips were verified with OMP 19.6.1, OpenCode 2.5.1, and Pi 1.10.0. The Codex wire fixture uses macOS sandboxing.
+The host smoke tests use temporary homes and loopback fixtures. Named route discovery and tool round trips were verified with OMP 19.6.1, OpenCode 2.5.1, and Pi 1.10.0. The Codex wire fixture uses macOS sandboxing.
 
 ```sh
 python3 tests/client_plugins.py target/debug/rproxy --installation native
 python3 tests/client_plugins.py target/debug/rproxy --installation rproxy
 python3 tests/plugin_gateway.py target/debug/rproxy
+python3 tests/plugin_session_lifecycle.py target/debug/rproxy
 python3 tests/pi_plugin.py target/debug/rproxy --pi "$(command -v pi)"
 python3 tests/codex_profile.py target/debug/rproxy --codex "$(command -v codex)"
 ```

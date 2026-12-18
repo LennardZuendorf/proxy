@@ -28,13 +28,15 @@ BOUND = "x-rproxy-session-bound"
 
 class FlakyUpstream(Upstream):
     def do_POST(self):
-        if self.server.fail_once:
-            self.server.fail_once = False
-            self.rfile.read(int(self.headers["Content-Length"]))
-            data = b'{"error":{"message":"fixture transient limit"}}'
-            self.send_response(429)
+        if status := self.server.fail_once:
+            self.server.fail_once = None
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            self.server.failed_calls.append((self.path, body["model"]))
+            data = b'{"error":{"message":"fixture upstream rejection"}}'
+            self.send_response(status)
             self.send_header("Content-Type", "application/json")
-            self.send_header("Retry-After", "0")
+            if status == 429:
+                self.send_header("Retry-After", "0")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -192,6 +194,45 @@ def opencode_generate(sandbox, env, cwd, session):
             host.wait(timeout=5)
 
 
+def check_opencode_host_lookup(sandbox, env, work, config, opencode_plugin, args, alias, session, wire):
+    failing_plugin = config.parent / "opencode-session-failure"
+    failing_plugin.mkdir()
+    (failing_plugin / "package.json").write_text(json.dumps({
+        "name": "rproxy-opencode-session-failure", "type": "module",
+        "exports": {"./server": "./index.ts"},
+    }))
+    (failing_plugin / "index.ts").write_text(
+        f"import plugin from {json.dumps(str(opencode_plugin / 'index.ts'))};\n"
+        "export default { ...plugin, setup: (ctx) => plugin.setup({\n"
+        "  ...ctx, session: { ...ctx.session, get: async () => {\n"
+        "    throw new Error('fixture host lookup failure');\n"
+        "  } },\n"
+        "}) };\n"
+    )
+    config.write_text(json.dumps({"plugins": [str(failing_plugin)]}))
+    before = len(wire.calls)
+    try:
+        failed = subprocess.run(
+            [*sandbox, *args, "host lookup outage"], cwd=work, env=env,
+            capture_output=True, text=True, timeout=70,
+        )
+        assert "OpenCode could not read this session" in failed.stdout + failed.stderr, (
+            failed.returncode, failed.stdout, failed.stderr,
+        )
+        assert len(wire.calls) == before, wire.calls[before:]
+    finally:
+        config.write_text(json.dumps({"plugins": [str(opencode_plugin)]}))
+    recovered = subprocess.run(
+        [*sandbox, *args, "host lookup recovered"], cwd=work, env=env,
+        capture_output=True, text=True, timeout=70,
+    )
+    assert recovered.returncode == 0 and ANSWER in recovered.stdout, (recovered.stdout, recovered.stderr)
+    calls = primary(wire.calls[before:], alias, "opencode")
+    assert states(calls) == [("continue", 200, "1")], states(calls)
+    assert calls[0]["headers"][SESSION] == session
+    print("OpenCode host lookup failure blocks inference and the bound session recovers", flush=True)
+
+
 def run(binary):
     with ExitStack() as stack:
         home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="rproxy-plugin-life-")))
@@ -204,7 +245,8 @@ def run(binary):
         omp_config.write_text("compaction:\n  keepRecentTokens: 25\n")
         upstream.marker = work / "marker.txt"
         upstream.marker.write_text(MARKER)
-        upstream.fail_once = False
+        upstream.fail_once = None
+        upstream.failed_calls = []
         with socket.socket() as reservation:
             reservation.bind(("127.0.0.1", 0))
             wire.router_port = reservation.getsockname()[1]
@@ -242,19 +284,21 @@ def run(binary):
                 "default-messages": {"preferred": [cloud]},
             },
         }))
-        (work / "opencode.json").write_text(json.dumps({"plugins": [str(ROOT / "plugins/opencode")]}))
+        opencode_config = work / "opencode.json"
+        opencode_plugin = ROOT / "plugins/opencode"
+        opencode_config.write_text(json.dumps({"plugins": [str(opencode_plugin)]}))
         sandbox = []
         if sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file():
             sandbox = ["/usr/bin/sandbox-exec", "-p",
                        '(version 1)(allow default)(deny network-outbound)'
                        '(allow network-outbound (remote ip "localhost:*"))']
 
-        def host_run(*args, expected_error=False):
+        def host_run(*args, expected_error=None):
             result = subprocess.run([*sandbox, *args], cwd=work, env=env, capture_output=True,
                                     text=True, timeout=70)
             if expected_error:
                 output = result.stdout + result.stderr
-                assert "Session route is unavailable" in output, (args, output)
+                assert expected_error in output, (args, output)
                 return output
             assert result.returncode == 0, (args, result.stdout, result.stderr)
             return result.stdout
@@ -280,7 +324,7 @@ def run(binary):
                             run_args = ("opencode", "run", "--standalone", "--model", "rproxy/" + alias,
                                         "--title", "fixture", "--auto", "--format", "json")
                         retry = host == "opencode" and protocol == "messages"
-                        upstream.fail_once = retry
+                        upstream.fail_once = 429 if retry else None
                         first = host_run(*run_args, PROMPT)
                         assert ANSWER in first, first
                         if host == "opencode":
@@ -323,6 +367,35 @@ def run(binary):
                             assert all(call["headers"][SESSION] == fork_id for call in fork_calls), fork_calls
                             assert all(state is None and marker is None for state, _, marker in states(fork_calls)), states(fork_calls)
                         print(f"{host} {protocol} start, tool continuation, resume and lifecycle controls passed", flush=True)
+                        if host == "opencode" and protocol == "responses":
+                            check_opencode_host_lookup(
+                                sandbox, env, work, opencode_config, opencode_plugin,
+                                resume_args, alias, session, wire,
+                            )
+
+                retry_args = ("opencode", "run", "--standalone", "--model", "rproxy/smart-responses",
+                              "--title", "fixture", "--auto", "--format", "json")
+                before = len(wire.calls)
+                upstream_before = len(upstream.calls)
+                failed_before = len(upstream.failed_calls)
+                upstream.fail_once = 400
+                host_run(*retry_args, "rejected first turn", expected_error="Upstream rejected the request")
+                calls = primary(wire.calls[before:], "smart-responses", "opencode")
+                assert states(calls) == [("new", 400, None)], states(calls)
+                failed_session = calls[0]["headers"][SESSION]
+                assert len(upstream.calls) == upstream_before
+                assert upstream.failed_calls[failed_before:] == [("/v1/responses", "cloud-fixture")]
+
+                before = len(wire.calls)
+                recovered = host_run(*retry_args, "--session", failed_session, "continue after rejection")
+                assert ANSWER in recovered, recovered
+                resumed = primary(wire.calls[before:], "smart-responses", "opencode")
+                assert resumed and all(state == ("continue", 200, "1") for state in states(resumed)), states(resumed)
+                assert all(call["headers"][SESSION] == failed_session for call in resumed)
+                assert [(path, body["model"]) for path, body, _ in upstream.calls[upstream_before:]] == [
+                    ("/v1/responses", "cloud-fixture"),
+                ] * len(resumed)
+                print("OpenCode resumes the same target after a rejected first turn", flush=True)
 
                 start = len(wire.calls)
                 default_args = ("opencode", "run", "--standalone", "--model", "rproxy/default-messages",
@@ -338,7 +411,7 @@ def run(binary):
                 upstream_before = len(upstream.calls)
                 wire.lookup_status = 503
                 try:
-                    host_run(*default_args, "--session", default_session, "lookup outage", expected_error=True)
+                    host_run(*default_args, "--session", default_session, "lookup outage", expected_error="Session route is unavailable")
                 finally:
                     wire.lookup_status = None
                 calls = primary(wire.calls[before:], "default-messages", "opencode")
@@ -357,7 +430,7 @@ def run(binary):
                 settings.write_text(json.dumps(config))
                 before = len(wire.calls)
                 upstream_before = len(upstream.calls)
-                host_run(*default_args, "--session", default_session, "resume without binding", expected_error=True)
+                host_run(*default_args, "--session", default_session, "resume without binding", expected_error="Session route is unavailable")
                 calls = primary(wire.calls[before:], "default-messages", "opencode")
                 assert states(calls) == [("continue", 409, None)], states(calls)
                 assert len(upstream.calls) == upstream_before
