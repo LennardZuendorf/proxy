@@ -5,10 +5,12 @@ use crate::{
     settings::{Connection, ConnectionProvider, Settings},
 };
 use rig_core::providers::openai::OpenAIConfig;
+use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet, hash_map::RandomState},
-    hash::{BuildHasher, Hash, Hasher},
-    sync::{Arc, Mutex, OnceLock, RwLock},
+    collections::{HashMap, HashSet},
+    fmt::Write,
+    hash::{Hash, Hasher},
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant, SystemTime},
 };
 use tokio::{sync::Semaphore, task::JoinSet};
@@ -86,17 +88,24 @@ impl HostedSpec {
             .and_then(|name| std::env::var(name).ok())
             .filter(|value| !value.is_empty())
             .ok_or("credential_unavailable")?;
-        static HASHER: OnceLock<RandomState> = OnceLock::new();
+        let provider_name = format!("{provider:?}");
+        // Environment-derived fields cannot contain NUL. The version and
+        // field delimiters make this identity stable across daemon restarts.
+        let mut digest = Sha256::new();
+        digest.update(b"rproxy-hosted-credential-v1\0");
+        digest.update(provider_name.as_bytes());
+        digest.update([0]);
+        let endpoint = fixture.as_deref().unwrap_or("").trim_end_matches('/');
+        digest.update(endpoint.as_bytes());
+        digest.update([0]);
+        digest.update(credential.as_bytes());
+        let mut identity = String::from("hosted-v1-");
+        for byte in digest.finalize() {
+            write!(identity, "{byte:02x}").expect("writing to a String cannot fail");
+        }
         let account = QuotaAccountKey {
-            provider: format!("{provider:?}"),
-            account: format!(
-                "{:016x}",
-                HASHER.get_or_init(Default::default).hash_one((
-                    format!("{provider:?}"),
-                    &fixture,
-                    &credential
-                ))
-            ),
+            provider: provider_name,
+            account: identity,
             workspace: None,
         };
         Ok(Self {

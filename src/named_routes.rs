@@ -180,7 +180,7 @@ fn prepare_target(
         ConnectionProvider::Ollama | ConnectionProvider::OpencodeGo => {
             let paid = connection.allow_paid && route.allow_paid;
             let context = proxy.providers.hosted(connection, paid)?;
-            let identity = format!("{}:{}", context.account.account, context.generation);
+            let identity = context.account.account.clone();
             let bound = requirements.binding.is_some_and(|target| {
                 target.connection == spec.connection
                     && target.account == identity
@@ -595,7 +595,7 @@ pub async fn inference(
     if requested_metadata
         .as_ref()
         .is_some_and(|(_, continuation)| *continuation)
-        && existing.as_ref().is_none_or(|binding| !binding.committed)
+        && existing.is_none()
     {
         return error(
             StatusCode::CONFLICT,
@@ -781,7 +781,7 @@ pub async fn inference(
             "Session route is unavailable; start a new session.",
         );
     };
-    let Some(mut i) = items.iter().position(|x| {
+    let Some(i) = items.iter().position(|x| {
         let mut t = target(x, name, mode);
         t.protocol = binding.target.protocol.clone();
         t == binding.target
@@ -819,46 +819,41 @@ pub async fn inference(
                         Some((t, grants(&items[next])))
                     }
                 });
-                match replacement {
-                    Ok(binding) => {
-                        if let Some(next) = items.iter().position(|x| {
-                            let mut t = target(x, name, mode);
-                            t.protocol = binding.target.protocol.clone();
-                            t == binding.target
-                                && binding
-                                    .target
-                                    .protocol
-                                    .as_ref()
-                                    .is_none_or(|p| p == &protocol)
-                        }) {
-                            i = next;
-                            match send(proxy, &items[i], uri, headers, payload).await {
-                                Ok(response) if response.status().is_success() => {
-                                    if sessions.commit(&key, now()).is_ok() {
-                                        return bound(response);
-                                    }
-                                    return error(
-                                        StatusCode::INTERNAL_SERVER_ERROR,
-                                        "Could not save session route.",
-                                    );
-                                }
-                                Ok(response) => return response,
-                                Err(next_error) => {
-                                    if definitive(&next_error) {
-                                        let _ = sessions.release_failed_start(&key);
-                                    }
-                                    return upstream_error(next_error);
-                                }
+                if let Ok(binding) = replacement
+                    && let Some(next) = items.iter().position(|x| {
+                        let mut t = target(x, name, mode);
+                        t.protocol = binding.target.protocol.clone();
+                        t == binding.target
+                            && binding
+                                .target
+                                .protocol
+                                .as_ref()
+                                .is_none_or(|p| p == &protocol)
+                    })
+                {
+                    return match send(proxy, &items[next], uri, headers, payload).await {
+                        Ok(response) if response.status().is_success() => {
+                            if sessions.commit(&key, now()).is_ok() {
+                                bound(response)
+                            } else {
+                                error(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    "Could not save session route.",
+                                )
                             }
                         }
-                    }
-                    Err(_) => {
-                        let _ = sessions.release_failed_start(&key);
-                    }
+                        Ok(response) => response,
+                        Err(next_error) => {
+                            if definitive(&next_error) {
+                                let _ = sessions.release_failed_start_reservations(&key);
+                            }
+                            upstream_error(next_error)
+                        }
+                    };
                 }
             }
-            if created && definitive(&err) {
-                let _ = sessions.release_failed_start(&key);
+            if !binding.committed && definitive(&err) {
+                let _ = sessions.release_failed_start_reservations(&key);
             }
             upstream_error(err)
         }
