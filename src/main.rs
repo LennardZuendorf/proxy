@@ -8,6 +8,7 @@ mod meridian;
 mod named_routes;
 mod ollama_cloud;
 mod opencode_go;
+mod provider_runtime;
 mod provider_setup;
 mod quota;
 mod quota_identity;
@@ -53,6 +54,7 @@ struct Proxy {
     api_key: Option<HeaderValue>,
     sessions: Option<Arc<session_routes::SessionRoutes>>,
     quota: quota::QuotaCache,
+    providers: provider_runtime::ProviderRuntime,
 }
 
 impl Proxy {
@@ -185,17 +187,22 @@ async fn run(
     let proxy = Proxy {
         sessions,
         quota: quota::QuotaCache::default(),
+        providers: provider_runtime::ProviderRuntime::default(),
         ensure_meridian,
         client,
         meridian,
         api_key,
         meridian_verified: Arc::new(AtomicBool::new(verified)),
     };
+    let mut provider_tasks = tokio::task::JoinSet::new();
+    let provider_proxy = proxy.clone();
+    provider_tasks.spawn(async move { provider_proxy.providers.run(&provider_proxy).await });
     let app = Router::new()
         .route("/v1/messages", post(routing::inference))
         .route("/v1/responses", post(routing::inference))
         .route("/v1/models", get(routing::models))
         .route("/internal/routes/explain", get(named_routes::explain))
+        .route("/internal/routes/binding", get(named_routes::binding))
         .route("/internal/routes/sessions", get(named_routes::sessions))
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
         .with_state(proxy.clone());

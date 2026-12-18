@@ -33,6 +33,8 @@ pub struct Target {
     pub effort: String,
     pub mode: String,
     pub alias: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
 }
 impl Target {
     pub fn new(
@@ -50,6 +52,7 @@ impl Target {
             effort: effort.into(),
             mode: mode.into(),
             alias: alias.into(),
+            protocol: None,
         }
     }
 }
@@ -201,19 +204,22 @@ impl SessionRoutes {
     fn retained(state: &State, key: &SessionKey, binding: &Binding, now: u64) -> bool {
         state.active.contains(key) || now.saturating_sub(binding.last_activity) < RETENTION
     }
-    /// Release a definitively rejected provisional attempt when no retry is available.
-    pub fn release_failed_start(&self, key: &SessionKey) -> Result<(), RouteError> {
+    /// Release the quota reservation after a definitive rejection. Keep the
+    /// provisional target so the client can recover on the same route.
+    pub fn release_failed_start_reservations(&self, key: &SessionKey) -> Result<(), RouteError> {
         let mut state = self.state.lock().unwrap();
         let mut next = state.clone();
-        let pos = next
+        let binding = &mut next
             .entries
-            .iter()
-            .position(|(k, _)| k == key)
-            .ok_or(RouteError::Recovery)?;
-        if next.entries[pos].1.committed {
+            .iter_mut()
+            .find(|(k, _)| k == key)
+            .ok_or(RouteError::Recovery)?
+            .1;
+        if binding.committed {
             return Err(RouteError::ChangedRoute);
         }
-        next.entries.remove(pos);
+        binding.reservations.clear();
+        binding.lease_until = 0;
         self.save(&next)?;
         *state = next;
         Ok(())
@@ -427,8 +433,15 @@ mod tests {
             })
             .unwrap();
         assert_eq!(routes.get(&key).unwrap().target, t("h"));
-        routes.release_failed_start(&key).unwrap();
-        assert!(routes.get(&key).is_none());
+        routes.release_failed_start_reservations(&key).unwrap();
+        assert!(routes.preview(2, |counts| counts.is_empty()));
+        let pending = SessionRoutes::open(dir.path().join("routes"))
+            .unwrap()
+            .get(&key)
+            .unwrap();
+        assert_eq!(pending.target, t("h"));
+        assert!(!pending.committed);
+        assert!(pending.reservations.is_empty());
         let failed = SessionRoutes::open(dir.path().join("missing/routes")).unwrap();
         assert!(matches!(
             failed.begin_or_resume(&key, "alias", "mode", false, 1, |_, _| Some((

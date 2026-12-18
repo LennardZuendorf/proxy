@@ -28,6 +28,7 @@ rig-reqwest = { version = "=0.47.2", default-features = false, features = ["rust
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
+sha2 = "0.11"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "process", "time", "io-util", "sync"] }
 
 [target.'cfg(unix)'.dependencies]
