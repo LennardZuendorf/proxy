@@ -1,5 +1,6 @@
 use std::error::Error;
 
+use serde::Serialize;
 use serde_json::json;
 
 use crate::settings::{self, Alias, DEFAULT_ALIASES, Settings, Snapshot, Target, TargetEdit};
@@ -24,12 +25,55 @@ fn display(target: &Option<Target>) -> String {
         .unwrap_or_else(|| "—".into())
 }
 
-fn row(name: &str, alias: &Alias) -> serde_json::Value {
-    let label = DEFAULT_ALIASES
+fn alias_label(name: &str) -> &str {
+    DEFAULT_ALIASES
         .iter()
         .find(|(id, _)| *id == name)
-        .map_or(name, |(_, label)| *label);
-    json!({"id":name, "label":label, "status":if alias.primary.is_some() { "mapped" } else { "unmapped" }, "primary":alias.primary, "fallback":alias.fallback, "transport":alias.transport()})
+        .map_or(name, |(_, label)| *label)
+}
+
+fn row(name: &str, alias: &Alias) -> serde_json::Value {
+    json!({"id":name, "label":alias_label(name), "status":if alias.primary.is_some() { "mapped" } else { "unmapped" }, "primary":alias.primary, "fallback":alias.fallback, "transport":alias.transport()})
+}
+
+#[derive(Serialize)]
+pub(crate) struct CatalogModel<'a> {
+    pub id: &'a str,
+    label: &'a str,
+    capabilities: CatalogCapabilities,
+}
+
+#[derive(Serialize)]
+struct CatalogCapabilities {
+    transports: [&'static str; 1],
+}
+
+impl CatalogModel<'_> {
+    pub(crate) fn transport(&self) -> &'static str {
+        self.capabilities.transports[0]
+    }
+}
+
+pub(crate) fn catalog(settings: &Settings) -> impl Iterator<Item = CatalogModel<'_>> {
+    crate::routing::alias_names(settings).into_iter().map(|id| {
+        let label = if settings.routes.contains_key(id) {
+            id
+        } else {
+            alias_label(id)
+        };
+        let transport = if crate::routing::messages_alias(settings, id) {
+            "anthropic-messages"
+        } else {
+            "openai-responses"
+        };
+        CatalogModel {
+            id,
+            label,
+            capabilities: CatalogCapabilities {
+                transports: [transport],
+            },
+        }
+    })
 }
 
 pub fn run(command: &str, args: &[String]) -> Result<()> {
@@ -40,6 +84,17 @@ pub fn run(command: &str, args: &[String]) -> Result<()> {
             let addr = crate::address("PROXY_ADDR", "127.0.0.1:8788")?;
             let rows: Vec<_> = snapshot.settings.aliases.iter().filter(|(name, _)| !snapshot.settings.routes.contains_key(*name)).map(|(name, alias)| row(name, alias)).collect();
             println!("{}", serde_json::to_string(&json!({"schema_version":1,"gateway":format!("http://{addr}"),"aliases":rows}))?);
+            Ok(())
+        }
+        ("aliases", [flag]) if flag == "--catalog" => {
+            let addr = crate::address("PROXY_ADDR", "127.0.0.1:8788")?;
+            let models = catalog(&snapshot.settings).collect::<Vec<_>>();
+            let value = json!({
+                "schema_version": 1,
+                "gateway": format!("http://{addr}"),
+                "models": models,
+            });
+            println!("{}", serde_json::to_string(&value)?);
             Ok(())
         }
         ("aliases", [action]) if action == "defaults" => defaults(snapshot, false),
@@ -66,7 +121,7 @@ pub fn run(command: &str, args: &[String]) -> Result<()> {
             if !dry_run { snapshot.save()?; println!("Saved {name}."); }
             Ok(())
         }
-        _ => Err("Usage: rproxy aliases [--json | defaults [--dry-run]] | alias set ALIAS [--primary PROVIDER/MODEL] [--fallback PROVIDER/MODEL | --no-fallback] [--dry-run]".into()),
+        _ => Err("Usage: rproxy aliases [--json | --catalog | defaults [--dry-run]] | alias set ALIAS [--primary PROVIDER/MODEL] [--fallback PROVIDER/MODEL | --no-fallback] [--dry-run]".into()),
     }
 }
 

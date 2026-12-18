@@ -1,4 +1,6 @@
-//! Install the bundled client packages into the user's data directory.
+//! Install client plugins and profiles.
+mod codex;
+
 use crate::{connect::Client, provider_setup, settings};
 use jsonc_parser::{
     ParseOptions,
@@ -17,6 +19,7 @@ use std::{
 use yaml_edit::{YamlFile, YamlNode};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+pub(crate) const USAGE: &str = "Usage: rproxy install [omp|opencode|pi|codex] [--dry-run]";
 const ASSETS: &[(&str, &[u8])] = &[
     (
         "omp/package.json",
@@ -24,6 +27,10 @@ const ASSETS: &[(&str, &[u8])] = &[
     ),
     ("omp/index.ts", include_bytes!("../plugins/omp/index.ts")),
     ("omp/feed.ts", include_bytes!("../plugins/omp/feed.ts")),
+    (
+        "omp/session.ts",
+        include_bytes!("../plugins/omp/session.ts"),
+    ),
     (
         "omp/skills/rproxy/SKILL.md",
         include_bytes!("../plugins/omp/skills/rproxy/SKILL.md"),
@@ -36,7 +43,13 @@ const ASSETS: &[(&str, &[u8])] = &[
         "opencode/index.ts",
         include_bytes!("../plugins/opencode/index.ts"),
     ),
+    (
+        "pi/package.json",
+        include_bytes!("../plugins/pi/package.json"),
+    ),
+    ("pi/index.ts", include_bytes!("../plugins/pi/index.ts")),
 ];
+const EXECUTABLE_MANIFESTS: &[&str] = &["omp/rproxy-install.json", "pi/rproxy-install.json"];
 const MARKER: &str = "rproxy managed client packages v1\n";
 fn data_dir() -> Result<PathBuf> {
     let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is unset")?);
@@ -78,6 +91,7 @@ fn check_owned_tree(root: &Path, path: &Path) -> Result<()> {
         "omp/package.json",
         "omp/index.ts",
         "omp/feed.ts",
+        "omp/session.ts",
         "omp/rproxy-install.json",
         "omp/skills",
         "omp/skills/rproxy",
@@ -85,6 +99,10 @@ fn check_owned_tree(root: &Path, path: &Path) -> Result<()> {
         "opencode",
         "opencode/package.json",
         "opencode/index.ts",
+        "pi",
+        "pi/package.json",
+        "pi/index.ts",
+        "pi/rproxy-install.json",
     ];
     if !allowed.iter().any(|name| relative == Path::new(name)) {
         return Err(format!("Unowned file in managed packages: {}", path.display()).into());
@@ -258,18 +276,19 @@ fn stage(root: &Path, exe: &Path) -> Result<()> {
         fs::create_dir_all(path.parent().unwrap())?;
         fs::write(path, bytes)?;
     }
-    fs::write(
-        temp.path().join("omp/rproxy-install.json"),
-        serde_json::to_vec(&json!({"rproxyExecutable":exe}))?,
-    )?;
+    let executable_manifest = serde_json::to_vec(&json!({"rproxyExecutable":exe}))?;
+    for name in EXECUTABLE_MANIFESTS {
+        fs::write(temp.path().join(name), &executable_manifest)?;
+    }
     fs::write(temp.path().join(".rproxy-managed"), MARKER)?;
     if let Some((expected_identity, expected_contents)) = initial_identity {
         // Avoid publishing a partial update if this generation is already current.
         let identical = ASSETS
             .iter()
             .all(|(name, bytes)| fs::read(dest.join(name)).is_ok_and(|v| v == *bytes))
-            && fs::read(dest.join("omp/rproxy-install.json"))
-                .is_ok_and(|v| v == serde_json::to_vec(&json!({"rproxyExecutable":exe})).unwrap());
+            && EXECUTABLE_MANIFESTS
+                .iter()
+                .all(|name| fs::read(dest.join(name)).is_ok_and(|v| v == executable_manifest));
         if identical {
             return Ok(());
         }
@@ -720,6 +739,232 @@ fn opencode_config(path: PathBuf, package: &Path, exe: &Path) -> Result<Config> 
         after: root.to_string(),
     })
 }
+fn writable_config_path(path: PathBuf) -> Result<PathBuf> {
+    match fs::symlink_metadata(&path) {
+        Ok(_) => Ok(fs::canonicalize(&path)?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(path),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn pi_path(base: &Path, home: &Path, path: &Path) -> PathBuf {
+    if let Ok(relative) = path.strip_prefix("~") {
+        home.join(relative)
+    } else {
+        base.join(path)
+    }
+}
+
+fn is_pi_package(path: &Path) -> bool {
+    fs::read(path.join("package.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .is_some_and(|manifest| manifest["name"] == "rproxy-pi")
+}
+
+fn is_pi_registration(path: &Path) -> bool {
+    if path.is_file() {
+        path.file_name().is_some_and(|name| name == "index.ts")
+            && path.parent().is_some_and(is_pi_package)
+    } else {
+        is_pi_package(path)
+    }
+}
+
+fn pi_registration(text: &str, config: &Path, home: &Path, package: &Path) -> Result<bool> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if text.is_empty() {
+        return Ok(false);
+    }
+    let doc: Value = serde_json::from_str(text)
+        .map_err(|_| format!("Invalid Pi config {}", config.display()))?;
+    if !doc.is_object() {
+        return Err(format!("Expected object in Pi config {}", config.display()).into());
+    }
+    let base = config.parent().ok_or("Missing Pi config directory")?;
+    if doc
+        .get("extensions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .any(|source| {
+            fs::canonicalize(pi_path(base, home, Path::new(source)))
+                .is_ok_and(|path| is_pi_registration(&path))
+        })
+    {
+        return Err(format!(
+            "Conflicting rproxy Pi extension in {}; remove the alternate registration and retry",
+            config.display()
+        )
+        .into());
+    }
+    let Some(entries) = doc.get("packages") else {
+        return Ok(false);
+    };
+    let entries = entries
+        .as_array()
+        .ok_or_else(|| format!("Expected packages array in {}", config.display()))?;
+    let managed = fs::canonicalize(package).ok();
+    let mut found = false;
+    for entry in entries {
+        let source = entry
+            .as_str()
+            .or_else(|| entry.get("source").and_then(Value::as_str))
+            .ok_or_else(|| format!("Invalid package source in {}", config.display()))?
+            .trim();
+        let local = pi_path(base, home, Path::new(source));
+        let canonical = fs::canonicalize(&local).ok();
+        if local == package
+            || canonical
+                .as_ref()
+                .zip(managed.as_ref())
+                .is_some_and(|(a, b)| a == b)
+        {
+            if found {
+                return Err(format!("Duplicate rproxy Pi package in {}", config.display()).into());
+            }
+            found = true;
+        } else if source
+            .strip_prefix("npm:")
+            .is_some_and(|spec| spec == "rproxy-pi" || spec.starts_with("rproxy-pi@"))
+            || canonical.as_deref().is_some_and(is_pi_registration)
+        {
+            return Err(format!(
+                "Conflicting rproxy Pi package in {}; remove the alternate registration and retry",
+                config.display()
+            )
+            .into());
+        }
+    }
+    Ok(found)
+}
+
+fn check_pi_auto_extensions(dir: &Path) -> Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') || name == "node_modules" {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(resolved) = fs::canonicalize(&path) else {
+            continue;
+        };
+        let discoverable = resolved.is_dir()
+            || (resolved.is_file() && (name.ends_with(".ts") || name.ends_with(".js")));
+        if discoverable && is_pi_registration(&resolved) {
+            return Err(format!(
+                "Conflicting auto-discovered rproxy Pi extension at {}; remove it and retry",
+                path.display()
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+fn pi_config(package: &Path) -> Result<Config> {
+    let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is unset")?);
+    let cwd = env::current_dir()?;
+    let agent = env::var_os("PI_CODING_AGENT_DIR")
+        .filter(|value| !value.is_empty())
+        .map(|path| pi_path(&cwd, &home, Path::new(&path)))
+        .unwrap_or_else(|| home.join(".pi/agent"));
+    check_pi_auto_extensions(&agent.join("extensions"))?;
+    check_pi_auto_extensions(&cwd.join(".pi/extensions"))?;
+    let models = agent.join("models.json");
+    if let Some(text) = read(&models)?.filter(|content| !content.is_empty()) {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        let options = ParseOptions {
+            allow_trailing_commas: false,
+            ..Default::default()
+        };
+        let doc: Value = jsonc_parser::parse_to_serde_value(text, &options)
+            .map_err(|_| format!("Invalid Pi config {}", models.display()))?;
+        if doc.pointer("/providers/rproxy").is_some() {
+            return Err(format!(
+                "Static providers.rproxy in {} overlaps the Pi plugin",
+                models.display()
+            )
+            .into());
+        }
+    }
+
+    let project = cwd.join(".pi/settings.json");
+    if let Some(text) = read(&project)? {
+        pi_registration(&text, &project, &home, package)?;
+    }
+    let path = agent.join("settings.json");
+    println!("  Pi packages: {}", path.display());
+    let before = read(&path)?;
+    let text = before.as_deref().unwrap_or("");
+    let registered = pi_registration(text, &path, &home, package)?;
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let bom = &text[..text.len() - body.len()];
+    let root = CstRootNode::parse(
+        if body.is_empty() { "{}\n" } else { body },
+        &Default::default(),
+    )
+    .map_err(|_| format!("Invalid Pi config {}", path.display()))?;
+    let obj = root
+        .object_value()
+        .ok_or("Expected Pi configuration object")?;
+    unique_json(&obj)?;
+    if !registered {
+        let packages = obj
+            .array_value_or_create("packages")
+            .ok_or("Expected Pi packages array")?;
+        packages.append(CstInputValue::String(
+            package
+                .to_str()
+                .ok_or("Pi package path must be valid UTF-8")?
+                .to_owned(),
+        ));
+    }
+    Ok(Config {
+        path,
+        after: format!("{bom}{root}"),
+        before,
+    })
+}
+
+struct PiSettingsLock(PathBuf);
+
+impl Drop for PiSettingsLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
+fn lock_pi_config(config: &Config) -> Result<PiSettingsLock> {
+    fs::create_dir_all(config.path.parent().ok_or("Missing Pi config directory")?)?;
+    let lock = config.path.with_file_name("settings.json.lock");
+    fs::create_dir(&lock).map_err(|error| {
+        let message = format!("Cannot lock Pi settings at {}: {error}", lock.display());
+        if error.kind() == io::ErrorKind::AlreadyExists {
+            format!(
+                "{message}. Close Pi and any rproxy installer before removing a stale lock directory."
+            )
+        } else {
+            message
+        }
+    })?;
+    let guard = PiSettingsLock(lock);
+    let path = writable_config_path(config.path.clone())?;
+    if read(&path)?.as_deref() != config.before.as_deref() {
+        return Err("Pi settings changed during installation; retry".into());
+    }
+    Ok(guard)
+}
+
 fn omp_link(package: &Path) -> Result<()> {
     let output = Command::new("omp")
         .args(["plugin", "list", "--json"])
@@ -766,15 +1011,17 @@ pub async fn run(client: Option<&str>, dry_run: bool) -> Result<()> {
     let selected = match client {
         Some("omp") => "omp",
         Some("opencode") => "opencode",
-        Some(_) => return Err("Usage: rproxy install [omp|opencode] [--dry-run]".into()),
+        Some("pi") => "pi",
+        Some("codex") => "codex",
+        Some(_) => return Err(USAGE.into()),
         None if dry_run => {
             println!(
-                "Preview: rproxy install [omp|opencode] stages client packages and registers the chosen client."
+                "Preview: rproxy install [omp|opencode|pi|codex] registers the chosen client plugin or profile."
             );
             return Ok(());
         }
         None if !io::stdin().is_terminal() || !io::stdout().is_terminal() => {
-            return Err("Pass a client: rproxy install omp or rproxy install opencode".into());
+            return Err("Pass a client: rproxy install omp, opencode, pi, or codex".into());
         }
         None => {
             println!("Installed clients:");
@@ -784,46 +1031,56 @@ pub async fn run(client: Option<&str>, dry_run: bool) -> Result<()> {
             if available("opencode") {
                 println!("  2. OpenCode");
             }
-            print!("Choose client [1/2], or Enter to cancel: ");
+            if available("pi") {
+                println!("  3. Pi");
+            }
+            if available("codex") {
+                println!("  4. Codex CLI");
+            }
+            print!("Choose a client number, or Enter to cancel: ");
             io::stdout().flush()?;
             let mut answer = String::new();
             io::stdin().read_line(&mut answer)?;
             match answer.trim() {
                 "1" if available("omp") => "omp",
                 "2" if available("opencode") => "opencode",
+                "3" if available("pi") => "pi",
+                "4" if available("codex") => "codex",
                 "" => return Ok(()),
                 _ => return Err("Unknown or unavailable client".into()),
             }
         }
     };
+    if selected == "codex" {
+        return codex::run(dry_run);
+    }
     let root = data_dir()?;
     let exe = env::current_exe()?.canonicalize()?;
     let package = root.join("plugins").join(selected);
-    let path = if selected == "omp" {
-        Client::Omp.path()?
-    } else {
-        Client::OpenCode.path()?
-    };
-    let path = match fs::symlink_metadata(&path) {
-        Ok(_) => fs::canonicalize(&path)?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => path,
-        Err(e) => return Err(e.into()),
-    };
     println!(
         "{}: stage packages at {}; register {}",
         if dry_run { "Preview" } else { "Install" },
         root.join("plugins").display(),
         selected
     );
-    let config = if selected == "opencode" {
-        check_opencode_layers(&path, &package)?;
-        Some(opencode_config(path, &package, &exe)?)
-    } else {
-        omp_config(path)?
+    let config = match selected {
+        "opencode" => {
+            let path = writable_config_path(Client::OpenCode.path()?)?;
+            check_opencode_layers(&path, &package)?;
+            Some(opencode_config(path, &package, &exe)?)
+        }
+        "pi" => Some(pi_config(&package)?),
+        _ => omp_config(writable_config_path(Client::Omp.path()?)?)?,
     };
     if dry_run {
         return Ok(());
     }
+    let pi_lock = match &config {
+        Some(config) if selected == "pi" && config.before.as_deref() != Some(&config.after) => {
+            Some(lock_pi_config(config)?)
+        }
+        _ => None,
+    };
     stage(&root, &exe)?;
     if selected == "omp" {
         omp_link(&package)?;
@@ -831,12 +1088,18 @@ pub async fn run(client: Option<&str>, dry_run: bool) -> Result<()> {
     if let Some(config) = config
         && config.before.as_deref() != Some(&config.after)
     {
+        let path = if selected == "pi" {
+            writable_config_path(config.path)?
+        } else {
+            config.path
+        };
         settings::replace_if_unchanged(
-            &config.path,
+            &path,
             config.before.as_deref().map(str::as_bytes),
             config.after.as_bytes(),
         )?;
     }
+    drop(pi_lock);
     println!("Registered {selected}. Restart the client to load the plugin.");
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         println!("Run rproxy provider connect to map providers.");
