@@ -1,7 +1,7 @@
 ---
 type: tech
 applies: src/**/*.rs
-updated: 2026-12-16
+updated: 2026-12-18
 code:
   - src/hosted.rs
   - src/named_routes.rs
