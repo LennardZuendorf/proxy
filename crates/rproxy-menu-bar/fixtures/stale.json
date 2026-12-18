@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "observed_at_ms": 1799999960000,
+  "service": { "state": "running" },
+  "recent_routes": [
+    { "alias": "genius", "provider": "meridian", "model": "example-large", "reason": "Primary route" }
+  ],
+  "quota": { "freshness": "stale", "observed_at_ms": 1799999940000 }
+}
