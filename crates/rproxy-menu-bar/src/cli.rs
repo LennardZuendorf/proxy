@@ -1,0 +1,130 @@
+use std::env;
+use std::ffi::OsStr;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt;
+use tokio::time::timeout;
+
+use crate::status::{Snapshot, StatusError, parse_status};
+
+const MAX_STATUS_BYTES: u64 = 256 * 1024;
+const STATUS_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    Start,
+    Stop,
+    Restart,
+}
+
+impl Action {
+    fn argument(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Stop => "stop",
+            Self::Restart => "restart",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReadError {
+    Launch,
+    Read,
+    Exit(Option<i32>),
+    TimedOut,
+    OutputTooLarge,
+    Status(StatusError),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProcessError {
+    Launch,
+    Wait,
+    Exit(Option<i32>),
+}
+
+#[derive(Clone)]
+pub struct Cli {
+    executable: PathBuf,
+}
+
+impl Cli {
+    pub fn resolve(path: Option<&OsStr>) -> Option<Self> {
+        Self::resolve_with_fallbacks(
+            path,
+            &[Path::new("/opt/homebrew/bin"), Path::new("/usr/local/bin")],
+        )
+    }
+
+    pub fn resolve_with_fallbacks(path: Option<&OsStr>, fallbacks: &[&Path]) -> Option<Self> {
+        path.into_iter()
+            .flat_map(env::split_paths)
+            .chain(fallbacks.iter().map(|directory| directory.to_path_buf()))
+            .filter(|directory| directory.is_absolute())
+            .map(|directory| directory.join("rproxy"))
+            .find(|candidate| {
+                fs::metadata(candidate).is_ok_and(|metadata| {
+                    metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+                })
+            })
+            .map(|executable| Self { executable })
+    }
+
+    pub fn executable(&self) -> &Path {
+        &self.executable
+    }
+
+    pub async fn read_status(&self) -> Result<Snapshot, ReadError> {
+        let mut child = tokio::process::Command::new(&self.executable)
+            .args(["status", "--json"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|_| ReadError::Launch)?;
+        let stdout = child.stdout.take().ok_or(ReadError::Read)?;
+        let mut output = Vec::new();
+        timeout(STATUS_TIMEOUT, async {
+            stdout
+                .take(MAX_STATUS_BYTES + 1)
+                .read_to_end(&mut output)
+                .await
+                .map_err(|_| ReadError::Read)?;
+            if output.len() as u64 > MAX_STATUS_BYTES {
+                return Err(ReadError::OutputTooLarge);
+            }
+            let exit = child.wait().await.map_err(|_| ReadError::Read)?;
+            if !exit.success() {
+                return Err(ReadError::Exit(exit.code()));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| ReadError::TimedOut)??;
+        parse_status(&output).map_err(ReadError::Status)
+    }
+
+    pub fn run_action(&self, action: Action) -> Result<(), ProcessError> {
+        let mut child = Command::new(&self.executable)
+            .arg(action.argument())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| ProcessError::Launch)?;
+        let exit = child.wait().map_err(|_| ProcessError::Wait)?;
+        if exit.success() {
+            Ok(())
+        } else {
+            Err(ProcessError::Exit(exit.code()))
+        }
+    }
+}
