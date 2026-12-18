@@ -213,21 +213,33 @@ python3 tests/client_plugins.py target/debug/rproxy --installation rproxy
 
 ## Release for Homebrew
 
+The full procedure, the workflow's guarantees and its failure modes are in
+[`docs/spec/tech-release.md`](docs/spec/tech-release.md). In short:
+
+1. open a PR that changes **only** `Cargo.toml` and `Cargo.lock`;
+2. merge it when both CI legs pass;
+3. tag the merged commit `v<version>` and push the tag.
+
+The Release workflow builds the four archives, publishes them with
+`SHA256SUMS`, installs the Linux arm64 archive with Homebrew as an end-to-end
+proof, then calls the tap's shared `notify.yml`, which sends a `release`
+dispatch and does not wait for the tap. The tap's reconciler renders
+`Formula/rproxy.rb` from the release tag, commits the matching sums fixture
+alongside it, and opens its own PR. Proxy never writes to the tap.
+
 Use the Release workflow's **Run workflow** option with a candidate ref to
-build and test the four archives without publishing. For a stable release, tag a
-reviewed commit on the public default branch with `v<version>` matching
-`Cargo.toml`. CI verifies the assets on GitHub Releases, then the `notify` job
-calls the tap's shared `notify.yml`, which sends a `release` dispatch to
-`LennardZuendorf/homebrew-tap` and does not wait for the tap. The tap's
-reconciler renders the formula with `packaging/homebrew/render`, opens the PR and
-auto-merges it; Proxy no longer opens tap PRs. See "How releases arrive" in the
-tap README.
+build and test the four archives without publishing.
 
 `HOMEBREW_TAP_TOKEN` is a fine-grained PAT on `LennardZuendorf/homebrew-tap`
 only, with Contents read/write and Pull requests read/write, stored as a Proxy
 secret. A missing token or a failed dispatch fails the `notify` job; re-running
-that job is the recovery. Published assets are never replaced: a broken release
-gets a new patch version.
+that job is the recovery.
+
+The tap's PR still needs one manual approval unless the tap repository stores a
+collaborator PAT: the `pr` job pushes as a bot, so its workflow run waits at
+`action_required` and auto-merge cannot fire. That gate is described in the spec
+under "The one gate that is not automatable from here". Published assets are
+never replaced: a broken release gets a new patch version.
 
 ## License
 
