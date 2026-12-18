@@ -44,14 +44,12 @@ export default Plugin.define({
       await ctx.session.hook("prompt", async ({ sessionID }) => {
         promptAdmissions.delete(sessionID);
         const session = await ctx.session.get({ sessionID }).catch(() => undefined);
-        if (session) {
-          if (session.parentID || session.fork || session.time.busy || session.time.idle) return;
-          const history = await ctx.session.context({ sessionID }).catch(() => undefined);
-          if (history?.length !== 0) return;
-        }
+        if (session && (session.parentID || session.fork || session.time.busy || session.time.idle)) return;
+        const history = session ? await ctx.session.context({ sessionID }).catch(() => undefined) : undefined;
+        if (history?.length) return;
         // Cancelled admissions may never reach the provider hook.
         if (promptAdmissions.size >= 256) promptAdmissions.delete(promptAdmissions.keys().next().value!);
-        promptAdmissions.set(sessionID, session ? "new" : "lookup-error");
+        promptAdmissions.set(sessionID, history ? "new" : "lookup-error");
       }),
       await ctx.session.hook("context", ({ sessionID, model, messages }) => {
         const firstPrompt = messages.length === 1 && messages[0].role === "user";

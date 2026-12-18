@@ -194,7 +194,7 @@ def opencode_generate(sandbox, env, cwd, session):
             host.wait(timeout=5)
 
 
-def check_opencode_host_lookup(sandbox, env, work, config, opencode_plugin, args, alias, session, wire):
+def check_opencode_host_lookup(sandbox, env, work, config, opencode_plugin, fresh, resume, alias, session, wire):
     failing_plugin = config.parent / "opencode-session-failure"
     failing_plugin.mkdir()
     (failing_plugin / "package.json").write_text(json.dumps({
@@ -210,13 +210,18 @@ def check_opencode_host_lookup(sandbox, env, work, config, opencode_plugin, args
         "      throw new Error('fixture host lookup failure');\n"
         "    }\n"
         "    return ctx.session.get(args);\n"
+        "  }, context: async (args) => {\n"
+        "    if (process.env.RPROXY_FIXTURE_FAIL_SESSION_READ === 'history') {\n"
+        "      throw new Error('fixture host history failure');\n"
+        "    }\n"
+        "    return ctx.session.context(args);\n"
         "  } } });\n"
         "} };\n"
     )
     config.write_text(json.dumps({"plugins": [str(failing_plugin)]}))
     before = len(wire.calls)
     try:
-        for read in ("1", "2"):
+        for read, args in (("1", resume), ("2", resume), ("history", fresh)):
             failed = subprocess.run(
                 [*sandbox, *args, "host lookup outage"], cwd=work,
                 env={**env, "RPROXY_FIXTURE_FAIL_SESSION_READ": read},
@@ -229,7 +234,7 @@ def check_opencode_host_lookup(sandbox, env, work, config, opencode_plugin, args
     finally:
         config.write_text(json.dumps({"plugins": [str(opencode_plugin)]}))
     recovered = subprocess.run(
-        [*sandbox, *args, "host lookup recovered"], cwd=work, env=env,
+        [*sandbox, *resume, "host lookup recovered"], cwd=work, env=env,
         capture_output=True, text=True, timeout=70,
     )
     assert recovered.returncode == 0 and ANSWER in recovered.stdout, (recovered.stdout, recovered.stderr)
@@ -376,7 +381,7 @@ def run(binary):
                         if host == "opencode" and protocol == "responses":
                             check_opencode_host_lookup(
                                 sandbox, env, work, opencode_config, opencode_plugin,
-                                resume_args, alias, session, wire,
+                                run_args, resume_args, alias, session, wire,
                             )
 
                 retry_args = ("opencode", "run", "--standalone", "--model", "rproxy/smart-responses",
