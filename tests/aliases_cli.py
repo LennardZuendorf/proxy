@@ -34,6 +34,9 @@ with tempfile.TemporaryDirectory() as home:
     assert set(rows) == {'ultra', 'genius', 'responsive', 'efficient'}
     assert rows['genius'] == dict(id='genius', label='Genius', status='unmapped', primary=None, fallback=None, transport=None)
     assert 'SECRET_SEED' not in human + json.dumps(data) and not path.exists()
+    assert json.loads(run('aliases', '--catalog')) == {
+        'schema_version': 1, 'gateway': 'http://[::1]:8788', 'models': []
+    }
     run('aliases', 'defaults', '--dry-run')
     assert not path.exists()
     run('alias', 'set', 'genius', '--fallback', 'chatgpt/gpt', ok=False)
@@ -49,18 +52,41 @@ with tempfile.TemporaryDirectory() as home:
     assert rows['genius']['transport'] == 'openai-responses'
     # A named route takes precedence over a legacy alias with the same ID.
     settings = json.loads(path.read_text())
-    settings['connections'] = {'cloud': {'provider': 'ollama-cloud'}}
+    settings['aliases']['efficient'] = {'primary': {'provider': 'chatgpt', 'model': 'gpt'}}
+    settings['connections'] = {'cloud': {'provider': 'ollama-cloud'},
+                               'go': {'provider': 'opencode-go'}}
     settings['routes'] = {
         'genius': {'preferred': [{'connection': 'cloud', 'model': 'fixture'}]},
         'cloud-only': {'preferred': [{'connection': 'cloud', 'model': 'fixture'}]},
+        'mixed': {'preferred': [{'connection': 'cloud', 'model': 'fixture'},
+                                {'connection': 'go', 'model': 'fixture'}]},
     }
     path.write_text(json.dumps(settings))
     shadowed = json.loads(run('aliases', '--json'))
     assert shadowed['schema_version'] == data['schema_version']
     assert shadowed['gateway'] == data['gateway']
     assert {r['id']: r for r in shadowed['aliases']} == {
-        name: row for name, row in rows.items() if name != 'genius'
+        **{name: row for name, row in rows.items() if name not in {'genius', 'efficient'}},
+        'efficient': dict(id='efficient', label='Efficient', status='mapped',
+                          primary={'provider': 'chatgpt', 'model': 'gpt'},
+                          fallback=None, transport='openai-responses'),
     }
+    saved = path.read_bytes()
+    catalog = json.loads(run('aliases', '--catalog'))
+    assert catalog['schema_version'] == 1 and catalog['gateway'] == shadowed['gateway']
+    assert [(r['id'], r['label'], r['capabilities']['transports']) for r in catalog['models']] == [
+        ('cloud-only', 'cloud-only', ['anthropic-messages']),
+        ('efficient', 'Efficient', ['openai-responses']),
+        ('genius', 'genius', ['anthropic-messages']),
+        ('mixed', 'mixed', ['openai-responses']),
+    ]
+    for client in ('1', '2'):
+        preview = subprocess.run([binary, 'settings'], env=env, input=f'c\n{client}\nn\nq\n',
+                                 text=True, capture_output=True, check=True).stdout
+        for model in catalog['models']:
+            transport = model['capabilities']['transports'][0]
+            assert f"rproxy/{model['id']}  {transport}" in preview, preview
+    assert path.read_bytes() == saved
     del settings['connections']
     del settings['routes']
     path.write_text(json.dumps(settings))
@@ -82,6 +108,19 @@ with tempfile.TemporaryDirectory() as home:
     assert json.loads(path.read_text())['aliases']['ultra'] == {}
     result = run('settings', 'test', 'ultra', ok=False)
     assert 'rproxy provider connect' in result
+with tempfile.TemporaryDirectory() as home:
+    home = Path(home)
+    path = home / 'rproxy/settings.json'
+    path.parent.mkdir()
+    aliases = {f'{i:04d}'+('a'*116): {'primary': {'provider': 'meridian', 'model': 'fixture'}}
+               for i in range(2300)}
+    path.write_text(json.dumps({'aliases': aliases}))
+    env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home), PROXY_ADDR='127.0.0.1:8788')
+    legacy = subprocess.check_output([binary, 'aliases', '--json'], env=env)
+    catalog = subprocess.check_output([binary, 'aliases', '--catalog'], env=env)
+    assert 800_000 < len(legacy) < 1024*1024 < len(legacy) + len(catalog)
+    assert set(json.loads(legacy)) == {'schema_version', 'gateway', 'aliases'}
+    assert len(json.loads(catalog)['models']) == len(aliases)
 print('alias CLI checks passed')
 
 # Exercise the real gateway and a local Meridian fixture. The test checks the

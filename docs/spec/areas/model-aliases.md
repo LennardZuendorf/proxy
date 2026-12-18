@@ -1,6 +1,6 @@
 ---
 type: area
-updated: 2026-12-11
+updated: 2026-12-16
 code:
   - src/settings.rs
   - src/routing.rs
@@ -10,13 +10,14 @@ code:
   - src/meridian.rs
   - plugins/omp
   - plugins/opencode
+  - plugins/pi
 ---
 
 # Model aliases and client integration
 
 ## Aliases and setup
 
-A fresh configuration lists Ultra (`rproxy/ultra`), Genius (`rproxy/genius`), Responsive (`rproxy/responsive`), and Efficient (`rproxy/efficient`). These provider-neutral aliases start unmapped. The offline alias list includes unmapped entries. The router's model list, client pickers, and static Connect expose only mapped aliases.
+A fresh configuration lists Ultra (`rproxy/ultra`), Genius (`rproxy/genius`), Responsive (`rproxy/responsive`), and Efficient (`rproxy/efficient`). These provider-neutral aliases start unmapped. The offline alias list includes unmapped entries. The router’s model list, client pickers, and static Connect expose mapped aliases and supported named routes.
 
 `rproxy provider connect` and interactive plugin installation offer provider setup. Users can select a catalog model, enter an ID manually, add an alias, or skip mapping. During Meridian setup, rproxy suggests advertised Claude Fable, Opus, Sonnet, and Haiku models for Ultra, Genius, Responsive, and Efficient respectively. The wizard previews all staged changes and saves them together on confirmation.
 
@@ -30,8 +31,10 @@ Meridian-only routes use native Anthropic Messages. Routes involving ChatGPT use
 
 ## Client registration
 
-`rproxy install omp` and `rproxy install opencode` register the bundled packages. Both clients also support native installation from the checkout, with `rproxy` on PATH. The packages expose the same `rproxy` configuration skill through OMP package skills and the OpenCode skill transform.
+`rproxy install omp`, `rproxy install opencode`, and `rproxy install pi` register the bundled clients. The Codex installer creates a dedicated Responses profile for an unshadowed legacy alias with a single ChatGPT primary. Codex CLI 0.178.0-alpha.5 is the verified host for that profile.
 
-The OMP extension provider and OpenCode v2 server provider transform read the offline alias feed and register mapped aliases and their transports. Reloading the client refreshes those registrations. Route settings apply on the next request. Static Connect remains available for OMP, OpenCode v2, and Claude Code. Claude Code receives only Meridian-only routes. The client retains tool permissions and execution.
+OMP, OpenCode, and Pi read `rproxy aliases --catalog` for selectable IDs and transports. A named route shadows a legacy alias of the same name. The original `rproxy aliases --json` feed remains available for legacy consumers. Reload the client to refresh discovery. Claude Code uses static Connect for Meridian Messages aliases.
+
+OMP and OpenCode use the gateway binding lookup for qualified primary sessions. Fresh roots can send `new`, and bound sessions send `continue`. Copied forks use their own identity, and utility requests leave the primary binding alone. Pi supplies coding identity for qualifying requests. Tool execution and permissions stay with the client.
 
 See [product](../product.md), [tech](../tech.md), and [design](../design.md).

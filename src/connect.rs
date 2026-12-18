@@ -141,14 +141,11 @@ impl Change {
             Client::Omp | Client::OpenCode => {
                 let mut models = Vec::new();
                 let mut model_map = serde_json::Map::new();
-                for id in crate::routing::alias_names(settings) {
+                for entry in crate::alias_cli::catalog(settings) {
+                    let id = entry.id;
+                    let protocol = entry.transport();
+                    let messages = protocol == "anthropic-messages";
                     proposed.insert(id.to_owned());
-                    let messages = crate::routing::messages_alias(settings, id);
-                    let protocol = if messages {
-                        "anthropic-messages"
-                    } else {
-                        "openai-responses"
-                    };
                     preview += &format!("  rproxy/{id}  {protocol}\n");
                     if client == Client::Omp {
                         let mut model = json!({"id":id, "name":id, "api":protocol, "baseUrl":if messages {url.clone()} else {format!("{url}/v1")}});

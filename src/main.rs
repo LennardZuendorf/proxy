@@ -255,9 +255,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut args = env::args_os().skip(1);
     if let Some(command) = args.next() {
         const HELP: &str =
-            "Usage: rproxy [aliases|alias|settings|start|status|stop|restart|login chatgpt|quota|route]
+            "Usage: rproxy [aliases|alias|install|settings|start|status|stop|restart|login chatgpt|quota|route]
 
-  install [omp|opencode] [--dry-run]  Install or preview a client plugin
+  aliases [--json | --catalog]        List alias mappings or discover client models
+  install [CLIENT] [--dry-run]       Install or preview OMP, OpenCode, Pi, or Codex CLI
   provider connect [meridian|chatgpt]  Configure provider routes
   models [--json]                     Discover providers and models
 
@@ -296,7 +297,7 @@ Run without arguments to start the router. Use login chatgpt to connect your acc
                 } else if client.is_none() && !value.starts_with('-') {
                     client = Some(value.as_str());
                 } else {
-                    return Err("Usage: rproxy install [omp|opencode] [--dry-run]".into());
+                    return Err(install::USAGE.into());
                 }
             }
             return install::run(client, dry_run).await;
