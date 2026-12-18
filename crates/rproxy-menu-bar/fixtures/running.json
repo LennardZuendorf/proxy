@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "observed_at_ms": 1799999998000,
+  "service": { "state": "running" },
+  "recent_routes": [
+    { "alias": "genius", "provider": "meridian", "model": "example-large", "reason": "Primary route" },
+    { "alias": "quick", "provider": "cedar", "model": "example-fast", "reason": "Quota fallback" }
+  ],
+  "quota": { "freshness": "fresh", "observed_at_ms": 1799999993000 }
+}

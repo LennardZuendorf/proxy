@@ -1,0 +1,11 @@
+{
+  "identifier": "rproxy-status",
+  "description": "Local rproxy status panel",
+  "webviews": ["rproxy-status"],
+  "permissions": [
+    "allow-subscribe-status",
+    "allow-dismiss-status",
+    "allow-request-action",
+    "allow-quit-menu-bar"
+  ]
+}
