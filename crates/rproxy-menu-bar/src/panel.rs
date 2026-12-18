@@ -4,7 +4,7 @@ use tauri::{WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 pub const LABEL: &str = "rproxy-status";
 const WIDTH: f64 = 416.0;
-const HEIGHT: f64 = 500.0;
+const HEIGHT: f64 = 420.0;
 
 // AppKit uses bottom-left coordinates in points, with possible negative
 // origins for screens arranged left of or below the primary display.
