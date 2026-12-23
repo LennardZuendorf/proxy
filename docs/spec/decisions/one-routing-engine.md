@@ -1,0 +1,16 @@
+---
+type: decision
+updated: 2026-12-23
+---
+
+# One routing engine
+
+**Decision:** tiers, custom aliases and named routes are one kind of object: a route with an ordered target list, a mode and a reserve policy. The four tiers are routes that exist by default. The separate primary and fallback path is removed.
+
+**Settings:** the file carries a schema version. An alias with a primary and a fallback migrates to a route with two targets in that order. The CLI edits connections, routes, modes and reserves. JSON editing stays possible but is never required.
+
+**Why:** two paths mean the names users pick are the ones that miss quota and session logic.
+
+**Instead of:** teaching the alias path about quota, which would duplicate the policy.
+
+See [tech](../tech.md) and [tier names](tier-names.md).

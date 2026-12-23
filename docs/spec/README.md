@@ -1,6 +1,6 @@
 ---
 type: hub
-updated: 2026-12-10
+updated: 2026-12-23
 ---
 
 # Spec
@@ -12,5 +12,6 @@ This directory is the project's spec root: the persistent record of what the pro
 - [design.md](design.md): design principles and interface rules.
 - [plan.md](plan.md): current direction and open decisions.
 - [lessons.md](lessons.md): rules learned from failures.
+- Standing rulings live in `decisions/` and are linked from the [tech hub](tech.md).
 
 Check the tree with `vibe-spec validate`.

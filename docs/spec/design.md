@@ -1,10 +1,25 @@
 ---
 type: hub
-updated: 2026-12-11
+updated: 2026-12-23
 ---
 
 # Design
 
-OMP and OpenCode v2 show mapped aliases under the rproxy provider. The client owns tool permissions and execution. Preserve streaming, request identity, tool IDs and provider errors.
+## Clients
 
-See [model aliases and client integration](areas/model-aliases.md) for registration, the shared configuration skill, and static Connect.
+Connected clients list the four tiers under the rproxy provider. The client owns tool permissions and execution. Preserve streaming, request identity, tool IDs and provider errors.
+
+See [model aliases and client integration](areas/model-aliases.md) for registration and the shared configuration skill.
+
+## CLI and menu bar app
+
+1. Use the same words in both: tier, provider, mode, project, session.
+2. Show a decision as tier, then provider and model, then the reason.
+3. Show remaining allowance with its window, reset time and age. Label unknown and stale values in words, not colour alone.
+4. Show whether a value is global or set for this project, and offer a way back to the global value.
+5. State when a change applies: "new sessions" is the default wording.
+6. Turning on paid usage is a separate, confirmed action.
+7. The menu bar app opens on status. Settings are one step away, and routine changes never need a terminal.
+8. Errors say what happened and the next step. They never show credentials or raw provider output.
+
+See [product](product.md) for requirements and [project settings](decisions/project-settings.md) for precedence.
