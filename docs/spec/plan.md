@@ -25,7 +25,7 @@ Four milestones, in order. Tasks and their status live in the GitHub issues unde
 | [Self-starting server](decisions/self-starting-server.md) | Manual start only, no `status --json` | 1 |
 | [Meridian gateway](decisions/meridian-subscription-gateway.md) | Subscription quota is fixture-only and ChatGPT uses its own login | 2 |
 | [Session switching](decisions/session-switching.md): requests | Routes with any ChatGPT target, or with mixed providers, reject reasoning history up front. Named routes do not fall back on a first-request outage, while aliases can fall back on any request | 1 |
-| [Session switching](decisions/session-switching.md): sessions | A bound session never moves on exhaustion, a failed first turn keeps its provisional target, and Claude Code sessions are not bound | 2 |
+| [Session switching](decisions/session-switching.md): sessions | Sessions in `default` mode are not bound, a bound session never moves on exhaustion, a failed first turn keeps its provisional target, and Claude Code sessions are not bound | 2 |
 | [Any provider](decisions/claude-code-any-provider.md) | Messages is limited to single-provider routes without ChatGPT | 3 |
 | [Project settings](decisions/project-settings.md) | None | 3 |
 
