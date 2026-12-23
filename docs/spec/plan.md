@@ -24,7 +24,7 @@ Four milestones, in order. Tasks and their status live in the GitHub issues unde
 | [One routing engine](decisions/one-routing-engine.md) | Aliases and named routes are separate paths | 1 |
 | [Self-starting server](decisions/self-starting-server.md) | Manual start only, no `status --json` | 1 |
 | [Meridian gateway](decisions/meridian-subscription-gateway.md) | Subscription quota is fixture-only and ChatGPT uses its own login | 2 |
-| [Session switching](decisions/session-switching.md) | Mixed routes reject reasoning history, and Claude Code sessions are not bound | 2 |
+| [Session switching](decisions/session-switching.md) | Aliases can fall back on any request, mixed routes reject reasoning history, and Claude Code sessions are not bound | 2 |
 | [Any provider](decisions/claude-code-any-provider.md) | Messages is limited to single-provider routes without ChatGPT | 3 |
 | [Project settings](decisions/project-settings.md) | None | 3 |
 

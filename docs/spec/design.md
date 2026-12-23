@@ -7,7 +7,7 @@ updated: 2026-12-23
 
 ## Clients
 
-Connected clients list the four tiers under the rproxy provider. The client owns tool permissions and execution. Preserve streaming, request identity, tool IDs and provider errors.
+Connected clients list the mapped tiers and custom routes under the rproxy provider. An unmapped tier stays hidden in clients and visible in the CLI and app. The client owns tool permissions and execution. Preserve streaming, request identity, tool IDs and provider errors.
 
 See [model aliases and client integration](areas/model-aliases.md) for registration and the shared configuration skill.
 
