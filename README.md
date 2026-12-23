@@ -242,7 +242,7 @@ python3 tests/codex_profile.py target/debug/rproxy --codex "$(command -v codex)"
 ## Release for Homebrew
 
 The full procedure, the workflow's guarantees and its failure modes are in
-[`docs/spec/tech-release.md`](docs/spec/tech-release.md). In short:
+[`docs/spec/areas/release.md`](docs/spec/areas/release.md). In short:
 
 1. open a PR that changes **only** `Cargo.toml` and `Cargo.lock`;
 2. merge it when both CI legs pass;
