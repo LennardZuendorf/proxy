@@ -612,24 +612,6 @@ impl Settings {
             .or_else(|| self.routes.get(route).and_then(|r| r.mode))
             .unwrap_or(self.mode)
     }
-    #[allow(dead_code)] // Retained for provider capability validation.
-    pub fn validate_capabilities(
-        &self,
-        mut supported: impl FnMut(&Connection, &RouteTarget) -> bool,
-    ) -> io::Result<()> {
-        for (name, route) in &self.routes {
-            for target in route.all_targets() {
-                let connection = self
-                    .connections
-                    .get(&target.connection)
-                    .ok_or_else(|| invalid(format!("{name}: unknown connection")))?;
-                if !supported(connection, target) {
-                    return Err(invalid(format!("{name}: unsupported target capability")));
-                }
-            }
-        }
-        Ok(())
-    }
     /// Every error starts with the JSON path of the value to correct.
     pub fn validate(&self) -> io::Result<()> {
         for (name, connection) in &self.connections {
@@ -727,6 +709,10 @@ fn check_name(path: &str, name: &str) -> io::Result<()> {
     Ok(())
 }
 
+const LIKE_KEY: &str = "looks like an API key; choose another name";
+const LIKE_KEY_ENV: &str =
+    "looks like an API key; put the key in an environment variable and its name here";
+
 impl Connection {
     /// The first invalid field and what is wrong with it.
     fn check(&self) -> Result<(), (&'static str, &'static str)> {
@@ -735,7 +721,10 @@ impl Connection {
             if matches!(self.provider, Meridian | Chatgpt) {
                 return Err(("key_env", "only cloud connections read a key"));
             }
-            if !valid_key_env(name) || looks_like_key(name) {
+            if looks_like_key(name) {
+                return Err(("key_env", LIKE_KEY_ENV));
+            }
+            if !valid_key_env(name) {
                 return Err(("key_env", "expected an environment variable name"));
             }
         }
@@ -743,12 +732,20 @@ impl Connection {
             if self.provider != Meridian {
                 return Err(("profile", "only meridian connections have a profile"));
             }
-            if !safe_name(profile) || looks_like_key(profile) {
+            if looks_like_key(profile) {
+                return Err(("profile", LIKE_KEY));
+            }
+            if !safe_name(profile) {
                 return Err(("profile", "expected a profile name"));
             }
         }
-        if (self.quota_group.as_ref()).is_some_and(|g| !safe_name(g) || looks_like_key(g)) {
-            return Err(("quota_group", "expected a group name"));
+        if let Some(group) = &self.quota_group {
+            if looks_like_key(group) {
+                return Err(("quota_group", LIKE_KEY));
+            }
+            if !safe_name(group) {
+                return Err(("quota_group", "expected a group name"));
+            }
         }
         if let Some(budget) = self.monthly_budget_usd {
             if self.provider != Openrouter {

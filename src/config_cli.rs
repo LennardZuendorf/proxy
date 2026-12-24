@@ -309,7 +309,9 @@ impl Edit {
             self.snapshot.save()?;
             let verb = if entry.is_some() { "Saved" } else { "Removed" };
             say(format!("{verb} {subject}."));
-            say("Changes apply to new sessions.");
+            if let Some(note) = applies(&self.before, after) {
+                say(note);
+            }
         }
         notes.iter().for_each(say);
         if let Some(name) = route {
@@ -318,6 +320,42 @@ impl Edit {
             }
         }
         Ok(())
+    }
+}
+
+/// When the change takes effect on the routes it touches. A `default` route chooses anew
+/// for every request, and the others keep a session on its target.
+fn applies(before: &Settings, after: &Settings) -> Option<&'static str> {
+    let (mut each, mut bound) = (false, false);
+    for name in before.routes.keys().chain(after.routes.keys()) {
+        let (old, new) = (before.routes.get(name), after.routes.get(name));
+        let mode = after.effective_mode(name, None);
+        let same = old == new
+            && mode == before.effective_mode(name, None)
+            && (new.into_iter())
+                .flat_map(RouteConfig::all_targets)
+                .all(|t| {
+                    before.connections.get(&t.connection) == after.connections.get(&t.connection)
+                });
+        if same {
+            continue;
+        }
+        // Without the route no session can go on.
+        if new.is_none() || mode == RouteMode::Default {
+            each = true;
+        } else {
+            bound = true;
+        }
+    }
+    match (each, bound) {
+        (true, true) => Some(
+            "Changes apply from the next request on `default` routes, and to new sessions on the others.",
+        ),
+        (true, false) => Some(
+            "Changes apply from the next request, except in sessions bound under another mode.",
+        ),
+        (false, true) => Some("Changes apply to new sessions."),
+        (false, false) => None,
     }
 }
 

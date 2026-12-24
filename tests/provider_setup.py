@@ -16,7 +16,7 @@ with tempfile.TemporaryDirectory() as home:
     assert next(row for row in data['providers'] if row['id'] == 'meridian')['status'] == 'unreachable'
     p = subprocess.run([binary, 'provider', 'connect', 'chatgpt'], env=env, capture_output=True, text=True)
     assert p.returncode == 0, p.stderr
-    assert 'rproxy alias set genius --primary meridian/opus --dry-run' in p.stdout
+    assert 'rproxy alias set genius --primary meridian/fable --dry-run' in p.stdout
     assert not os.listdir(home), os.listdir(home)
 
 if '--network' in sys.argv:

@@ -299,7 +299,7 @@ fn select_target(
 pub fn wizard(mut snapshot: Snapshot, providers: &[ProviderDiscovery]) -> Result<()> {
     show(providers)?;
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        println!("Scripted preview: rproxy alias set genius --primary meridian/opus --dry-run");
+        println!("Scripted preview: rproxy alias set genius --primary meridian/fable --dry-run");
         return Ok(());
     }
     snapshot.check_writable()?;

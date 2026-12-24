@@ -350,11 +350,17 @@ fn exhausted(
         message = format!("{message} The earliest reset is {}.", utc(at.as_secs()));
     }
     let mut response = api_error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", &message);
-    if let Some(wait) = reset.and_then(|at| at.duration_since(now).ok()) {
+    retry_after(&mut response, reset, now);
+    Some(response)
+}
+/// Tell the client when to retry, in whole seconds, if that is known and still to come.
+fn retry_after(response: &mut Response, at: Option<SystemTime>, now: SystemTime) {
+    if let Some(wait) = at.and_then(|at| at.duration_since(now).ok())
+        && !wait.is_zero()
+    {
         let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
         response.headers_mut().insert("retry-after", seconds.into());
     }
-    Some(response)
 }
 #[derive(Clone, Copy)]
 struct Requirements<'a> {
@@ -610,6 +616,12 @@ fn upstream_error(err: HostedError) -> Response {
         err,
         HostedError::Unauthorized | HostedError::Forbidden | HostedError::InvalidResponse
     );
+    let retry_at = match err {
+        HostedError::Throttled { retry_at }
+        | HostedError::Exhausted { retry_at }
+        | HostedError::Server { retry_at, .. } => retry_at,
+        _ => None,
+    };
     let (status, message) = match err {
         HostedError::InvalidRequest => (StatusCode::BAD_REQUEST, "Upstream rejected the request."),
         HostedError::Unauthorized | HostedError::Forbidden => {
@@ -623,13 +635,14 @@ fn upstream_error(err: HostedError) -> Response {
             StatusCode::TOO_MANY_REQUESTS,
             "Upstream quota is exhausted.",
         ),
-        HostedError::Server(status) => (
+        HostedError::Server { status, .. } => (
             StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
             "Upstream request failed.",
         ),
         _ => (StatusCode::BAD_GATEWAY, "Upstream request failed."),
     };
     let mut response = error(status, message);
+    retry_after(&mut response, retry_at, SystemTime::now());
     if no_fallback {
         response.extensions_mut().insert(crate::routing::NoFallback);
     }
@@ -886,7 +899,10 @@ async fn send(
                         .get::<crate::routing::NoFallback>()
                         .is_none() =>
             {
-                Err(HostedError::Server(status.as_u16()))
+                Err(HostedError::Server {
+                    status: status.as_u16(),
+                    retry_at: None,
+                })
             }
             _ => Err(HostedError::InvalidResponse),
         };
@@ -896,7 +912,12 @@ async fn send(
     };
     let transport = &context.transport;
     let response = match transport
-        .inference(protocol, Value::Object(payload), coding_session(headers))
+        .inference(
+            protocol,
+            Value::Object(payload),
+            coding_session(headers),
+            headers,
+        )
         .await
     {
         Ok(response) => response,

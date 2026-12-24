@@ -42,6 +42,8 @@ OPAQUE = [{'type': 'reasoning', 'id': 'rs_1', 'summary': [], 'encrypted_content'
 class Fixture(BaseHTTPRequestHandler):
     calls = []
     release = threading.Event()
+    # What the `failing` route answers.
+    failure = (500, {})
 
     def log_message(self, *args):
         pass
@@ -94,6 +96,9 @@ class Fixture(BaseHTTPRequestHandler):
             spent('openrouter_in_flight_budget', **({'Retry-After': '2'} if body['model'] == 'vendor/full' else {}))
         elif key == KEYS['DENIED_KEY']:
             self.reply({'error': 'bad key ' + key}, 401)
+        elif key == KEYS['BUSY_KEY'] and body['model'] == 'vendor/silent':
+            status, headers = self.failure
+            self.reply({'error': {'message': 'fixture-upstream-text'}}, status, headers)
         elif key == KEYS['BUSY_KEY']:
             self.reply({'error': 'busy'}, 429)
         elif body.get('stream') is True:
@@ -141,6 +146,7 @@ SETTINGS = {'version': 1, 'connections': {
     'credits': [on('credits', 'vendor/full'), CLOUD], 'new-source': [on('credits', 'vendor/text')],
     'credits-image': [CLOUD, on('credits', 'vendor/full')],
     'flight': [on('flight', 'vendor/full'), CLOUD], 'flight-now': [on('flight', 'vendor/silent'), CLOUD],
+    'failing': [on('busy', 'vendor/silent')],
     'denied': [on('denied', 'vendor/full'), CLOUD], 'busy': [on('busy', 'vendor/full'), CLOUD],
 }.items()}}
 SETTINGS['routes']['route-refuses'] = {'targets': [FULL, CLOUD]}
@@ -275,6 +281,33 @@ def streams(request):
                                         'anthropic-version'}, headers
 
 
+def anthropic_headers(request):
+    """OpenRouter gets the client's own version and beta features, the others the plain ones."""
+    beta = 'fixture-one-2026-01-01, fixture-two-2026-01-01'
+    client = {'anthropic-version': '2024-01-01', 'anthropic-beta': beta, 'x-api-key': 'client-secret'}
+    for route, headers, version, betas in (
+            ('router', client, '2024-01-01', beta), ('router', {'anthropic-beta': beta}, '2023-06-01', beta),
+            ('router', {}, '2023-06-01', None),
+            ('cloud', client, '2023-06-01', None), ('go', client, '2023-06-01', None)):
+        *_, [(_, _, _, sent, _)] = send(request, route, protocol='messages', headers=headers)
+        assert (sent.get('anthropic-version'), sent.get('anthropic-beta')) == (version, betas), (route, sent)
+        assert 'client-secret' not in str(sent), sent
+    # They mean nothing to the Responses API.
+    *_, [(_, _, _, sent, _)] = send(request, 'router', headers=client)
+    assert not any(name.startswith('anthropic') for name in sent), sent
+
+
+def retry_after(request):
+    """The client learns when to retry, and nothing else of what the provider said."""
+    for status in (429, 500, 503, 529):
+        for value, seen in (('7', '7'), (None, None), ('soon', None), ('0', None), ('-5', None),
+                            ('Wed, 21 Oct 2015 07:28:00 GMT', None)):
+            Fixture.failure = status, {'Retry-After': value} if value else {}
+            answer, data, response, calls = send(request, 'failing')
+            assert (answer, response.getheader('retry-after'), len(calls)) == (status, seen, 1), (status, value, answer, data)
+            assert b'fixture-upstream-text' not in data, data
+
+
 def consent(request):
     """OpenRouter spends money, so both flags are needed, also with a fixture."""
     for route in ('route-refuses', 'connection-refuses'):
@@ -371,7 +404,7 @@ def run(binary):
     output = []
     with proxy(binary, output) as request:
         ready(request)
-        for check in (streams, consent, catalog, content, bound, effort, errors):
+        for check in (streams, anthropic_headers, retry_after, consent, catalog, content, bound, effort, errors):
             check(request)
     text = b''.join(output)
     for key in KEYS.values():

@@ -40,6 +40,8 @@ EXAMPLE = {
 README = Path(__file__).resolve().parents[1] / 'README.md'
 OLD = {'aliases': {'genius': {'primary': {'provider': 'meridian', 'model': 'opus'}}}}
 NEW_SESSIONS = 'Changes apply to new sessions.'
+NEXT_REQUEST = 'Changes apply from the next request, except in sessions bound under another mode.'
+BOTH = 'Changes apply from the next request on `default` routes, and to new sessions on the others.'
 
 
 class Cli:
@@ -149,6 +151,30 @@ def example(binary):
         before = c.path.stat()
         assert 'No changes' in c.ok('mode', 'default')
         assert c.path.stat().st_ino == before.st_ino
+
+
+def when_changes_apply(binary):
+    """A `default` route is walked anew for every request, the others bind sessions."""
+    connections = {name: {'provider': 'meridian'} for name in ('default', 'bound', 'both', 'unused')}
+    on = lambda *names: [{'connection': name, 'model': 'opus'} for name in names]
+    settings = {'version': 1, 'connections': connections, 'routes': {
+        'smart': {'targets': on('default', 'both')}, 'genius': {'mode': 'spread', 'targets': on('bound', 'both')},
+        'efficient': {'mode': 'saving', 'targets': on('bound')}}}
+    for args, expected in (
+            (('route', 'target', 'add', 'smart', 'default/haiku'), NEXT_REQUEST),
+            (('route', 'target', 'add', 'genius', 'bound/haiku'), NEW_SESSIONS),
+            # The mode after the change counts.
+            (('route', 'set', 'genius', '--mode', 'default'), NEXT_REQUEST),
+            (('route', 'set', 'smart', '--mode', 'intelligent'), NEW_SESSIONS),
+            (('connection', 'set', 'default', '--profile', 'work'), NEXT_REQUEST),
+            (('connection', 'set', 'bound', '--profile', 'work'), NEW_SESSIONS),
+            (('connection', 'set', 'both', '--profile', 'work'), BOTH),
+            (('connection', 'set', 'unused', '--profile', 'work'), None),
+            (('mode', 'spread'), NEW_SESSIONS)):
+        with cli(binary, settings) as c:
+            output = c.ok(*args)
+            seen = [line for line in output.splitlines() if line.startswith('Changes apply')]
+            assert seen == ([expected] if expected else []), (args, output)
 
 
 def readme(binary):
@@ -332,6 +358,10 @@ def keys_in_files(binary):
         yield connection(provider=secret), 'connections.router.provider: '
         for field in ('allow_paid', 'monthly_budget_usd', 'included_only_confirmed', 'key_env', 'profile', 'quota_group'):
             yield connection(**{field: secret}), f'connections.router.{field}: '
+        likely = 'looks like an API key'
+        for field in ('key_env', 'quota_group'):
+            yield connection(**{field: secret}), f'connections.router.{field}: {likely}'
+        yield {'version': 1, 'connections': {'c': {'provider': 'meridian', 'profile': secret}}}, f'connections.c.profile: {likely}'
         yield connection(**{secret: 1}), 'connections.router: unknown field'
         yield {'version': 1, 'connections': {secret: {'provider': 'meridian'}}}, 'connections: '
         yield {'version': 1, 'connections': {secret: {'provider': 1}}}, '.provider: '
@@ -824,7 +854,7 @@ def openrouter_catalog(binary):
 
 if __name__ == '__main__':
     program = os.path.abspath(sys.argv[1])
-    scenarios = (example, readme, targets, connections, typed_keys, keys_in_files, routes, modes, dry_run, paid, concurrent, validate, old_format, json_output,
+    scenarios = (example, when_changes_apply, readme, targets, connections, typed_keys, keys_in_files, routes, modes, dry_run, paid, concurrent, validate, old_format, json_output,
                  help_text, closed_output, running_server, quota, blocked, openrouter_catalog)
     for scenario in scenarios:
         if not sys.argv[2:] or scenario.__name__ in sys.argv[2:]:

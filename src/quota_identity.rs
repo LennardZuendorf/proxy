@@ -35,7 +35,7 @@ async fn inference(connection: &HostedConnection, protocol: Protocol, model: &st
     };
     let Ok(Ok(mut response)) = tokio::time::timeout(
         Duration::from_secs(15),
-        connection.inference(protocol, body, Some("fixture-session")),
+        connection.inference(protocol, body, Some("fixture-session"), &Default::default()),
     )
     .await
     else {

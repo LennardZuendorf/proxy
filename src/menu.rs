@@ -5,6 +5,7 @@ use rig_reqwest::reqwest;
 use serde_json::{Value, json};
 use std::{
     error::Error,
+    hash::{BuildHasher, RandomState},
     io::{self, IsTerminal, Write},
     time::Duration,
 };
@@ -154,6 +155,12 @@ async fn edit(mut snapshot: Snapshot, existing: bool) -> Result<()> {
     Ok(())
 }
 
+/// A new ID for each call. The standard library seeds each hasher from the system.
+fn random_id() -> String {
+    let part = || RandomState::new().hash_one(std::time::SystemTime::now());
+    format!("{:016x}{:016x}", part(), part())
+}
+
 pub async fn test(settings: &Settings, name: &str) -> Result<()> {
     let (name, route) = settings.resolve(name).ok_or("Unknown alias")?;
     if route.targets.is_empty() {
@@ -177,6 +184,9 @@ pub async fn test(settings: &Settings, name: &str) -> Result<()> {
         .build()?;
     let mut reply = client
         .post(format!("http://{addr}/v1/{path}"))
+        // OpenCode Go refuses a request without one. No session gets bound by this
+        // header alone.
+        .header("x-opencode-session", random_id())
         .json(&body)
         .send()
         .await?;

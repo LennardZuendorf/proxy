@@ -27,6 +27,9 @@ mod unix {
     const START_WAIT: Duration = Duration::from_secs(40);
     const STOP_WAIT: Duration = Duration::from_secs(12);
     const POLL: Duration = Duration::from_millis(80);
+    /// How long a new server waits for the owner lock. `status` and others take it for
+    /// a moment to see whether it is free. A server holds it for longer than this.
+    const LOOK_WAIT: Duration = Duration::from_millis(500);
 
     struct Paths {
         socket: PathBuf,
@@ -98,11 +101,15 @@ mod unix {
         pub fn bind() -> io::Result<Self> {
             let paths = Paths::new()?;
             let owner = lock_file(&paths.owner)?;
-            if !try_lock(&owner)? {
-                return Err(io::Error::new(
-                    ErrorKind::AddrInUse,
-                    "rproxy is already running or starting for this profile",
-                ));
+            let deadline = Instant::now() + LOOK_WAIT;
+            while !try_lock(&owner)? {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        ErrorKind::AddrInUse,
+                        "rproxy is already running or starting for this profile",
+                    ));
+                }
+                thread::sleep(Duration::from_millis(10));
             }
             match fs::symlink_metadata(&paths.socket) {
                 Ok(meta) if meta.file_type().is_socket() => fs::remove_file(&paths.socket)?,

@@ -94,7 +94,10 @@ class Upstream(BaseHTTPRequestHandler):
         while time.time() < state['hold'].get(body['model'], 0):
             time.sleep(.02)
         status = state['status'].get(body['model'], 200)
-        if status != 200:
+        if self.path in state.get('streams', {}):
+            state['sessions'].append(self.headers.get('x-opencode-session'))
+            self.reply(state['streams'][self.path])
+        elif status != 200:
             self.reply({'error': {'code': state.get('code'), 'message': 'fixture'}}, status, state.get('headers'))
         elif self.path == '/responses':
             done = {'type': 'response.completed', 'response': {'id': 'fixture', 'status': 'completed', 'output': []}}
@@ -900,6 +903,35 @@ def spent_plan_stays_spent(binary):
         assert daemon.sent('plain')[0] == GPT
 
 
+def settings_test(binary):
+    """`rproxy settings test` works where a session identity is needed, and leaves none behind."""
+    modes = ('default', 'intelligent', 'spread', 'saving')
+    routes = {mode: {'mode': mode, 'targets': targets('go')} for mode in modes}
+    routes['cloud'] = {'targets': targets('cloud')}
+    with router(binary, {'routes': routes}, usage()) as daemon:
+        daemon.ready('saving', ['preferred'])
+        daemon.ready('cloud', ['preferred'])
+        events = ({'type': 'response.output_text.delta', 'delta': 'OK'}, {'type': 'response.completed'},
+                  {'type': 'content_block_delta', 'delta': {'text': 'OK'}}, {'type': 'message_stop'})
+        for prefix, split in (('/inference/go/openai/v1/responses', events[:2]), ('/inference/go/anthropic/v1/messages', events[2:]),
+                              ('/v1/responses', events[:2]), ('/v1/messages', events[2:])):
+            stream = ''.join(f'data: {json.dumps(event)}\n\n' for event in split).encode()
+            daemon.state.setdefault('streams', {})[prefix] = stream
+        sessions = daemon.state['sessions'] = []
+        output = ''
+        for route in (*modes, 'default', 'cloud'):
+            result = subprocess.run([binary, 'settings', 'test', route], text=True, capture_output=True, timeout=30,
+                                    env={**daemon.env(), 'PROXY_ADDR': f'127.0.0.1:{daemon.port}'})
+            assert result.returncode == 0, (route, result.stdout, result.stderr)
+            output += result.stdout + result.stderr
+        # Ollama has no use for one.
+        assert sessions.pop() is None and len(set(sessions)) == len(modes) + 1 and None not in sessions, sessions
+        store = daemon.home / 'rproxy/session-routes.json'
+        output += daemon.log.read_text() + (store.read_text() if store.exists() else '')
+        assert not any(session in output for session in sessions), output
+        assert not store.exists() or daemon.entries() == [], store.read_text()
+
+
 def odd_profiles(binary):
     """A profile with an unusable ID counts, and leaves the readings of the others alone."""
     routes = {'gpt': {'mode': 'intelligent', 'targets': targets('gpt')},
@@ -1007,7 +1039,7 @@ if __name__ == '__main__':
     scenarios = (nearly_empty, profiles, sessions, old_meridian, malformed, slow_reads, budgets, immovable_history,
                  remembered_target, credits,
                  spent_allowance, slow_first_target, slow_first_seat, untied_sessions, spent_seat_stays_first,
-                 spent_plan, spent_plan_stays_spent, odd_profiles, unread_claude, passed_reset, reads_only_what_routes_use, verify)
+                 spent_plan, spent_plan_stays_spent, odd_profiles, settings_test, unread_claude, passed_reset, reads_only_what_routes_use, verify)
     chosen = sys.argv[2:]
     with ThreadPoolExecutor(1) as pool:
         # This one mostly waits, so it runs beside the others.

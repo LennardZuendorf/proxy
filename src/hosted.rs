@@ -3,7 +3,7 @@ use crate::{quota::Observation, rig_hosted};
 use rig_core::wire::Secret;
 use rig_reqwest::reqwest::{
     self,
-    header::{AUTHORIZATION, HeaderValue, USER_AGENT},
+    header::{AUTHORIZATION, HeaderMap, HeaderValue, USER_AGENT},
 };
 use serde_json::{Map, Value};
 use std::{
@@ -37,7 +37,10 @@ pub enum HostedError {
     },
     Unavailable,
     /// The upstream answered with this 5xx status.
-    Server(u16),
+    Server {
+        status: u16,
+        retry_at: Option<SystemTime>,
+    },
     InvalidResponse,
 }
 pub struct ModelCapabilities {
@@ -342,7 +345,7 @@ impl HostedConnection {
             402 => HostedError::Payment,
             429 => HostedError::Throttled { retry_at },
             400..=499 => HostedError::InvalidRequest,
-            500..=599 => HostedError::Server(status),
+            500..=599 => HostedError::Server { status, retry_at },
             _ => HostedError::Unavailable,
         })
     }
@@ -396,6 +399,7 @@ impl HostedConnection {
         protocol: Protocol,
         body: Value,
         session: Option<&str>,
+        client: &HeaderMap,
     ) -> Result<reqwest::Response, HostedError> {
         self.accepts(protocol, &body)
             .map_err(|_| HostedError::InvalidRequest)?;
@@ -410,6 +414,20 @@ impl HostedConnection {
                 .and_then(|s| HeaderValue::from_str(s).ok())
                 .ok_or(HostedError::InvalidRequest)?;
             request.headers_mut().insert("x-opencode-session", session);
+        }
+        // Without the client's version and beta features OpenRouter refuses fields that the
+        // client may send with them. Ollama and Go get what they got in 0.3.0, because what
+        // they do with other values is not known without a live check.
+        if (self.provider, protocol) == (HostedProvider::Openrouter, Protocol::Messages) {
+            for name in ["anthropic-version", "anthropic-beta"] {
+                let mut sent = client.get_all(name).iter().cloned();
+                if let Some(first) = sent.next() {
+                    request.headers_mut().insert(name, first);
+                    for value in sent {
+                        request.headers_mut().append(name, value);
+                    }
+                }
+            }
         }
         let request =
             reqwest::Request::try_from(request).map_err(|_| HostedError::InvalidRequest)?;
