@@ -2,10 +2,7 @@
 # Secret scan for a commit: a tracked-path invariant plus a high-signal token pattern scan over
 # the files at a git revision.
 #
-# Why not gitleaks: gitleaks is what CI's secret-scan job runs, but this gate has to work on a
-# box with no gitleaks binary and no network, and it must be able to go red. The patterns below
-# are the high-signal subset of gitleaks' default set, and the path allowlist is read from
-# .gitleaks.toml so the two scanners agree on what is a template rather than a secret.
+# Narrow on purpose, and offline. A .gitleaks.toml path allowlist is honoured when one exists.
 #
 # Judging the commit, not the working tree: files are read from <rev> (default HEAD) with
 # `git grep <rev>`, so an untracked or modified file cannot hide a leak and cannot invent one.

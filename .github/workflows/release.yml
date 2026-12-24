@@ -209,25 +209,15 @@ jobs:
           marker="$XDG_CONFIG_HOME/rproxy/settings.json"
           printf '{}\n' > "$marker"
 
+          packaging/homebrew/render dist "$RUNNER_TEMP/rendered"
           brew tap --custom-remote LennardZuendorf/tap "$PWD/tap"
           if grep -qx trust <<< "$(brew commands --quiet)"; then
             brew trust --tap LennardZuendorf/tap
           fi
-          if [[ -f tap/Formula/rproxy.rb ]]; then
-            result=$(python3 scripts/update-homebrew.py update "$VERSION" dist/SHA256SUMS tap)
-            if [[ "$result" == older ]]; then
-              exit 0
-            fi
-            brew install "$token"
-            if [[ "$result" == changed ]]; then
-              cp tap/Formula/rproxy.rb "$(brew --repository LennardZuendorf/tap)/Formula/rproxy.rb"
-              brew upgrade "$token"
-            fi
-          else
-            python3 scripts/update-homebrew.py bootstrap "$VERSION" dist/SHA256SUMS tap
-            cp tap/Formula/rproxy.rb "$(brew --repository LennardZuendorf/tap)/Formula/rproxy.rb"
-            brew install "$token"
-          fi
+          formulae="$(brew --repository LennardZuendorf/tap)/Formula"
+          mkdir -p "$formulae"
+          cp "$RUNNER_TEMP/rendered/Formula/rproxy.rb" "$formulae/rproxy.rb"
+          brew install "$token"
           brew test "$token"
           test "$("$(brew --prefix "$token")/bin/rproxy" --version)" = "rproxy $VERSION"
           test "$(cat "$marker")" = '{}'
