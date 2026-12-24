@@ -18,8 +18,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  resolve:
+  plan:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
       sha: ${{ steps.candidate.outputs.sha }}
       version: ${{ steps.candidate.outputs.version }}
@@ -50,7 +51,9 @@ jobs:
           printf 'sha=%s\nversion=%s\ntag=%s\n' "$sha" "$version" "$tag" >> "$GITHUB_OUTPUT"
 
   build:
-    needs: resolve
+    name: build (${{ matrix.target }})
+    needs: plan
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -66,12 +69,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       TARGET: ${{ matrix.target }}
-      VERSION: ${{ needs.resolve.outputs.version }}
+      VERSION: ${{ needs.plan.outputs.version }}
       MACOSX_DEPLOYMENT_TARGET: '15.0'
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.resolve.outputs.sha }}
+          ref: ${{ needs.plan.outputs.sha }}
           persist-credentials: false
       - uses: actions/setup-python@v6
         with:
@@ -112,12 +115,13 @@ jobs:
           if-no-files-found: error
 
   assemble:
-    needs: [resolve, build]
+    needs: [plan, build]
+    timeout-minutes: 10
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.resolve.outputs.sha }}
+          ref: ${{ needs.plan.outputs.sha }}
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
@@ -126,7 +130,7 @@ jobs:
           merge-multiple: true
       - name: Verify candidate
         env:
-          VERSION: ${{ needs.resolve.outputs.version }}
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
           python3 scripts/package-release.py checksums "$VERSION" dist
           python3 scripts/package-release.py verify "$VERSION" dist
@@ -138,19 +142,20 @@ jobs:
 
   publish:
     if: github.event_name == 'push' && github.repository == 'LennardZuendorf/proxy'
-    needs: [resolve, assemble]
+    needs: [plan, assemble]
+    timeout-minutes: 15
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.resolve.outputs.sha }}
+          ref: ${{ needs.plan.outputs.sha }}
           fetch-depth: 0
       - name: Recheck source tag
         env:
-          TAG: ${{ needs.resolve.outputs.tag }}
-          SHA: ${{ needs.resolve.outputs.sha }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          SHA: ${{ needs.plan.outputs.sha }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -167,22 +172,21 @@ jobs:
       - name: Publish and verify public downloads
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.resolve.outputs.version }}
-          TAG: ${{ needs.resolve.outputs.tag }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          TAG: ${{ needs.plan.outputs.tag }}
         run: python3 scripts/publish-release.py "$TAG" "$VERSION" dist
 
-  brew-linux-arm:
-    name: Homebrew smoke test (Linux arm64)
-    needs: [resolve, publish]
+  smoke:
+    needs: [plan, publish]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
     env:
-      VERSION: ${{ needs.resolve.outputs.version }}
+      VERSION: ${{ needs.plan.outputs.version }}
       HOMEBREW_NO_AUTO_UPDATE: "1"
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.resolve.outputs.sha }}
+          ref: ${{ needs.plan.outputs.sha }}
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
@@ -230,10 +234,9 @@ jobs:
           brew uninstall "$token"
           test "$(cat "$marker")" = '{}'
 
-  notify:
-    name: Notify the Homebrew tap
+  notify-tap:
     if: github.event_name == 'push'
-    needs: [publish, brew-linux-arm]
+    needs: [publish, smoke]
     # The tap's shared notify: dispatch only, never wait for the tap (homebrew-tap README,
     # "How releases arrive"). A missing token or a failed dispatch fails this job; re-run it.
     uses: LennardZuendorf/homebrew-tap/.github/workflows/notify.yml@main

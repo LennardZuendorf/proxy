@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 import json, os, subprocess, sys, threading, tempfile
 from pathlib import Path
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
+from loopback import LoopbackServer
 
 binary = os.path.abspath(sys.argv[1])
 class Fixture(BaseHTTPRequestHandler):
@@ -22,7 +23,7 @@ class Fixture(BaseHTTPRequestHandler):
             self.reply({'id':'fixture-response'}); return
         self.reply({'id':'fixture-response', 'status':'completed', 'type':'message', 'stop_reason':'end_turn', 'content':[{'type':'text','text':'ok'}], 'output':[{'type':'message','content':[{'type':'output_text','text':'ok'}]}]})
 
-server = ThreadingHTTPServer(('127.0.0.1', 0), Fixture)
+server = LoopbackServer(('127.0.0.1', 0), Fixture)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 base = 'http://127.0.0.1:%d' % server.server_port
 config = tempfile.TemporaryDirectory()

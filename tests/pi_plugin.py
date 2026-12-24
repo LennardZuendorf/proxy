@@ -11,10 +11,10 @@ import subprocess
 import sys
 import tempfile
 import threading
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 from plugin_gateway import ANSWER, GO_MESSAGES, MARKER, PROMPT, Upstream, assert_wire, wait_for_gateway
+from loopback import LoopbackServer
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -201,7 +201,7 @@ def verify_replaced_sessions(pi, sandbox, work, env, server):
 
 def live(binary, pi):
     with tempfile.TemporaryDirectory(prefix="rproxy Pi wire ") as directory, \
-            ThreadingHTTPServer(("127.0.0.1", 0), Upstream) as server:
+            LoopbackServer(("127.0.0.1", 0), Upstream) as server:
         home = Path(directory)
         env = fixture_env(home)
         tools = home / "bin"

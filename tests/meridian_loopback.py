@@ -10,8 +10,9 @@ import tempfile
 import threading
 import time
 from copy import deepcopy
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+from loopback import LoopbackServer
 
 
 MODEL = "fixture-opus"
@@ -175,7 +176,7 @@ def run(port, upstream):
 def main(binary):
     with (
         tempfile.TemporaryDirectory() as config_home,
-        ThreadingHTTPServer(("127.0.0.1", 0), Meridian) as upstream,
+        LoopbackServer(("127.0.0.1", 0), Meridian) as upstream,
     ):
         settings = Path(config_home) / "rproxy/settings.json"
         settings.parent.mkdir(parents=True)

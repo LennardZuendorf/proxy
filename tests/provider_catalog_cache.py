@@ -8,9 +8,9 @@ import sys
 import tempfile
 import threading
 import time
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from smart_quota_routing import Fixture
+from loopback import LoopbackServer
 
 
 class Stalled(Fixture):
@@ -65,7 +65,7 @@ class Stalled(Fixture):
 
 
 def run(binary):
-    server = ThreadingHTTPServer(('127.0.0.1', 0), Stalled)
+    server = LoopbackServer(('127.0.0.1', 0), Stalled)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         with tempfile.TemporaryDirectory() as home:

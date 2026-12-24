@@ -9,8 +9,9 @@ import tempfile
 import threading
 import time
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+from loopback import LoopbackServer
 
 
 class Provider(BaseHTTPRequestHandler):
@@ -48,7 +49,7 @@ class Provider(BaseHTTPRequestHandler):
 
 @contextmanager
 def provider():
-    with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
+    with LoopbackServer(("127.0.0.1", 0), Provider) as server:
         server.calls = []
         server.gets = 0
         server.catalog_model = "claude-opus-5"

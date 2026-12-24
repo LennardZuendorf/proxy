@@ -8,8 +8,9 @@ import sys
 import tempfile
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+from loopback import LoopbackServer
 
 
 class Fixture(BaseHTTPRequestHandler):
@@ -48,7 +49,7 @@ class Fixture(BaseHTTPRequestHandler):
 
 
 def run(binary):
-    server = ThreadingHTTPServer(('127.0.0.1', 0), Fixture)
+    server = LoopbackServer(('127.0.0.1', 0), Fixture)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         with tempfile.TemporaryDirectory() as home:

@@ -11,8 +11,9 @@ import sys
 import tempfile
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+from loopback import LoopbackServer
 
 MARKER = 'fixture-prompt-8742'
 ANSWER = 'fixture-answer-8742'
@@ -70,7 +71,7 @@ class Fixture(BaseHTTPRequestHandler):
 
 
 def main(binary):
-    server = ThreadingHTTPServer(('127.0.0.1', 0), Fixture)
+    server = LoopbackServer(('127.0.0.1', 0), Fixture)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         with tempfile.TemporaryDirectory() as temp:

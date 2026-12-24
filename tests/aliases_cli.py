@@ -128,7 +128,8 @@ print('alias CLI checks passed')
 import socket
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
+from loopback import LoopbackServer
 
 class Upstream(BaseHTTPRequestHandler):
     calls = []
@@ -146,7 +147,7 @@ class Upstream(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b'data: {"type":"content_block_delta","delta":{"text":"OK"}}\n\ndata: {"type":"message_stop"}\n\n')
 
-with tempfile.TemporaryDirectory() as home, ThreadingHTTPServer(('127.0.0.1', 0), Upstream) as upstream:
+with tempfile.TemporaryDirectory() as home, LoopbackServer(('127.0.0.1', 0), Upstream) as upstream:
     thread = threading.Thread(target=upstream.serve_forever)
     thread.start()
     try:

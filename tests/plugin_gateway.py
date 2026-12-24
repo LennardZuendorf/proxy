@@ -13,9 +13,10 @@ import sys
 import tempfile
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import urlsplit
+from loopback import LoopbackServer
 
 ROOT = Path(__file__).resolve().parents[1]
 PROMPT = "Read marker.txt. Fixture prompt for the named route."
@@ -213,7 +214,7 @@ def run(binary):
     for host in ("omp", "opencode"):
         assert shutil.which(host), f"{host} must be on PATH"
     with tempfile.TemporaryDirectory(prefix="rproxy-plugin-gateway-") as directory, \
-            ThreadingHTTPServer(("127.0.0.1", 0), Upstream) as server:
+            LoopbackServer(("127.0.0.1", 0), Upstream) as server:
         home = Path(directory)
         work = home / "work"
         work.mkdir()

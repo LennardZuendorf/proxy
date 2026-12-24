@@ -4,73 +4,174 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: true
 
+env:
+  PYTHONDONTWRITEBYTECODE: '1'
+
 jobs:
-  ci:
-    name: Rust on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      spec: ${{ steps.plan.outputs.spec }}
+      lint: ${{ steps.plan.outputs.lint }}
+      test: ${{ steps.plan.outputs.test }}
+      macos: ${{ steps.plan.outputs.macos }}
+      e2e: ${{ steps.plan.outputs.e2e }}
+      menu: ${{ steps.plan.outputs.menu }}
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v6
         with:
-          python-version: '3.12'
+          fetch-depth: 0
+          persist-credentials: false
+      - id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          case $EVENT in
+            pull_request) python3 scripts/changes.py --base "$PR_BASE" ;;
+            push) python3 scripts/changes.py --base "$PUSH_BEFORE" --exact ;;
+            *) python3 scripts/changes.py --all ;;
+          esac
 
+  spec:
+    needs: changes
+    if: needs.changes.outputs.spec == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - env:
+          VIBE_VERSION: 0.9.0
+          VIBE_SHA256: 1ad53cdea70ac7afa21f6d295708b9c45e0473a5a7f4d2c63512472a4524e6c7
+        run: |
+          archive="vibe-$VIBE_VERSION-x86_64-unknown-linux-musl.tar.gz"
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 --output "$archive" \
+            "https://github.com/LennardZuendorf/vibe/releases/download/v$VIBE_VERSION/$archive"
+          echo "$VIBE_SHA256  $archive" | sha256sum --check
+          tar -xzf "$archive"
+          cd "$GITHUB_WORKSPACE"
+          "$RUNNER_TEMP/vibe" spec validate --strict
+
+  lint:
+    needs: changes
+    if: needs.changes.outputs.lint == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v6
         with:
           node-version: '24'
-
-      - name: Install formatting and lint components
-        run: rustup component add rustfmt clippy
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Lint
-        run: cargo clippy --locked --all-targets -- -D warnings
-
-      - name: Unit tests
-        run: cargo test --locked
-
-      - name: Build
-        run: cargo build --locked
-
-      - name: Packaging tests
-        run: python3 scripts/test_update_homebrew.py
-
-      - name: Shell scripts
-        if: runner.os == 'Linux'
+      - run: rustup component add rustfmt clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            crates/rproxy-menu-bar -> target
+      - name: Install actionlint
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
         run: |
-          sh -n packaging/homebrew/render
-          command -v shellcheck >/dev/null || { echo 'shellcheck missing on the runner'; exit 1; }
-          shellcheck packaging/homebrew/render
+          archive="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 --output "$archive" \
+            "https://github.com/rhysd/actionlint/releases/download/v$ACTIONLINT_VERSION/$archive"
+          echo "$ACTIONLINT_SHA256  $archive" | sha256sum --check
+          tar -xzf "$archive" actionlint
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - env:
+          MENU: ${{ needs.changes.outputs.menu }}
+        run: ./tests/lint.sh
 
-      - name: Integration tests
+  test:
+    needs: changes
+    if: needs.changes.outputs.test == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            crates/rproxy-menu-bar -> target
+      - env:
+          MENU: ${{ needs.changes.outputs.menu }}
+        run: ./tests/run.sh
+
+  test-macos:
+    name: test (macos)
+    needs: changes
+    if: needs.changes.outputs.macos == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            crates/rproxy-menu-bar -> target
+      - name: Install Codex CLI
         run: |
-          python3 tests/meridian_loopback.py target/debug/rproxy
-          python3 tests/meridian_lifecycle.py target/debug/rproxy
-          python3 tests/rig_chatgpt.py target/debug/rproxy
-          python3 tests/settings_routing.py target/debug/rproxy
-          python3 tests/provider_catalog_cache.py target/debug/rproxy
-          python3 tests/session_binding_contract.py target/debug/rproxy
-          python3 tests/background_control.py target/debug/rproxy
-          python3 tests/aliases_cli.py target/debug/rproxy
-          python3 tests/provider_setup.py target/debug/rproxy --network
+          harness_dir="$RUNNER_TEMP/rproxy-harnesses"
+          npm install --prefix "$harness_dir" --ignore-scripts --no-audit --no-fund \
+            @openai/codex@0.178.0-alpha.5
+          codex="$harness_dir/node_modules/.bin/codex"
+          version_home=$(mktemp -d "$RUNNER_TEMP/rproxy-codex-version.XXXXXX")
+          env HOME="$version_home" "$codex" --version | grep -Fx 'codex-cli 0.178.0-alpha.5'
+          echo "CODEX_BIN=$codex" >> "$GITHUB_ENV"
+      - env:
+          MENU: ${{ needs.changes.outputs.menu }}
+        run: ./tests/run.sh
 
-      - name: Install OMP, OpenCode, and Pi
-        if: runner.os == 'Linux'
-        shell: bash
+  e2e:
+    needs: changes
+    if: needs.changes.outputs.e2e == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install OMP, OpenCode, Pi and Claude Code
         run: |
           if ! command -v rg >/dev/null; then
             sudo apt-get update
@@ -91,29 +192,32 @@ jobs:
           tar -xzf opencode.tar.gz --directory bin opencode
           npm install --prefix "$harness_dir" --ignore-scripts --no-audit --no-fund \
             @earendil-works/pi-coding-agent@1.10.0
-          printf '%s\n' "$harness_dir/bin" "$harness_dir/node_modules/.bin" >> "$GITHUB_PATH"
+          # Claude Code unpacks its native binary in an install script.
+          npm install --prefix "$harness_dir/claude" --no-audit --no-fund \
+            @anthropic-ai/claude-code@2.1.358
+          printf '%s\n' "$harness_dir/bin" "$harness_dir/node_modules/.bin" \
+            "$harness_dir/claude/node_modules/.bin" >> "$GITHUB_PATH"
+      - run: ./tests/gateway.sh
 
-      - name: OMP, OpenCode, and Pi gateway tests
-        if: runner.os == 'Linux'
-        shell: bash
+  ci:
+    if: always()
+    needs: [changes, spec, lint, test, test-macos, e2e]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
         run: |
-          version_home=$(mktemp -d "$RUNNER_TEMP/rproxy-harness-versions.XXXXXX")
-          env HOME="$version_home" omp --version | grep -Fx 'omp/19.6.1'
-          env HOME="$version_home" OPENCODE_DISABLE_MODELS_FETCH=true opencode --version | grep -Fx 'opencode v2.5.1'
-          env HOME="$version_home" PI_OFFLINE=1 pi --version | grep -Fx '1.10.0'
-          python3 tests/plugin_gateway.py target/debug/rproxy
-          python3 tests/plugin_session_lifecycle.py target/debug/rproxy
-          python3 tests/pi_plugin.py target/debug/rproxy --pi "$(command -v pi)"
-          python3 tests/codex_profile.py target/debug/rproxy
-
-      - name: Codex profile and gateway tests
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          harness_dir="$RUNNER_TEMP/rproxy-harnesses"
-          npm install --prefix "$harness_dir" --ignore-scripts --no-audit --no-fund \
-            @openai/codex@0.178.0-alpha.5
-          codex="$harness_dir/node_modules/.bin/codex"
-          version_home=$(mktemp -d "$RUNNER_TEMP/rproxy-codex-version.XXXXXX")
-          env HOME="$version_home" "$codex" --version | grep -Fx 'codex-cli 0.178.0-alpha.5'
-          python3 tests/codex_profile.py target/debug/rproxy --codex "$codex"
+          python3 - <<'PY'
+          import json, os, sys
+          needs = json.loads(os.environ['NEEDS'])
+          changes = needs.pop('changes')
+          wanted = changes.get('outputs', {})
+          bad = [] if changes['result'] == 'success' else ['changes']
+          for job, data in needs.items():
+              skipped_on_purpose = wanted.get({'test-macos': 'macos'}.get(job, job)) == 'false'
+              if not (data['result'] == 'success' or data['result'] == 'skipped' and skipped_on_purpose):
+                  bad.append(job)
+          if bad:
+              sys.exit('failed: ' + ', '.join(bad))
+          PY
