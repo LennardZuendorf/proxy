@@ -1,6 +1,6 @@
 """Run native OMP and OpenCode through built rproxy and a loopback SSE upstream.
 
-Usage: python3 tests/plugin_gateway.py /path/to/rproxy
+Usage: python3 tests/e2e/plugin_gateway.py /path/to/rproxy
 """
 
 import http.client
@@ -16,9 +16,10 @@ import time
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import urlsplit
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from loopback import LoopbackServer
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 PROMPT = "Read marker.txt. Fixture prompt for the named route."
 MARKER = "rproxy-local-file-content"
 ANSWER = "rproxy-streamed-fixture-answer"

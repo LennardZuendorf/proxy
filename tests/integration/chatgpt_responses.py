@@ -1,4 +1,4 @@
-"""Run python3 tests/rig_chatgpt.py target/debug/rproxy on loopback."""
+"""Run python3 tests/integration/chatgpt_responses.py target/debug/rproxy on loopback."""
 
 import http.client
 import json
@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler
 
 from meridian_loopback import Meridian
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from loopback import LoopbackServer
 
 

@@ -1,4 +1,4 @@
-"""Synthetic native quota routing: python3 tests/native_quota_routing.py target/debug/rproxy."""
+"""Synthetic native quota routing: python3 tests/integration/native_quota_routing.py target/debug/rproxy."""
 import http.client
 import json
 import os
@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import urlsplit
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from loopback import LoopbackServer
 
 PROFILE = 'fixture-profile'

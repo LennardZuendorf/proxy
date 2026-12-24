@@ -12,15 +12,15 @@ tasks:
 
   lint:
     desc: cargo fmt and clippy, menu bar UI types and bundle, shell and workflow syntax, secret scan
-    cmds: ['./tests/lint.sh']
+    cmds: ['./scripts/lint.sh']
 
   test:
     desc: Unit and integration tests, release script tests, menu bar crate
-    cmds: ['./tests/run.sh']
+    cmds: ['./scripts/test.sh']
 
   e2e:
     desc: Drive the built binary with the pinned OMP, OpenCode, Pi and Claude Code
-    cmds: ['./tests/gateway.sh']
+    cmds: ['./scripts/e2e.sh']
 
   audit:
     desc: Known vulnerabilities in Cargo and npm dependencies (needs cargo-audit)

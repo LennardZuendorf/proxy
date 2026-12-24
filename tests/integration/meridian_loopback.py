@@ -1,4 +1,4 @@
-"""Run with python3 tests/meridian_loopback.py PATH_TO_PROXY_BINARY."""
+"""Run with python3 tests/integration/meridian_loopback.py PATH_TO_PROXY_BINARY."""
 
 import http.client
 import json
@@ -12,6 +12,7 @@ import time
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from loopback import LoopbackServer
 
 

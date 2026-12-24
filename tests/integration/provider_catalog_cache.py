@@ -9,7 +9,8 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from smart_quota_routing import Fixture
+from intelligent_routing import Fixture
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from loopback import LoopbackServer
 
 

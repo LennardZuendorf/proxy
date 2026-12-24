@@ -5,10 +5,10 @@ CI (`.github/workflows/ci.yml`) and `task check` run the same scripts.
 | Job | Task | Script | What it runs |
 |---|---|---|---|
 | `spec` | `task spec` | `vibe spec validate --strict` | The `docs/spec/` tree |
-| `lint` | `task lint` | `tests/lint.sh` | `cargo fmt` and clippy (CLI and menu bar crate), menu bar UI type check and bundle, `shellcheck`, `actionlint`, secret scan of `HEAD` |
-| `test` | `task test` | `tests/run.sh` | `cargo test`, the integration suites against the built binary, the release script tests, the menu bar crate tests |
-| `test (macos)` | `task test` on a Mac | `tests/run.sh` | The same, with the macOS code and app compiled and a turn through the real Codex CLI (`CODEX_BIN`) |
-| `e2e` | `task e2e` | `tests/gateway.sh` | The built binary driven by real OMP, OpenCode, Pi and Claude Code through the plugins, the installer and named routes |
+| `lint` | `task lint` | `scripts/lint.sh` | `cargo fmt` and clippy (CLI and menu bar crate), menu bar UI type check and bundle, `shellcheck`, `actionlint`, secret scan of `HEAD` |
+| `test` | `task test` | `scripts/test.sh` | `cargo test`, `tests/integration/` against the built binary, the release script tests, the menu bar crate tests |
+| `test (macos)` | `task test` on a Mac | `scripts/test.sh` | The same, with the macOS code and app compiled and a turn through the real Codex CLI (`CODEX_BIN`) |
+| `e2e` | `task e2e` | `scripts/e2e.sh` | `tests/e2e/`: the built binary driven by real OMP, OpenCode, Pi and Claude Code through the plugins, the installer and named routes |
 | `ci` | | | Fails unless every job passed or was skipped on purpose. It is the check to require |
 
 `weekly.yml` runs `task audit` (known-vulnerable Cargo and npm dependencies).
@@ -27,6 +27,8 @@ pass `-- --base <ref>` for another base or `-- --all` for everything.
 | `plugins/` | `lint`, `test`, `e2e` |
 | `crates/rproxy-menu-bar/` | `lint`, `test`, `test (macos)` |
 | Release scripts, `packaging/`, release tests | `lint`, `test` |
+| `tests/integration/` | `lint`, `test`, `test (macos)` |
+| `tests/e2e/` | `lint`, `e2e` |
 | Anything else, or a failed comparison | everything |
 
 ## Prerequisites

@@ -1,6 +1,6 @@
 """Install a dedicated Codex profile and optionally run a real Responses tool round trip.
 
-Run: python3 tests/codex_profile.py target/debug/rproxy [--codex /path/to/codex]
+Run: python3 tests/integration/codex_profile.py target/debug/rproxy [--codex /path/to/codex]
 """
 
 import argparse
@@ -15,6 +15,8 @@ import time
 import tomllib
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import urlsplit
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from loopback import LoopbackServer
 
 

@@ -11,7 +11,7 @@ import shlex
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 parser = argparse.ArgumentParser()
 parser.add_argument('binary')
 parser.add_argument('--installation', choices=['native', 'rproxy'], required=True)
@@ -407,6 +407,8 @@ import select
 import threading
 from urllib.parse import urlsplit
 from http.server import BaseHTTPRequestHandler
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from loopback import LoopbackServer
 
 def assert_messages_tool_link(body):
