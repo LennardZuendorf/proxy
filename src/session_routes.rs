@@ -8,19 +8,43 @@ use std::{
 
 const LEASE: u64 = 10 * 60;
 const RETENTION: u64 = 30 * 24 * 60 * 60;
+/// How often an observed target that stays the same is written again, so that a
+/// session in use does not expire.
+const REFRESH: u64 = 60 * 60;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct SessionKey {
     pub namespace: String,
     pub session: String,
+    /// Set for implicit sessions, which bind once per route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
 }
 impl SessionKey {
     pub fn new(namespace: impl Into<String>, session: impl Into<String>) -> Self {
         Self {
             namespace: namespace.into(),
             session: session.into(),
+            route: None,
         }
     }
+    pub fn on_route(mut self, route: &str) -> Self {
+        self.route = Some(route.into());
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionState {
+    New,
+    Continue,
+    /// The client sends only a session ID, so a missing binding is created.
+    Implicit,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Identity {
+    pub key: SessionKey,
+    pub state: SessionState,
 }
 
 /// All fields must be non-secret routing metadata. `account` must be a non-secret
@@ -56,13 +80,32 @@ impl Target {
         }
     }
 }
+fn held() -> bool {
+    true
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Binding {
     pub target: Target,
+    /// False when the target only answered last on a route in `default` mode,
+    /// which does not hold its sessions.
+    #[serde(default = "held")]
+    pub held: bool,
     pub committed: bool,
     pub last_activity: u64,
     pub lease_until: u64,
     pub reservations: Vec<Reservation>,
+}
+impl Binding {
+    /// Whether the session may go on with this target under its current account.
+    pub fn covers(&self, target: &Target) -> bool {
+        let old = &self.target;
+        old.connection == target.connection
+            && old.model == target.model
+            && old.effort == target.effort
+            && (old.account == target.account
+                // `default` mode knows a native account only by its connection.
+                || (!self.held && old.account == target.connection))
+    }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Reservation {
@@ -152,7 +195,8 @@ impl SessionRoutes {
         }
         Ok(routes)
     }
-    /// Hold this guard through first dispatch and commit or definitive failure.
+    /// Hold this guard until the binding is committed: through the first dispatch
+    /// and its commit or definitive failure. A committed binding needs no guard.
     pub async fn acquire_start(&self, key: &SessionKey) -> StartGuard<'_> {
         let gate = {
             let mut gates = self.gates.lock().unwrap();
@@ -278,12 +322,15 @@ impl SessionRoutes {
             return Err(RouteError::Recovery);
         }
         let old = pos.map(|i| &next.entries[i].1);
-        if old.is_some_and(|b| b.target.alias != alias || b.target.mode != mode) {
+        if old.is_some_and(|b| b.target.alias != alias || (b.held && b.target.mode != mode)) {
             return Err(RouteError::ChangedRoute);
         }
         let (target, reservations) =
             choose(&Self::counts(&next, now, Some(key)), old).ok_or(RouteError::Unavailable)?;
-        if target.alias != alias || target.mode != mode || old.is_some_and(|b| b.target != target) {
+        if target.alias != alias
+            || target.mode != mode
+            || old.is_some_and(|b| b.held && b.target != target)
+        {
             return Err(RouteError::ChangedRoute);
         }
         if reservations
@@ -293,8 +340,9 @@ impl SessionRoutes {
             return Err(RouteError::Unavailable);
         }
         let binding = Binding {
+            committed: old.is_some_and(|b| b.committed && b.covers(&target)),
             target,
-            committed: old.is_some_and(|b| b.committed),
+            held: true,
             last_activity: now,
             lease_until: now.saturating_add(LEASE),
             reservations,
@@ -310,6 +358,48 @@ impl SessionRoutes {
         }
         *state = next;
         Ok(binding)
+    }
+    /// Remember the target that answered without holding the session to it. A held
+    /// binding stays as it is, so this needs no `acquire_start`.
+    pub fn observe(&self, key: &SessionKey, target: Target, now: u64) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let known = state
+            .entries
+            .iter()
+            .find(|(k, b)| k == key && Self::retained(&state, k, b, now));
+        if known.is_some_and(|(_, b)| {
+            b.held || (b.target == target && now.saturating_sub(b.last_activity) < REFRESH)
+        }) {
+            return Ok(());
+        }
+        let mut next = state.clone();
+        next.entries
+            .retain(|(k, b)| k != key && Self::retained(&state, k, b, now));
+        let binding = Binding {
+            target,
+            held: false,
+            committed: true,
+            last_activity: now,
+            lease_until: 0,
+            reservations: vec![],
+        };
+        next.entries.push((key.clone(), binding));
+        self.save(&next)?;
+        *state = next;
+        Ok(())
+    }
+    /// Drop an entry that the session can no longer use, if it still has this
+    /// target. Hold the start guard.
+    pub fn forget(&self, key: &SessionKey, target: &Target) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let mut next = state.clone();
+        next.entries
+            .retain(|(k, b)| k != key || b.target != *target);
+        if next.entries.len() != state.entries.len() {
+            self.save(&next)?;
+            *state = next;
+        }
+        Ok(())
     }
     pub fn commit(&self, key: &SessionKey, now: u64) -> Result<Binding, RouteError> {
         let mut state = self.state.lock().unwrap();
@@ -359,6 +449,7 @@ impl SessionRoutes {
         }
         let binding = Binding {
             target,
+            held: true,
             committed: false,
             last_activity: now,
             lease_until: now.saturating_add(LEASE),
@@ -622,6 +713,126 @@ mod tests {
                 .get(&key)
                 .is_none()
         );
+        assert!(SessionRoutes::open(path).unwrap().get(&key).is_none());
+    }
+    #[test]
+    fn observed_target_binds_after_mode_change() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("routes");
+        let routes = SessionRoutes::open(path.clone()).unwrap();
+        let key = SessionKey::new("c", "s");
+        let seen = Target::new("conn", "conn", "model", "", "default", "alias");
+        routes.observe(&key, seen.clone(), 1).unwrap();
+        let observed = routes.get(&key).unwrap();
+        assert!(!observed.held && observed.reservations.is_empty());
+        assert_eq!(observed.target, seen);
+        assert!(routes.preview(1, |counts| counts.is_empty()));
+
+        // The other modes know the account behind the connection.
+        let bound = Target::new("conn", "account", "model", "", "intelligent", "alias");
+        let binding = routes
+            .begin_or_resume(&key, "alias", "intelligent", true, 2, |_, old| {
+                assert!(old.unwrap().covers(&bound));
+                Some((bound.clone(), grants()))
+            })
+            .unwrap();
+        assert!(binding.held && binding.committed);
+        assert_eq!(
+            SessionRoutes::open(path).unwrap().get(&key),
+            Some(binding.clone())
+        );
+        // From here on a request on a default route leaves the binding alone.
+        routes.observe(&key, seen, 3).unwrap();
+        assert_eq!(routes.get(&key), Some(binding));
+    }
+    #[test]
+    fn another_target_than_the_observed_one_starts_uncommitted() {
+        let d = tempfile::tempdir().unwrap();
+        let routes = SessionRoutes::open(d.path().join("routes")).unwrap();
+        let key = SessionKey::new("c", "s");
+        routes.observe(&key, t("old-credential"), 1).unwrap();
+        let binding = routes
+            .begin_or_resume(&key, "alias", "mode", false, 2, |_, old| {
+                assert!(!old.unwrap().covers(&t("new-credential")));
+                Some((t("new-credential"), grants()))
+            })
+            .unwrap();
+        assert!(binding.held && !binding.committed);
+    }
+    #[test]
+    fn observe_writes_only_on_change() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("routes");
+        let routes = SessionRoutes::open(path.clone()).unwrap();
+        let key = SessionKey::new("c", "s");
+        let written = |target: &str, now| {
+            let _ = fs::remove_file(&path);
+            routes.observe(&key, t(target), now).unwrap();
+            path.exists()
+        };
+        assert!(written("g", 1));
+        assert!(!written("g", REFRESH));
+        assert!(written("g", REFRESH + 1));
+        assert!(!written("g", REFRESH + 2));
+        assert!(written("h", REFRESH + 3));
+        // Entries expire like bindings.
+        assert!(routes.get_at(&key, REFRESH + 3 + RETENTION).is_none());
+    }
+    #[test]
+    fn failed_observe_changes_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let routes = SessionRoutes::open(d.path().join("missing/routes")).unwrap();
+        let key = SessionKey::new("c", "s");
+        assert!(routes.observe(&key, t("g"), 1).is_err());
+        assert!(routes.get(&key).is_none());
+    }
+    #[test]
+    fn old_store_loads_as_held() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("routes");
+        fs::write(
+            &path,
+            r#"{"entries":[[{"namespace":"c","session":"s"},{"target":{"connection":"connection",
+            "account":"g","model":"model","effort":"","mode":"mode","alias":"alias"},"committed":true,
+            "last_activity":1,"lease_until":1,"reservations":[]}]]}"#,
+        )
+        .unwrap();
+        let routes = SessionRoutes::open(path).unwrap();
+        assert!(routes.get(&SessionKey::new("c", "s")).unwrap().held);
+    }
+    #[test]
+    fn implicit_sessions_are_keyed_by_route() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("routes");
+        let routes = SessionRoutes::open(path.clone()).unwrap();
+        let keys = [
+            SessionKey::new("c", "s"),
+            SessionKey::new("c", "s").on_route("one"),
+            SessionKey::new("c", "s").on_route("two"),
+        ];
+        for (i, key) in keys.iter().enumerate() {
+            routes.observe(key, t(&i.to_string()), 1).unwrap();
+        }
+        let routes = SessionRoutes::open(path).unwrap();
+        for (i, key) in keys.iter().enumerate() {
+            assert_eq!(routes.get(key).unwrap().target, t(&i.to_string()));
+        }
+    }
+    #[test]
+    fn forget_removes_only_the_given_target() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("routes");
+        let routes = SessionRoutes::open(path.clone()).unwrap();
+        let key = SessionKey::new("c", "s");
+        routes
+            .begin_or_resume(&key, "alias", "mode", false, 1, |_, _| {
+                Some((t("g"), grants()))
+            })
+            .unwrap();
+        routes.forget(&key, &t("replaced")).unwrap();
+        assert!(routes.get(&key).is_some());
+        routes.forget(&key, &t("g")).unwrap();
+        assert!(routes.get(&key).is_none());
         assert!(SessionRoutes::open(path).unwrap().get(&key).is_none());
     }
 }

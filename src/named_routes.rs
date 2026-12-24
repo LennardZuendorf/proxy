@@ -6,7 +6,10 @@ use crate::{
     quota::{Freshness, QuotaAccountKey, QuotaSnapshot},
     route_policy::{self, BillingEligibility, Candidate, Classification, RouteDecision},
     routing::SentModel,
-    session_routes::{Reservation, SessionKey, Target},
+    session_routes::{
+        Binding, Identity, Reservation, RouteError, SessionKey, SessionRoutes, SessionState,
+        StartGuard, Target,
+    },
     settings::{ConnectionProvider, RouteConfig, RouteMode, RouteTarget, Settings},
 };
 use axum::{
@@ -46,6 +49,30 @@ fn now() -> u64 {
 }
 fn error(status: StatusCode, message: &str) -> Response {
     api_error(status, "api_error", message)
+}
+fn no_eligible_route() -> Response {
+    error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "No eligible route is available.",
+    )
+}
+fn lost_binding() -> Response {
+    error(
+        StatusCode::CONFLICT,
+        "Session route is unavailable; start a new session.",
+    )
+}
+fn not_saved() -> Response {
+    error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Could not save session route.",
+    )
+}
+fn target_not_ready() -> Response {
+    error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "The provider of this session is not available right now. Retry, or start a new session.",
+    )
 }
 fn mode_name(mode: RouteMode) -> &'static str {
     match mode {
@@ -429,23 +456,65 @@ fn session_identity(headers: &HeaderMap) -> Result<SessionKey, ()> {
     Ok(SessionKey::new(client, id))
 }
 
-fn metadata(headers: &HeaderMap) -> Result<Option<(SessionKey, bool)>, ()> {
-    let Some(state) = headers.get("x-rproxy-session-state") else {
-        return Ok(None);
-    };
-    if headers.get_all("x-rproxy-session-state").iter().count() != 1 {
-        return Err(());
+/// The session a request on this route may bind. A client with a session ID but no
+/// state has none, except Claude Code and Pi, which never send a state.
+fn identify(headers: &HeaderMap, route: &str) -> Result<Option<Identity>, ()> {
+    if let Some(state) = headers.get("x-rproxy-session-state") {
+        if headers.get_all("x-rproxy-session-state").iter().count() != 1 {
+            return Err(());
+        }
+        let state = match state.to_str().map_err(|_| ())? {
+            "continue" => SessionState::Continue,
+            "new" => SessionState::New,
+            _ => return Err(()),
+        };
+        return Ok(Some(Identity {
+            key: session_identity(headers)?,
+            state,
+        }));
     }
-    let continuation = match state.to_str().map_err(|_| ())? {
-        "continue" => true,
-        "new" => false,
-        _ => return Err(()),
+    let key = if headers.contains_key("x-rproxy-session") {
+        session_identity(headers)
+            .ok()
+            .filter(|key| key.namespace == "pi")
+    } else {
+        let mut ids = headers.get_all("x-claude-code-session-id").iter();
+        match (ids.next().and_then(|id| id.to_str().ok()), ids.next()) {
+            (Some(id), None) if !id.is_empty() && id.len() <= 256 => {
+                Some(SessionKey::new("claude-code", id))
+            }
+            _ => None,
+        }
     };
-    Ok(Some((session_identity(headers)?, continuation)))
+    Ok(key.map(|key| Identity {
+        key: key.on_route(route),
+        state: SessionState::Implicit,
+    }))
+}
+/// The key under which a session is looked up or observed, with or without a state.
+fn session_key(headers: &HeaderMap, route: &str) -> Option<SessionKey> {
+    match identify(headers, route) {
+        Ok(Some(identity)) => Some(identity.key),
+        _ => session_identity(headers).ok(),
+    }
 }
 
 pub(crate) fn explicit_continuation(headers: &HeaderMap) -> bool {
-    matches!(metadata(headers), Ok(Some((_, true))))
+    matches!(
+        identify(headers, ""),
+        Ok(Some(Identity {
+            state: SessionState::Continue,
+            ..
+        }))
+    )
+}
+/// The configured target an entry stands for, if the route still lists it.
+fn listed<'a>(route: &'a RouteConfig, target: &Target) -> Option<&'a RouteTarget> {
+    route.all_targets().find(|spec| {
+        spec.connection == target.connection
+            && spec.model == target.model
+            && spec.effort.as_deref().unwrap_or("") == target.effort
+    })
 }
 
 fn bound(mut response: Response) -> Response {
@@ -554,11 +623,13 @@ async fn send(
             {
                 Err(HostedError::Throttled { retry_at: None })
             }
-            StatusCode::BAD_REQUEST => Err(HostedError::InvalidRequest),
             StatusCode::UNAUTHORIZED => Err(HostedError::Unauthorized),
             StatusCode::FORBIDDEN => Err(HostedError::Forbidden),
             StatusCode::PAYMENT_REQUIRED => Err(HostedError::Payment),
             status if status.is_success() => Ok(response),
+            status if status.is_client_error() && status != StatusCode::TOO_MANY_REQUESTS => {
+                Err(HostedError::InvalidRequest)
+            }
             status
                 if status.is_server_error()
                     && response
@@ -645,6 +716,15 @@ fn definitive(err: &HostedError) -> bool {
             | HostedError::GoQuota { .. }
     )
 }
+/// Whether a native target certainly is not working on the request: it rejected the
+/// request, or rproxy had no usable credential to send it with.
+fn native_rejection(response: &Response) -> bool {
+    response.status().is_client_error()
+        || response
+            .extensions()
+            .get::<crate::routing::NoFallback>()
+            .is_some()
+}
 /// The response for the client, and whether it is a definitive rejection. `None`
 /// when a native target turns out to be one of `sent`, the models its connection
 /// already got for this request.
@@ -665,7 +745,8 @@ async fn redispatch(
         let response =
             crate::routing::attempt(proxy, &target, item.branch, uri, headers, payload, sent)
                 .await?;
-        return Some((response, false));
+        let rejected = native_rejection(&response);
+        return Some((response, rejected));
     }
     Some(match send(proxy, item, uri, headers, payload).await {
         Ok(response) => (response, false),
@@ -708,6 +789,110 @@ fn next_target(
     let same_provider = items[*tried.last()?].provider == items[next].provider;
     portability::portable(payload, same_provider).then_some(next)
 }
+/// A session that binds on this request or already has a binding.
+struct Session<'a> {
+    store: &'a SessionRoutes,
+    identity: Identity,
+    guard: StartGuard<'a>,
+    entry: Option<Binding>,
+}
+/// `None` when the request routes without a session. That includes a session on a
+/// default route, which only remembers its last target, unless a binding from
+/// another mode still holds it.
+async fn open_session<'a>(
+    proxy: &'a Proxy,
+    identity: Identity,
+    name: &str,
+    default_mode: bool,
+    protocol: &str,
+) -> Result<Option<Session<'a>>, Response> {
+    let continuation = identity.state == SessionState::Continue;
+    let Some(store) = proxy.sessions.as_deref() else {
+        return match identity.state {
+            SessionState::Continue => Err(lost_binding()),
+            SessionState::New if !default_mode => Err(error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Session routing is unavailable.",
+            )),
+            _ => Ok(None),
+        };
+    };
+    let mut guard = None;
+    let (guard, entry) = loop {
+        let entry = store.get_at(&identity.key, now());
+        if default_mode && !entry.as_ref().is_some_and(|b| b.held) {
+            let known = entry.is_some_and(|b| b.target.alias == name);
+            return if continuation && !known {
+                Err(lost_binding())
+            } else {
+                Ok(None)
+            };
+        }
+        if let Some(guard) = guard.take() {
+            break (guard, entry);
+        }
+        guard = Some(store.acquire_start(&identity.key).await);
+    };
+    if continuation && entry.is_none() {
+        return Err(lost_binding());
+    }
+    if entry.as_ref().is_some_and(|b| {
+        b.held
+            && (b.target.alias != name || b.target.protocol.as_ref().is_some_and(|p| p != protocol))
+    }) {
+        return Err(error(
+            StatusCode::CONFLICT,
+            "Session route changed; start a new session.",
+        ));
+    }
+    Ok(Some(Session {
+        store,
+        identity,
+        guard,
+        entry,
+    }))
+}
+enum Unfit {
+    /// The route no longer has or allows the target, or its credential changed.
+    Gone,
+    /// The daemon does not have a current catalog or account for the target yet.
+    NotReady,
+}
+/// The target an entry stands for, prepared for the mode the session runs in.
+fn bound_target(
+    proxy: &Proxy,
+    settings: &Settings,
+    name: &str,
+    binding: &Binding,
+    requirements: Requirements<'_>,
+) -> Result<(RouteMode, OptionTarget), Unfit> {
+    let route = settings.routes.get(name).ok_or(Unfit::Gone)?;
+    if binding.target.alias != name {
+        return Err(Unfit::Gone);
+    }
+    let spec = listed(route, &binding.target).ok_or(Unfit::Gone)?;
+    let held_in = binding.held.then(|| mode_from(&binding.target.mode));
+    let mode = settings.effective_mode(name, held_in.flatten());
+    let requirements = Requirements {
+        binding: Some(&binding.target),
+        ..requirements
+    };
+    let item =
+        prepare_target(proxy, settings, route, spec, mode, requirements).map_err(|reason| {
+            match reason {
+                "catalog_pending"
+                | "catalog_stale"
+                | "catalog_unavailable"
+                | "account_unverified" => Unfit::NotReady,
+                _ => Unfit::Gone,
+            }
+        })?;
+    if binding.covers(&target(&item, name, mode)) {
+        Ok((mode, item))
+    } else {
+        Err(Unfit::Gone)
+    }
+}
 pub async fn inference(
     proxy: &Proxy,
     settings: &Settings,
@@ -716,52 +901,30 @@ pub async fn inference(
     headers: &HeaderMap,
     payload: Map<String, Value>,
 ) -> Response {
-    let requested_metadata = match metadata(headers) {
-        // In 0.3.0 session headers meant nothing on an alias.
-        _ if settings.is_v0_alias(name) => None,
-        Ok(value) => value,
-        Err(()) => return error(StatusCode::BAD_REQUEST, "Invalid session metadata."),
-    };
-    let _guard = if let (Some((key, _)), Some(sessions)) = (&requested_metadata, &proxy.sessions) {
-        Some(sessions.acquire_start(key).await)
-    } else {
-        None
-    };
-    let existing = requested_metadata
-        .as_ref()
-        .and_then(|(key, _)| proxy.sessions.as_ref()?.get_at(key, now()));
-    if requested_metadata
-        .as_ref()
-        .is_some_and(|(_, continuation)| *continuation)
-        && existing.is_none()
-    {
-        return error(
-            StatusCode::CONFLICT,
-            "Session route is unavailable; start a new session.",
-        );
-    }
+    // In 0.3.0 session headers meant nothing on an alias.
+    let v0_alias = settings.is_v0_alias(name);
+    let configured_mode = settings.effective_mode(name, None);
+    let default_mode = v0_alias || configured_mode == RouteMode::Default;
     let protocol = uri.path().to_string();
-    if existing.as_ref().is_some_and(|binding| {
-        binding.target.alias != name
-            || binding
-                .target
-                .protocol
-                .as_ref()
-                .is_some_and(|stored| stored != &protocol)
-    }) {
-        return error(
-            StatusCode::CONFLICT,
-            "Session route changed; start a new session.",
+    let mut session = match identify(headers, name) {
+        Ok(Some(identity)) if !v0_alias => {
+            match open_session(proxy, identity, name, default_mode, &protocol).await {
+                Ok(session) => session,
+                Err(response) => return response,
+            }
+        }
+        Err(()) if !v0_alias => {
+            return error(StatusCode::BAD_REQUEST, "Invalid session metadata.");
+        }
+        _ => None,
+    };
+    if uri.path() == "/v1/messages" && !settings.speaks_messages(name) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "This route requires the Responses API. Run Connect to update your client.",
         );
     }
-    let existing_mode = existing
-        .as_ref()
-        .and_then(|binding| mode_from(&binding.target.mode));
-    let mode = if requested_metadata.is_some() {
-        existing_mode.unwrap_or_else(|| settings.effective_mode(name, None))
-    } else {
-        RouteMode::Default
-    };
     let requirements = Requirements {
         protocol: if uri.path() == "/v1/messages" {
             Protocol::Messages
@@ -772,9 +935,46 @@ pub async fn inference(
             .get("tools")
             .and_then(Value::as_array)
             .is_some_and(|a| !a.is_empty()),
-        binding: existing.as_ref().map(|binding| &binding.target),
+        binding: None,
     };
-    let mut items = prepare(proxy, settings, name, mode, requirements).items;
+    let mut bound_to = None;
+    if let Some(Session {
+        store,
+        identity,
+        entry: Some(binding),
+        ..
+    }) = &session
+    {
+        let implicit = identity.state == SessionState::Implicit;
+        match bound_target(proxy, settings, name, binding, requirements) {
+            Ok(found) => bound_to = Some(found),
+            Err(Unfit::NotReady) if implicit => return target_not_ready(),
+            Err(_) if !implicit && (binding.held || identity.state == SessionState::Continue) => {
+                return lost_binding();
+            }
+            // The session binds afresh.
+            Err(_) => {
+                if store.forget(&identity.key, &binding.target).is_err() {
+                    return not_saved();
+                }
+                if default_mode {
+                    session = None;
+                }
+            }
+        }
+    }
+    let (mode, mut items) = match bound_to {
+        Some((mode, item)) => (mode, vec![item]),
+        None => {
+            let mode = if session.is_some() {
+                configured_mode
+            } else {
+                RouteMode::Default
+            };
+            let prepared = prepare(proxy, settings, name, mode, requirements);
+            (mode, prepared.items)
+        }
+    };
     let configured = settings
         .routes
         .get(name)
@@ -799,40 +999,14 @@ pub async fn inference(
             |i| !matches!(&i.transport, Transport::Hosted(t) if t.provider() == HostedProvider::Go),
         );
     }
-    if uri.path() == "/v1/messages" && !settings.speaks_messages(name) {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "This route requires the Responses API. Run Connect to update your client.",
-        );
-    }
-    let metadata = if mode == RouteMode::Default {
-        None
-    } else {
-        requested_metadata
-    };
     if items.is_empty() {
-        return if existing.is_some() {
-            error(
-                StatusCode::CONFLICT,
-                "Session route is unavailable; start a new session.",
-            )
-        } else {
-            error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "No eligible route is available.",
-            )
-        };
+        return no_eligible_route();
     }
-    let Some((key, continuation)) = metadata else {
+    let Some(session) = session else {
         let decision = decide(proxy, &items, RouteMode::Default, &Default::default(), &[]);
         let Some(mut i) = decision.selected else {
-            return exhausted(proxy, &items, RouteMode::Default, configured).unwrap_or_else(|| {
-                error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "No eligible route is available.",
-                )
-            });
+            return exhausted(proxy, &items, RouteMode::Default, configured)
+                .unwrap_or_else(no_eligible_route);
         };
         // Skipping an exhausted first target is a move. History that cannot move
         // goes to that target, which answers with its own limit error. A target
@@ -883,75 +1057,75 @@ pub async fn inference(
                 (i, response) = (next, reply);
             }
         }
+        if default_mode
+            && response.status().is_success()
+            && let (Some(sessions), Some(key)) = (&proxy.sessions, session_key(headers, name))
+            && let Err(err) =
+                sessions.observe(&key, target(&items[i], name, RouteMode::Default), now())
+        {
+            eprintln!(
+                "Could not remember the target of a session: {}.",
+                err.kind()
+            );
+        }
         return response;
     };
-    let Some(sessions) = &proxy.sessions else {
-        return error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Session routing is unavailable.",
-        );
+    let Session {
+        store: sessions,
+        identity: Identity { key, state },
+        guard,
+        ..
+    } = session;
+    let implicit = state == SessionState::Implicit;
+    let session_target = |item: &OptionTarget| {
+        let mut t = target(item, name, mode);
+        // An implicit session may use both protocols.
+        t.protocol = (!implicit).then(|| protocol.clone());
+        t
     };
+    let mut picked = None;
     let mut created = false;
     let mut none_usable = false;
     let binding = sessions.begin_or_resume(
         &key,
         name,
         mode_name(mode),
-        continuation,
+        state == SessionState::Continue,
         now(),
         |counts, old| {
             if let Some(old) = old {
-                return items
+                let i = items
                     .iter()
-                    .find(|x| {
-                        let mut t = target(x, name, mode);
-                        t.protocol = old.target.protocol.clone();
-                        t == old.target
-                            && old.target.protocol.as_ref().is_none_or(|p| p == &protocol)
-                    })
-                    .map(|item| (old.target.clone(), grants(item)));
+                    .position(|x| old.covers(&target(x, name, mode)))?;
+                picked = Some(i);
+                let next = if old.held {
+                    old.target.clone()
+                } else {
+                    session_target(&items[i])
+                };
+                return Some((next, grants(&items[i])));
             }
             created = true;
             let decision = decide(proxy, &items, mode, counts, &[]);
-            let next = spread_choice(&items, &decision, |pool| proxy.spread.pick(name, pool));
-            none_usable = next.is_none();
-            let i = next?;
-            {
-                let mut t = target(&items[i], name, mode);
-                t.protocol = Some(protocol.clone());
-                Some((t, grants(&items[i])))
-            }
+            picked = spread_choice(&items, &decision, |pool| proxy.spread.pick(name, pool));
+            none_usable = picked.is_none();
+            let i = picked?;
+            Some((session_target(&items[i]), grants(&items[i])))
         },
     );
-    let Ok(binding) = binding else {
-        if none_usable {
-            return exhausted(proxy, &items, mode, configured).unwrap_or_else(|| {
-                error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "No eligible route is available.",
-                )
-            });
+    let (binding, mut i) = match (binding, picked) {
+        (Ok(binding), Some(i)) => (binding, i),
+        _ if none_usable => {
+            return exhausted(proxy, &items, mode, configured).unwrap_or_else(no_eligible_route);
         }
-        return error(
-            StatusCode::CONFLICT,
-            "Session route is unavailable; start a new session.",
-        );
+        // An implicit session never sees a conflict, which it could not act on.
+        (Err(RouteError::Persistence(_)), _) if implicit => return not_saved(),
+        _ if implicit => return target_not_ready(),
+        _ => return lost_binding(),
     };
-    let Some(mut i) = items.iter().position(|x| {
-        let mut t = target(x, name, mode);
-        t.protocol = binding.target.protocol.clone();
-        t == binding.target
-            && binding
-                .target
-                .protocol
-                .as_ref()
-                .is_none_or(|p| p == &protocol)
-    }) else {
-        return error(
-            StatusCode::CONFLICT,
-            "Session route changed; start a new session.",
-        );
-    };
+    // Once the binding is saved, requests of one session need not wait for each
+    // other. From here on this request no longer writes to it.
+    let _guard = (!binding.committed).then_some(guard);
     let mut tried = vec![i];
     let (mut response, mut rejected) =
         dispatch(proxy, &items[i], uri, headers, payload.clone()).await;
@@ -970,9 +1144,7 @@ pub async fn inference(
                 &payload,
             )?;
             next = Some(n);
-            let mut t = target(&items[n], name, mode);
-            t.protocol = Some(protocol.clone());
-            Some((t, grants(&items[n])))
+            Some((session_target(&items[n]), grants(&items[n])))
         });
         let (Ok(_), Some(next)) = (replaced, next) else {
             break;
@@ -982,11 +1154,8 @@ pub async fn inference(
         (response, rejected) = dispatch(proxy, &items[i], uri, headers, payload.clone()).await;
     }
     if response.status().is_success() {
-        if sessions.commit(&key, now()).is_err() {
-            return error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Could not save session route.",
-            );
+        if !binding.committed && sessions.commit(&key, now()).is_err() {
+            return not_saved();
         }
         return bound(response);
     }
@@ -997,9 +1166,9 @@ pub async fn inference(
     response
 }
 pub async fn binding(State(proxy): State<Proxy>, uri: Uri, headers: HeaderMap) -> Response {
-    let Ok(key) = session_identity(&headers) else {
+    if session_key(&headers, "").is_none() {
         return error(StatusCode::BAD_REQUEST, "Invalid session identity.");
-    };
+    }
     let Ok(query) = rig_reqwest::reqwest::Url::parse(&format!(
         "http://localhost/?{}",
         uri.query().unwrap_or_default()
@@ -1040,7 +1209,20 @@ pub async fn binding(State(proxy): State<Proxy>, uri: Uri, headers: HeaderMap) -
         .resolve(&alias)
         .map(|(name, _)| name)
         .filter(|name| !settings.is_v0_alias(name));
-    let state = match sessions.get_at(&key, now()) {
+    let binds = route.is_some_and(|name| settings.effective_mode(name, None) != RouteMode::Default);
+    let entry = session_key(&headers, route.unwrap_or(&alias))
+        .and_then(|key| sessions.get_at(&key, now()))
+        // An observed target counts once its route binds, if it is still there.
+        .filter(|b| {
+            b.held
+                || (binds
+                    && route == Some(&b.target.alias)
+                    && settings
+                        .routes
+                        .get(&b.target.alias)
+                        .is_some_and(|route| listed(route, &b.target).is_some()))
+        });
+    let state = match entry {
         Some(binding)
             if route != Some(&binding.target.alias)
                 || binding
@@ -1053,11 +1235,7 @@ pub async fn binding(State(proxy): State<Proxy>, uri: Uri, headers: HeaderMap) -
         }
         Some(binding) if binding.committed => "bound",
         Some(_) => "pending",
-        None if route
-            .is_some_and(|name| settings.effective_mode(name, None) != RouteMode::Default) =>
-        {
-            "unbound"
-        }
+        None if binds => "unbound",
         None => "unmanaged",
     };
     (
@@ -1074,7 +1252,7 @@ pub async fn sessions(State(proxy): State<Proxy>) -> impl IntoResponse {
             Json(json!({"error":"Session routing is unavailable"})),
         );
     };
-    let entries: Vec<_> = sessions.list_at(now()).into_iter().map(|(_,b)| json!({"alias":b.target.alias,"connection":b.target.connection,"model":b.target.model,"effort":b.target.effort,"mode":b.target.mode,"last_activity":b.last_activity})).collect();
+    let entries: Vec<_> = sessions.list_at(now()).into_iter().filter(|(_, b)| b.held).map(|(_,b)| json!({"alias":b.target.alias,"connection":b.target.connection,"model":b.target.model,"effort":b.target.effort,"mode":b.target.mode,"last_activity":b.last_activity})).collect();
     (StatusCode::OK, Json(json!({"sessions":entries})))
 }
 pub async fn explain(State(proxy): State<Proxy>, uri: Uri) -> impl IntoResponse {
@@ -1163,4 +1341,54 @@ pub async fn explain(State(proxy): State<Proxy>, uri: Uri) -> impl IntoResponse 
     Json(
         json!({"alias":alias,"mode":mode_name(mode),"decision":selected.map(|i| json!({"connection":items[i].spec.connection,"model":items[i].spec.model})).unwrap_or(Value::Null),"candidates":rows}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn native_rejections_are_definitive() {
+        let answer = |status: u16| error(StatusCode::from_u16(status).unwrap(), "fixture");
+        for status in [400, 401, 403, 404, 429] {
+            assert!(native_rejection(&answer(status)), "{status}");
+        }
+        for status in [200, 500, 502, 503, 529] {
+            assert!(!native_rejection(&answer(status)), "{status}");
+        }
+        let mut no_credential = answer(502);
+        no_credential
+            .extensions_mut()
+            .insert(crate::routing::NoFallback);
+        assert!(native_rejection(&no_credential));
+    }
+    #[test]
+    fn only_claude_code_and_pi_are_implicit() {
+        let identity = |pairs: &[(&'static str, &str)]| {
+            let headers = pairs
+                .iter()
+                .map(|(name, value)| (name.parse().unwrap(), value.parse().unwrap()));
+            identify(&HeaderMap::from_iter(headers), "tier").map(|found| {
+                found.map(|Identity { key, state }| (key.namespace, key.route.is_some(), state))
+            })
+        };
+        const CLAUDE: (&str, &str) = ("x-claude-code-session-id", "a");
+        const SESSION: (&str, &str) = ("x-rproxy-session", "b");
+        let found = |client: &str, by_route, state| Ok(Some((client.to_owned(), by_route, state)));
+        let implicit = SessionState::Implicit;
+        assert_eq!(identity(&[CLAUDE]), found("claude-code", true, implicit));
+        let pi = ("x-rproxy-client", "pi");
+        assert_eq!(
+            identity(&[CLAUDE, pi, SESSION]),
+            found("pi", true, implicit)
+        );
+        let omp = ("x-rproxy-client", "omp");
+        assert_eq!(identity(&[CLAUDE, omp, SESSION]), Ok(None));
+        let state = ("x-rproxy-session-state", "new");
+        assert_eq!(
+            identity(&[CLAUDE, omp, SESSION, state]),
+            found("omp", false, SessionState::New)
+        );
+        assert_eq!(identity(&[CLAUDE, state]), Err(()));
+        assert_eq!(identity(&[]), Ok(None));
+    }
 }

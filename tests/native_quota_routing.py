@@ -58,6 +58,13 @@ class Meridian(BaseHTTPRequestHandler):
         assert self.path in ('/v1/responses', '/v1/messages')
         assert self.headers.get('x-api-key') == 'fixture-meridian-key'
         assert self.headers.get('x-meridian-profile') == PROFILE
+        if self.server.status != 200:
+            self.send_response(self.server.status)
+            self.send_header('x-meridian-served-profile', PROFILE)
+            self.send_header('x-meridian-credential-generation', GENERATION)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
         self.reply({'id': 'fixture-response', 'status': 'completed', 'output': [],
                     'type': 'message', 'role': 'assistant', 'model': 'fixture-claude',
                     'content': [{'type': 'text', 'text': 'ok'}], 'stop_reason': 'end_turn',
@@ -76,6 +83,9 @@ class ChatGPT(BaseHTTPRequestHandler):
         assert urlsplit(self.path).path == '/responses'
         assert self.headers.get('Authorization') == 'Bearer fixture-chatgpt-token'
         assert self.headers.get('chatgpt-account-id') == ACCOUNT
+        if self.server.status != 200:
+            self.send_error(self.server.status)
+            return
         data = frame('response.created', response={'id': 'fixture-chat', 'status': 'in_progress'}) + frame(
             'response.completed', response={'id': 'fixture-chat', 'status': 'completed', 'output': []})
         self.send_response(200)
@@ -90,6 +100,7 @@ def serve(handler):
     with ThreadingHTTPServer(('127.0.0.1', 0), handler) as server:
         server.calls = []
         server.utilization = .1
+        server.status = 200
         server.bad_receipt = False
         server.duplicate_receipt = False
         thread = threading.Thread(target=server.serve_forever)
@@ -235,6 +246,22 @@ for line in sys.stdin:
             status, data = post('fresh', 'continue')
             assert status == 200, (status, data)
             assert len(chatgpt.calls) == 2 and len([c for c in meridian.calls if c[0] == 'POST']) == 4
+
+            # A rejected first request frees the usage it reserved. After an outage the
+            # upstream may still be working, so the reservation stays.
+            def reservations(session):
+                store = json.loads(settings.with_name('session-routes.json').read_text())
+                return next(binding['reservations'] for key, binding in store['entries'] if key['session'] == session)
+
+            for code, answer, kept in ((429, 429, False), (404, 400, False), (503, 503, True)):
+                meridian.status = code
+                assert post(f'claude-{code}', messages=True)[0] == answer, code
+                assert bool(reservations(f'claude-{code}')) == kept, code
+            meridian.status, chatgpt.status = 429, 429
+            assert post('both-429')[0] == 429 and len(chatgpt.calls) == 3
+            assert reservations('both-429') == []
+            meridian.status = chatgpt.status = 200
+            del chatgpt.calls[2:]
             meridian.bad_receipt = True
             status, data = post('bad-receipt')
             assert status >= 400, (status, data)
