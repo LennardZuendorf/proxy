@@ -114,7 +114,8 @@ def ready(request, alias, classes):
 def send(request, route, session=None, state='new', protocol='responses', extra=None):
     """Returns (status, body, retry-after, the models that were sent a request)."""
     before = len(Fixture.calls)
-    headers = {'Content-Type': 'application/json', 'x-rproxy-session': session or 'fixture-unbound'}
+    # A route in `default` mode remembers who answered a session, so each of these is new.
+    headers = {'Content-Type': 'application/json', 'x-rproxy-session': session or f'fixture-unbound-{before}'}
     if session:
         headers['x-rproxy-session-state'] = state
     if protocol == 'messages':

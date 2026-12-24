@@ -141,10 +141,14 @@ def run(binary):
                     _, pending = request('GET', '/internal/routes/explain?alias=smart')
                     assert pending['decision'] is None, pending
                     assert pending['candidates'][1]['reason'] == 'catalog_pending', pending
+                    # The target may be fine once its catalog is read, so the session waits.
+                    store = config.with_name('session-routes.json')
+                    before = store.read_text()
                     status, reply = request('POST', '/v1/responses', {'model': 'smart', 'input': 'hello', 'store': False},
                                             {'Content-Type': 'application/json', 'x-rproxy-client': 'fixture',
                                              'x-rproxy-session': '0', 'x-rproxy-session-state': 'continue'})
-                    assert status == 409, reply
+                    assert status == 503 and 'Retry' in reply['error']['message'], reply
+                    assert store.read_text() == before
 
                     Stalled.rotated_gate.set()
                     for _ in range(120):

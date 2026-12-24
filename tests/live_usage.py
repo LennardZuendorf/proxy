@@ -24,6 +24,12 @@ OK = {'id': 'fixture', 'type': 'message', 'role': 'assistant', 'model': 'fixture
       'usage': {'input_tokens': 1, 'output_tokens': 1}}
 
 
+# A turn that answers a tool call, which another provider may not know.
+TOOL_TURN = [{'role': 'user', 'content': 'hello'},
+             {'role': 'assistant', 'content': [{'type': 'tool_use', 'id': 't', 'name': 'look', 'input': {}}]},
+             {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 't', 'content': 'ok'}]}]
+
+
 def windows(used, reset=HOUR):
     reset = None if reset is None else int((time.time() + reset) * 1000)
     return [{'type': kind, 'utilization': used, 'resetsAt': reset} for kind in ('five_hour', 'seven_day')]
@@ -204,7 +210,7 @@ class Router:
             time.sleep(.025)
         raise AssertionError(('route did not become ready', route, reasons, result))
 
-    def send(self, route, session=None, state='new', tools=False, stream=False, content='hello', **headers):
+    def send(self, route, session=None, state='new', tools=False, stream=False, content='hello', messages=None, **headers):
         """Returns the status, the answer and what reached an upstream: (model, profile header)."""
         before = len(self.state['posts'])
         headers = {'Content-Type': 'application/json', 'x-opencode-session': 'fixture',
@@ -214,7 +220,10 @@ class Router:
         body = {'model': route, 'input': content, 'store': False, 'stream': stream}
         if tools:
             body['tools'] = [{'type': 'function', 'name': 'look', 'parameters': {'type': 'object'}}]
-        status, data = self.request('POST', '/v1/responses', body, headers)
+        path = '/v1/responses'
+        if messages:
+            path, body = '/v1/messages', {'model': route, 'messages': messages, 'max_tokens': 16}
+        status, data = self.request('POST', path, body, headers)
         return status, data, self.state['posts'][before:]
 
     def sent(self, *args, **kwargs):
@@ -226,6 +235,10 @@ class Router:
         """rproxy answers with this status by itself."""
         status, data, posts = self.send(*args, **kwargs)
         assert (status, posts) == (expected, []), (args, status, data, posts)
+
+    def entries(self):
+        store = json.loads((self.home / 'rproxy/session-routes.json').read_text())
+        return [entry for _, entry in store['entries']]
 
     def binding(self, session):
         store = json.loads((self.home / 'rproxy/session-routes.json').read_text())
@@ -459,6 +472,122 @@ def budgets(binary):
         # A held session waits for the reading instead of losing its route.
         status, _, posts = daemon.send('small', 'spender', 'continue')
         assert (status, posts) == (503, []), status
+
+
+def immovable_history(binary):
+    """History that cannot move skips the targets it cannot move to, and no other."""
+    connections = {**CONNECTIONS, 'budget': {**CONNECTIONS['router'], 'monthly_budget_usd': 20}}
+    sonnet = {'connection': 'claude', 'model': 'claude-sonnet-5-6'}
+    mixed = {'allow_paid': True, 'targets': [*targets('claude', 'router'), sonnet]}
+    capped = [{'connection': 'budget', 'model': 'vendor/model'}, *targets('gpt')]
+    routes = {'mixed': mixed, 'bound': {**mixed, 'mode': 'intelligent'},
+              'budget': {'allow_paid': True, 'targets': capped}, 'unpaid': {'targets': capped},
+              'allowance': {'targets': targets('cloud', 'gpt')}}
+    answers = usage()
+    with router(binary, {'connections': connections, 'routes': routes}, answers) as daemon:
+        for route in ('mixed', 'bound'):
+            daemon.ready(route, ['preferred'] * 3)
+        daemon.state['status'][CLAUDE] = 529
+        for args in (('mixed',), ('bound', 'new')):
+            status, _, posts = daemon.send(*args, messages=TOOL_TURN)
+            assert (status, [model for model, _ in posts]) == (200, [CLAUDE, sonnet['model']]), (args, status, posts)
+            status, _, posts = daemon.send(*args[:1], *[name + '-text' for name in args[1:]], messages=TOOL_TURN[:1])
+            assert (status, [model for model, _ in posts]) == (200, [CLAUDE, 'vendor/model']), (args, status, posts)
+        daemon.state['status'].clear()
+
+        # The same when the first target is used up, or cannot be used just now.
+        opus = {'type': 'seven_day_opus', 'utilization': 1, 'resetsAt': int((time.time() + HOUR) * 1000)}
+        answers[MERIDIAN]['profiles'][0]['windows'].append(opus)
+        answers[KEY], answers[OLLAMA] = {}, {}
+        daemon.start()
+        daemon.ready('mixed', ['exhausted', 'unknown_quota', 'preferred'])
+        assert daemon.sent('mixed', messages=TOOL_TURN)[0] == sonnet['model']
+        assert daemon.sent('mixed', messages=TOOL_TURN[:1])[0] == 'vendor/model'
+        for route, reason in (('budget', 'budget_unverified'), ('allowance', 'allowance_unverified')):
+            daemon.ready(route, [reason, 'preferred'])
+            assert daemon.sent(route)[0] == GPT
+            status, data, posts = daemon.send(route, content=REASONING)
+            assert (status, posts) == (503, []) and 'Retry' in data['error']['message'], (route, status, data, posts)
+        # A target that the user did not allow never had the history.
+        daemon.ready('unpaid', ['billing_ineligible', 'preferred'])
+        assert daemon.sent('unpaid', content=REASONING)[0] == GPT
+
+
+def remembered_target(binary):
+    """History made by a fallback target may go on there while the first target does not work."""
+    sonnet = {'connection': 'claude', 'model': 'claude-sonnet-5-6'}
+    ordered = {'allow_paid': True, 'targets': targets('claude', 'router')}
+    routes = {'tier': ordered, 'more': {'allow_paid': True, 'targets': [*ordered['targets'], sonnet]},
+              'unread': {'targets': targets('cloud', 'gpt')}}
+    settings = {'routes': routes}
+    first, other = CLAUDE, 'vendor/model'
+    clients = {'claude': {'x_claude_code_session_id': 'fixture-cc'},
+               'omp': {'x_rproxy_client': 'omp', 'x_rproxy_session': 'fixture-omp', 'x_rproxy_session_state': 'new'}}
+    answers = usage()
+
+    with router(binary, settings, answers) as daemon:
+        def turn(route, expected, messages=TOOL_TURN, status=200, **headers):
+            seen, data, posts = daemon.send(route, messages=messages, **headers)
+            assert (seen, [model for model, _ in posts]) == (status, expected), (route, headers, seen, data, posts)
+
+        for route in ('tier', 'more'):
+            daemon.ready(route, ['preferred'] * len(routes[route]['targets']))
+        for client in clients.values():
+            daemon.state['status'][first] = 429
+            turn('tier', [first, other], TOOL_TURN[:1], **client)
+            if 'x_rproxy_session_state' in client:
+                client['x_rproxy_session_state'] = 'continue'
+            turn('tier', [first, other], **client)
+            assert not any(entry['held'] for entry in daemon.entries()), daemon.entries()
+            # The first target gets the request as soon as it works, and is remembered then.
+            daemon.state['status'].clear()
+            turn('tier', [first], **client)
+            daemon.state['status'][first] = 429
+            turn('tier', [first], status=429, **client)
+            # Without a session nothing says where the history came from.
+            turn('tier', [first], status=429)
+            # The other models of the first provider cannot read it either.
+            more = {name: value.replace('fixture', 'more') for name, value in client.items()}
+            more.pop('x_rproxy_session_state', None)
+            turn('more', [first, other], TOOL_TURN[:1], **more)
+            daemon.state['status'][other] = 503
+            turn('more', [first, other], status=503, **more)
+            daemon.state['status'].clear()
+            # Leave each session on the fallback for the next part.
+            daemon.state['status'][first] = 429
+            turn('tier', [first, other], TOOL_TURN[:1], **client)
+            daemon.state['status'].clear()
+
+        opus = {'type': 'seven_day_opus', 'utilization': 1, 'resetsAt': int((time.time() + HOUR) * 1000)}
+        answers[MERIDIAN]['profiles'][0]['windows'].append(opus)
+        answers[OLLAMA] = {}
+        daemon.start()
+        daemon.ready('tier', ['exhausted', 'preferred'])
+        for client in clients.values():
+            turn('tier', [other], **client)
+        turn('tier', [first])
+        # An unread first target is no reason to stop the session, and stops a new one.
+        daemon.ready('unread', ['allowance_unverified', 'preferred'])
+        assert daemon.sent('unread', x_claude_code_session_id='fixture-cc')[0] == GPT
+        assert daemon.sent('unread', content=REASONING, x_claude_code_session_id='fixture-cc')[0] == GPT
+        daemon.refused(503, 'unread', content=REASONING)
+
+        # A target that refuses the history has the last word.
+        daemon.state['status'][other] = 400
+        for client in clients.values():
+            turn('tier', [other], status=400, **client)
+        daemon.state['status'].clear()
+
+        # Without consent, or off the route, the remembered target gets nothing.
+        for status, changed in ((503, {'targets': ordered['targets']}),
+                                (429, {'allow_paid': True, 'targets': ordered['targets'][:1]}),
+                                (429, {'targets': ordered['targets'][:1], 'saving': ordered['targets'][1:], 'allow_paid': True}),
+                                (200, {'allow_paid': True, 'targets': [*ordered['targets'][:1], sonnet]})):
+            daemon.configure({'routes': {**routes, 'tier': changed}})
+            for client in clients.values():
+                # Another model of the first provider cannot read the history, so the last
+                # route sends it to the first target for its limit error.
+                turn('tier', [first] if status == 200 else [], status=status, **client)
 
 
 def credits(binary):
@@ -791,7 +920,8 @@ def verify(binary):
 
 if __name__ == '__main__':
     program = os.path.abspath(sys.argv[1])
-    scenarios = (nearly_empty, profiles, sessions, old_meridian, malformed, slow_reads, budgets, credits,
+    scenarios = (nearly_empty, profiles, sessions, old_meridian, malformed, slow_reads, budgets, immovable_history,
+                 remembered_target, credits,
                  spent_allowance, slow_first_target, slow_first_seat, untied_sessions, spent_seat_stays_first,
                  spent_plan, unread_claude, passed_reset, reads_only_what_routes_use, verify)
     chosen = sys.argv[2:]

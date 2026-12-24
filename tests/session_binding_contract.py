@@ -93,7 +93,9 @@ def run(binary):
                 'go': {'provider': 'opencode-go', 'included_only_confirmed': True},
             },
             'routes': {
-                'smart': {'mode': 'intelligent', 'preferred': preferred},
+                # Many sessions must not use up the fixture's allowance.
+                'smart': {'mode': 'intelligent', 'preferred': preferred,
+                          'policy': {'five_hour': .01, 'weekly': .01, 'monthly': .01}},
                 'default': {'preferred': preferred},
                 'messages': {'mode': 'intelligent', 'preferred': preferred[:1]},
             },
@@ -228,9 +230,10 @@ def run(binary):
                         assert lookup('smart', prompt) == 'pending'
                         assert binding_for(prompt)['reservations'] == []
                         assert binding_for(prompt)['lease_until'] == 0
+                        # No target answered, so the session chooses again from the start.
                         before = len(server.posts)
                         assert dispatch('smart', prompt, 'continue') == (200, '1')
-                        assert server.posts[before:] == fallback_attempts[-1:]
+                        assert server.posts[before:] == primary_attempt
 
                     # Connection failures and 503 walk too; when every target
                     # fails, the last status returns. These failures are
@@ -247,7 +250,7 @@ def run(binary):
                         assert binding_for(prompt)['lease_until'] > 0
                         before = len(server.posts)
                         assert dispatch('smart', prompt, 'continue') == (200, '1')
-                        assert server.posts[before:] == fallback_attempts[-1:]
+                        assert server.posts[before:] == primary_attempt
                         assert lookup('smart', prompt) == 'bound'
 
                     before_stream = len(server.posts)
@@ -509,7 +512,19 @@ def implicit_sessions(binary, client, namespace):
             assert g.post('smart', client('spent'), 'throttled') == (429, None, 'cloud-fixture')
             spent = g.entries('spent')[0][1]
             assert (spent['committed'], spent['reservations'], spent['lease_until']) == (False, [], 0), spent
-            assert g.post('smart', client('spent')) == (200, '1', 'cloud-fixture')
+            # Nothing answered that session, so it starts over. Parallel requests still agree.
+            before = len(g.server.posts)
+            assert [r[:2] for r in g.together('smart', client('spent'), 'fallback')] == [(200, '1')] * 2
+            assert [model for _, model in g.server.posts[before:]] == ['go-fixture', 'cloud-fixture', 'cloud-fixture']
+            # A changed mode counts for it too, also `default`, which only remembers it.
+            for session, mode, marker in (('undecided', 'spread', '1'), ('undecided-default', None, None)):
+                g.route('smart', BOTH, 'intelligent')
+                assert g.post('smart', client(session), 'throttled')[0] == 429
+                g.route('smart', BOTH[::-1], mode)
+                assert g.post('smart', client(session)) == (200, marker, 'cloud-fixture'), mode
+                [(_, seen)] = g.entries(session)
+                assert (seen['held'], seen['committed']) == (mode is not None, True), seen
+            g.route('smart', BOTH, 'intelligent')
 
             # Without a usable session ID the request stays unbound. Go needs one too.
             for session in ('', 'x' * 257):
@@ -552,7 +567,8 @@ def implicit_sessions(binary, client, namespace):
             # The binding must be on disk before success is returned.
             g.store.unlink()
             (g.store / 'blocked').mkdir(parents=True)
-            assert g.post('smart', client('unsaved')) == (500, None, None)
+            for headers in (client('unsaved'), omp('unsaved', 'new')):
+                assert g.post('smart', headers) == (500, None, None)
         # Without a store these clients keep working, unbound.
         with g.running():
             assert g.post('smart', client('one')) == (200, None, 'go-fixture')
@@ -680,6 +696,17 @@ def observed_targets_never_conflict(binary):
                 assert g.lookup('tier', plain) == 'bound'
                 assert g.post('tier', headers) == (503, None, None), session
                 assert not g.entries(session)[0][1]['held'], session
+        g.server.catalog_down = False
+        with g.running(wait=['tier']):
+            for session, _, headers in sessions('outage'):
+                assert g.post('tier', headers) == (200, '1', 'go-fixture'), session
+        # A held session waits for its target too, and keeps it.
+        g.server.catalog_down = True
+        with g.running(wait=()):
+            for session, _, headers in sessions('outage'):
+                before = g.entries(session)
+                assert g.post('tier', headers) == (503, None, None), session
+                assert g.entries(session) == before, session
         g.server.catalog_down = False
         with g.running(wait=['tier']):
             for session, _, headers in sessions('outage'):

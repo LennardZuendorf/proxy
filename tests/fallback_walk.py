@@ -158,10 +158,10 @@ def check(port, proc, bindings):
         finally:
             conn.close()
 
-    def post(route, codes, input='hello', session='fixture-session', state=None, stream=True):
+    def post(route, codes, input='hello', session='fixture-session', state=None, stream=True, client='client'):
         Fixture.codes = codes
         Fixture.calls.clear()
-        headers = {'Content-Type': 'application/json', 'x-rproxy-session': session}
+        headers = {'Content-Type': 'application/json', 'x-rproxy-session': session, 'x-rproxy-client': client}
         if state:
             headers['x-rproxy-session-state'] = state
         status, _, bound = request('POST', '/v1/responses', {'model': route, 'input': input, 'store': False, 'stream': stream}, headers)
@@ -221,6 +221,17 @@ def check(port, proc, bindings):
         failed = binding(session)
         assert not failed['committed'] and failed['target']['model'] == 'cloud-b', failed
         assert (failed['reservations'] == []) == released and (failed['lease_until'] == 0) == released, failed
+        # No target answered, so the next request chooses and walks again from the start.
+        again = {'state': 'continue'}
+        if session == 'rejected':
+            expect(503, [GO, A, B], 'session', {'go-fixture': 503, 'cloud-a': 503, 'cloud-b': 503}, session=session, **again)
+        codes = {'cloud-b': 503} if session == 'lost' else {}
+        assert post('session', codes, session=session, **again) == (200, [GO], '1'), Fixture.calls
+        assert binding(session)['committed'] and binding(session)['target']['model'] == 'go-fixture', binding(session)
+    # The same for a client that sends only a session ID.
+    down = {'go-fixture': 503, 'cloud-a': 503, 'cloud-b': 503}
+    expect(503, [GO, A, B], 'session', down, session='implicit', client='pi')
+    assert post('session', {'cloud-b': 503}, session='implicit', client='pi') == (200, [GO], '1'), Fixture.calls
 
     # With no compatible target left, the binding stays on the one that answered.
     status, calls, bound = post('session-gpt', {'go-fixture': 503}, session='stays', state='new', stream=False)

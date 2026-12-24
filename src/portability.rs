@@ -33,7 +33,7 @@ fn provider_bound(value: &Value) -> bool {
 }
 
 /// Responses history moves when it is self-contained: no stored references, no
-/// encrypted reasoning, and every tool result follows its call. Messages history
+/// encrypted items, and every tool result follows its call. Messages history
 /// moves within a provider, and to another one only without tool or thinking blocks.
 pub(crate) fn portable(payload: &Map<String, Value>, same_provider: bool) -> bool {
     // A stored prompt may not exist elsewhere, though it is not stored history.
@@ -53,8 +53,11 @@ pub(crate) fn portable(payload: &Map<String, Value>, same_provider: bool) -> boo
     };
     let mut calls = std::collections::HashSet::new();
     for item in items {
+        // Reasoning, compaction or anything else that only its provider can open.
+        if item.get("encrypted_content").is_some_and(|v| !v.is_null()) {
+            return false;
+        }
         match item["type"].as_str() {
-            Some("reasoning") if !item["encrypted_content"].is_null() => return false,
             Some("function_call" | "custom_tool_call") => {
                 if let Some(id) = item["call_id"].as_str() {
                     calls.insert(id);
@@ -111,6 +114,8 @@ mod tests {
             json!({"input":"hi","store":true}),
             json!({"input":[{"type":"item_reference","id":"m"}]}),
             json!({"input":[{"type":"reasoning","encrypted_content":"opaque"}]}),
+            json!({"input":[{"type":"compaction","encrypted_content":"opaque"}]}),
+            json!({"input":["hi", {"type":"future_item","encrypted_content":"opaque"}]}),
             json!({"input":[{"type":"function_call_output","call_id":"a","output":"ok"}]}),
             json!({"input":[{"type":"custom_tool_call_output","call_id":"a","output":"ok"}]}),
             json!({}),

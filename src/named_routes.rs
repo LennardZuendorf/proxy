@@ -252,33 +252,29 @@ fn assessable(
         .unzip();
     (candidates, snapshots, now)
 }
-/// Assess the targets against the latest cached usage, leaving out those tried.
+/// Whether this item asks for the same as one of `tried`.
+fn repeats(items: &[OptionTarget], tried: &[usize], item: &OptionTarget) -> bool {
+    tried.iter().any(|&t| {
+        items[t].candidate.reservation_account == item.candidate.reservation_account
+            && items[t].spec.model == item.spec.model
+    })
+}
+/// Assess the targets against the latest cached usage, and choose among those that
+/// `may` get the request.
 fn decide(
     proxy: &Proxy,
     items: &[OptionTarget],
     mode: RouteMode,
     counts: &crate::session_routes::Counts,
-    tried: &[usize],
+    may: impl Fn(&OptionTarget) -> bool,
 ) -> RouteDecision {
     let (mut candidates, snapshots, at) = assessable(proxy, items);
-    for c in &mut candidates {
-        if tried.iter().any(|&s| {
-            items[s].candidate.reservation_account == c.reservation_account
-                && items[s].spec.model == c.model
-        }) {
-            c.billing = BillingEligibility::Excluded;
+    for (item, candidate) in items.iter().zip(&mut candidates) {
+        if !may(item) {
+            candidate.billing = BillingEligibility::Excluded;
         }
     }
     route_policy::select_route(mode, &candidates, &snapshots, counts, at)
-}
-fn choose(
-    proxy: &Proxy,
-    items: &[OptionTarget],
-    mode: RouteMode,
-    counts: &crate::session_routes::Counts,
-    tried: &[usize],
-) -> Option<usize> {
-    decide(proxy, items, mode, counts, tried).selected
 }
 /// The target whose turn it is in `spread` mode, else the decision's choice.
 fn spread_choice(
@@ -316,7 +312,7 @@ fn exhausted(
     mode: RouteMode,
     able: usize,
 ) -> Option<Response> {
-    let assessments = decide(proxy, items, mode, &Default::default(), &[]).assessments;
+    let assessments = decide(proxy, items, mode, &Default::default(), |_| true).assessments;
     if items.len() != able
         || assessments
             .iter()
@@ -389,11 +385,7 @@ fn prepare<'a>(
             prepare_target(proxy, settings, route, spec, mode, requirements).map(|item| {
                 OptionTarget {
                     index,
-                    branch: match index {
-                        _ if !settings.is_v0_alias(name) => "named",
-                        0 => "primary",
-                        _ => "fallback",
-                    },
+                    branch: branch(settings, name, index),
                     ..item
                 }
             })
@@ -414,6 +406,29 @@ fn prepare<'a>(
         }
     }
     prepared
+}
+
+/// The `x-rproxy-route` value of a native target.
+fn branch(settings: &Settings, name: &str, index: usize) -> &'static str {
+    match index {
+        _ if !settings.is_v0_alias(name) => "named",
+        0 => "primary",
+        _ => "fallback",
+    }
+}
+/// Whether a target is left out only until something is read, not by the settings or
+/// by what the request holds.
+fn temporary(reason: &str) -> bool {
+    matches!(
+        reason,
+        "budget_unverified"
+            | "allowance_unverified"
+            | "catalog_pending"
+            | "catalog_stale"
+            | "catalog_unavailable"
+            | "usage_unreadable"
+            | "account_unverified"
+    )
 }
 
 fn prepare_target(
@@ -671,6 +686,21 @@ fn session_key(headers: &HeaderMap, route: &str) -> Option<SessionKey> {
     }
 }
 
+/// The session ID of a coding client, which OpenCode Go needs with every request.
+fn coding_session(headers: &HeaderMap) -> Option<&str> {
+    [
+        "x-opencode-session",
+        "session-id",
+        "session_id",
+        "x-session-affinity",
+        "x-rproxy-session",
+        "x-claude-code-session-id",
+    ]
+    .iter()
+    .filter_map(|name| headers.get(*name)?.to_str().ok())
+    .find(|id| !id.is_empty() && id.len() <= 256)
+}
+
 pub(crate) fn explicit_continuation(headers: &HeaderMap) -> bool {
     matches!(
         identify(headers, ""),
@@ -682,11 +712,12 @@ pub(crate) fn explicit_continuation(headers: &HeaderMap) -> bool {
 }
 /// The configured target an entry stands for, if the route still lists it.
 fn listed<'a>(route: &'a RouteConfig, target: &Target) -> Option<&'a RouteTarget> {
-    route.all_targets().find(|spec| {
-        spec.connection == target.connection
-            && spec.model == target.model
-            && spec.effort.as_deref().unwrap_or("") == target.effort
-    })
+    route.all_targets().find(|spec| stands_for(target, spec))
+}
+fn stands_for(target: &Target, spec: &RouteTarget) -> bool {
+    spec.connection == target.connection
+        && spec.model == target.model
+        && spec.effort.as_deref().unwrap_or("") == target.effort
 }
 
 fn bound(mut response: Response) -> Response {
@@ -851,16 +882,8 @@ async fn send(
         unreachable!()
     };
     let transport = &context.transport;
-    let session = headers
-        .get("x-opencode-session")
-        .or_else(|| headers.get("session-id"))
-        .or_else(|| headers.get("session_id"))
-        .or_else(|| headers.get("x-session-affinity"))
-        .or_else(|| headers.get("x-rproxy-session"))
-        .or_else(|| headers.get("x-claude-code-session-id"))
-        .and_then(|v| v.to_str().ok());
     let response = match transport
-        .inference(protocol, Value::Object(payload), session)
+        .inference(protocol, Value::Object(payload), coding_session(headers))
         .await
     {
         Ok(response) => response,
@@ -989,18 +1012,63 @@ async fn dispatch(
         .await
         .expect("nothing was sent before")
 }
-/// The next untried eligible target in the mode's order, if the history may move to it.
+/// The next untried eligible target in the mode's order that `may` get the request.
 fn next_target(
     proxy: &Proxy,
     items: &[OptionTarget],
     mode: RouteMode,
     counts: &crate::session_routes::Counts,
     tried: &[usize],
-    payload: &Map<String, Value>,
+    may: impl Fn(&OptionTarget) -> bool,
 ) -> Option<usize> {
-    let next = choose(proxy, items, mode, counts, tried)?;
-    let same_provider = items[*tried.last()?].provider == items[next].provider;
-    portability::portable(payload, same_provider).then_some(next)
+    let left = |item: &OptionTarget| !repeats(items, tried, item) && may(item);
+    decide(proxy, items, mode, counts, left).selected
+}
+/// Where the history of an unbound request may be sent.
+struct History<'a> {
+    payload: &'a Map<String, Value>,
+    /// The provider that made it. `None` if that is no longer known.
+    home: Option<ConnectionProvider>,
+    /// The position in the route of the target that last answered the session. It made
+    /// the history, so it can read it even when no other target can.
+    remembered: Option<usize>,
+}
+impl History<'_> {
+    fn fits(&self, item: &OptionTarget) -> bool {
+        self.remembered == Some(item.index)
+            || portability::portable(self.payload, self.home == Some(item.provider))
+    }
+}
+/// What a `default` route remembers of a session: the provider that last answered, if
+/// it is still known, and its target, if that passes every check for this request.
+fn remembered(
+    proxy: &Proxy,
+    settings: &Settings,
+    name: &str,
+    headers: &HeaderMap,
+    requirements: Requirements<'_>,
+) -> Option<(Option<ConnectionProvider>, Option<OptionTarget>)> {
+    let key = session_key(headers, name)?;
+    let entry = proxy.sessions.as_deref()?.get_at(&key, now())?;
+    if entry.held || entry.target.alias != name {
+        return None;
+    }
+    let connection = settings.connections.get(&entry.target.connection);
+    let targets = settings.routes.get(name)?.for_mode(RouteMode::Default);
+    let target = targets
+        .iter()
+        .position(|spec| stands_for(&entry.target, spec))
+        .and_then(|index| {
+            let (_, item) = bound_target(proxy, settings, name, &entry, requirements).ok()?;
+            let body = requirements.body?;
+            accepts(&item, requirements.protocol, body).ok()?;
+            Some(OptionTarget {
+                index,
+                branch: branch(settings, name, index),
+                ..item
+            })
+        });
+    Some((connection.map(|c| c.provider), target))
 }
 /// A session that binds on this request or already has a binding.
 struct Session<'a> {
@@ -1033,7 +1101,11 @@ async fn open_session<'a>(
     let mut guard = None;
     let (guard, entry) = loop {
         let entry = store.get_at(&identity.key, now());
-        if default_mode && !entry.as_ref().is_some_and(|b| b.held) {
+        // A binding that no target answered does not hold the session, once no other
+        // request is working on it.
+        let holds =
+            |b: &Binding| b.held && (b.committed || b.target.alias != name || guard.is_none());
+        if default_mode && !entry.as_ref().is_some_and(holds) {
             let known = entry.is_some_and(|b| b.target.alias == name);
             return if continuation && !known {
                 Err(lost_binding())
@@ -1063,7 +1135,8 @@ async fn open_session<'a>(
         store,
         identity,
         guard,
-        entry,
+        // Without an answer the session has no target yet, so it chooses again.
+        entry: entry.filter(|b| !b.held || b.committed),
     }))
 }
 /// The answer for a session or a history that has only this target.
@@ -1197,10 +1270,11 @@ pub async fn inference(
             },
             Err(Unfit::Content(message)) => return content_unsupported(message),
             Err(Unfit::Unread) => return target_not_ready(),
+            // The binding stays valid while its target cannot be checked.
+            Err(Unfit::NotReady) => return target_not_ready(),
             Err(_) if binding.held && identity.state != SessionState::Implicit => {
                 return lost_binding();
             }
-            Err(Unfit::NotReady) => return target_not_ready(),
             // The session binds afresh. An observed entry gives way by itself.
             Err(Unfit::Gone) => {
                 if binding.held && store.forget(&identity.key, &binding.target).is_err() {
@@ -1219,6 +1293,8 @@ pub async fn inference(
     // Items that only a session observed on them may use, not a new choice.
     let mut unlisted = vec![];
     let mut refused = vec![];
+    // Targets left out only for now, as (position, provider).
+    let mut waiting: Vec<(usize, ConnectionProvider)> = vec![];
     let (mode, mut items) = match bound_to {
         Some((mode, item)) if holds => (mode, vec![item]),
         observed => {
@@ -1230,6 +1306,13 @@ pub async fn inference(
             let prepared = prepare(proxy, settings, name, mode, requirements);
             let mut items = prepared.items;
             refused = prepared.refused;
+            waiting = (prepared.excluded.iter())
+                .filter(|(_, _, reason)| temporary(reason))
+                .filter_map(|(index, spec, _)| {
+                    let connection = settings.connections.get(&spec.connection)?;
+                    Some((*index, connection.provider))
+                })
+                .collect();
             if let Some((_, item)) = observed {
                 let observed = target(&item, name, mode);
                 if !items.iter().any(|x| target(x, name, mode) == observed) {
@@ -1245,25 +1328,9 @@ pub async fn inference(
         .get(name)
         .map_or(0, |route| route.for_mode(mode).len());
     let able = configured - refused.len();
-    let coding_id = [
-        "x-opencode-session",
-        "session-id",
-        "session_id",
-        "x-session-affinity",
-        "x-rproxy-session",
-        "x-claude-code-session-id",
-    ]
-    .iter()
-    .any(|name| {
-        headers
-            .get(*name)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|s| !s.is_empty() && s.len() <= 256)
-    });
-    if !coding_id {
-        items.retain(
-            |i| !matches!(&i.transport, Transport::Hosted { context, .. } if context.transport.provider() == HostedProvider::Go),
-        );
+    if coding_session(headers).is_none() {
+        items.retain(|item| item.provider != ConnectionProvider::OpencodeGo);
+        waiting.retain(|(_, provider)| *provider != ConnectionProvider::OpencodeGo);
     }
     if items.is_empty() {
         if able == 0 && !refused.is_empty() {
@@ -1272,37 +1339,66 @@ pub async fn inference(
         return no_eligible_route();
     }
     let Some(session) = session else {
-        let decision = decide(proxy, &items, RouteMode::Default, &Default::default(), &[]);
-        let Some(mut i) = decision.selected else {
-            return exhausted(proxy, &items, RouteMode::Default, able)
-                .unwrap_or_else(no_eligible_route);
+        // The first target that could take the request, if nothing were in the way now.
+        let first = (items.iter().map(|item| (item.index, item.provider)))
+            .chain(waiting)
+            .min_by_key(|(index, _)| *index);
+        let mut history = History {
+            payload,
+            home: first.map(|(_, provider)| provider),
+            remembered: None,
         };
-        // Skipping an exhausted first target is a move. History that cannot move
-        // goes to that target, which answers with its own limit error. Targets that
-        // cannot carry the request at all are not among the items.
-        if i > 0
-            && decision.assessments[0].class == Classification::Exhausted
-            && !portability::portable(payload, items[0].provider == items[i].provider)
+        if default_mode
+            && !portability::portable(payload, false)
+            && let Some((home, target)) = remembered(proxy, settings, name, headers, requirements)
         {
-            if let Err(refusal) = permitted(proxy, &items[0]) {
-                return refused_by(proxy, &items[0], RouteMode::Default, refusal);
+            history.home = home;
+            if let Some(target) = target {
+                history.remembered = Some(target.index);
+                // It keeps the account that made the history. The first target gets
+                // its requests as always.
+                let at = items.partition_point(|item| item.index < target.index);
+                if items.get(at).is_none_or(|item| item.index != target.index) {
+                    items.insert(at, target);
+                } else if first.is_some_and(|(index, _)| index != target.index) {
+                    items[at] = target;
+                }
             }
-            i = 0;
         }
+        let may = |item: &OptionTarget| history.fits(item);
+        let none = Default::default();
+        let mode = RouteMode::Default;
+        let any = decide(proxy, &items, mode, &none, |_| true).selected;
+        let first = first.map(|(index, _)| index);
+        // Skipping a first target that is used up or not readable now is a move, which
+        // skips the targets that the history cannot move to. Targets that cannot carry
+        // the request at all are not among the items.
+        let i = match any {
+            None => {
+                return exhausted(proxy, &items, mode, able).unwrap_or_else(no_eligible_route);
+            }
+            Some(i) if Some(items[i].index) == first => i,
+            Some(_) => match decide(proxy, &items, mode, &none, may).selected {
+                Some(i) => i,
+                // History that cannot move goes to the first target, which answers
+                // with its own limit error.
+                None if Some(items[0].index) == first => {
+                    if let Err(refusal) = permitted(proxy, &items[0]) {
+                        return refused_by(proxy, &items[0], mode, refusal);
+                    }
+                    0
+                }
+                None => return target_not_ready(),
+            },
+        };
+        let mut i = i;
         // Without session headers a pinned route is dispatched in default order.
         let pinned = settings.effective_mode(name, None) == RouteMode::Pinned;
         let mut tried = vec![i];
         let mut sent: HashMap<&str, Vec<String>> = HashMap::new();
         let (mut response, _) = dispatch(proxy, &items[i], uri, headers, payload.clone()).await;
         while !pinned && crate::routing::retryable(&response) {
-            let Some(next) = next_target(
-                proxy,
-                &items,
-                RouteMode::Default,
-                &Default::default(),
-                &tried,
-                payload,
-            ) else {
+            let Some(next) = next_target(proxy, &items, mode, &none, &tried, may) else {
                 break;
             };
             if let Some(SentModel(model)) = response.extensions().get() {
@@ -1365,7 +1461,7 @@ pub async fn inference(
                 picked = items
                     .iter()
                     .position(|x| old.covers(&target(x, name, mode)));
-                if old.held {
+                if old.held && old.committed {
                     let item = &items[picked?];
                     let mut target = old.target.clone();
                     // A session that began without a known account keeps the one it gets.
@@ -1374,13 +1470,17 @@ pub async fn inference(
                         .clone_from(&item.candidate.reservation_account);
                     return Some((target, grants(item)));
                 }
-                if let Some(i) = picked.filter(|&i| permitted(proxy, &items[i]).is_ok()) {
+                if let Some(i) =
+                    picked.filter(|&i| !old.held && permitted(proxy, &items[i]).is_ok())
+                {
                     return Some((session_target(&items[i]), grants(&items[i])));
                 }
-                // A request from `default` mode changed the entry just now.
+                // No target answered the session yet, or a request from `default` mode
+                // changed the entry just now.
             }
             created = true;
-            let decision = decide(proxy, &items, mode, counts, &unlisted);
+            let listed = |item: &OptionTarget| !repeats(&items, &unlisted, item);
+            let decision = decide(proxy, &items, mode, counts, listed);
             picked = spread_choice(&items, &decision, |pool| proxy.spread.pick(name, pool));
             none_usable = picked.is_none();
             let i = picked?;
@@ -1392,8 +1492,8 @@ pub async fn inference(
         _ if none_usable => {
             return exhausted(proxy, &items, mode, able).unwrap_or_else(no_eligible_route);
         }
+        (Err(RouteError::Persistence(_)), _) => return not_saved(),
         // An implicit session never sees a conflict, which it could not act on.
-        (Err(RouteError::Persistence(_)), _) if implicit => return not_saved(),
         _ if implicit => return target_not_ready(),
         _ => return lost_binding(),
     };
@@ -1409,7 +1509,10 @@ pub async fn inference(
     while created && mode != RouteMode::Pinned && crate::routing::retryable(&response) {
         let mut next = None;
         let replaced = sessions.replace_failed_start(&key, now(), |counts| {
-            let n = next_target(proxy, &items, mode, counts, &tried, payload)?;
+            let may = |item: &OptionTarget| {
+                portability::portable(payload, item.provider == items[i].provider)
+            };
+            let n = next_target(proxy, &items, mode, counts, &tried, may)?;
             next = Some(n);
             Some((session_target(&items[n]), grants(&items[n])))
         });
@@ -1427,6 +1530,7 @@ pub async fn inference(
         return bound(response);
     }
     // An ambiguous failure keeps its reservation: the upstream may still be working.
+    // It does not hold the session, whose next request chooses again.
     if !binding.committed && rejected {
         let _ = sessions.release_failed_start_reservations(&key);
     }
