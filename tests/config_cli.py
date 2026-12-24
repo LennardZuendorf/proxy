@@ -5,7 +5,9 @@ import contextlib
 import json
 import os
 import pty
+import re
 import select
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -35,6 +37,7 @@ EXAMPLE = {
         'smart': {'targets': []},
     },
 }
+README = Path(__file__).resolve().parents[1] / 'README.md'
 OLD = {'aliases': {'genius': {'primary': {'provider': 'meridian', 'model': 'opus'}}}}
 NEW_SESSIONS = 'Changes apply to new sessions.'
 
@@ -146,6 +149,28 @@ def example(binary):
         before = c.path.stat()
         assert 'No changes' in c.ok('mode', 'default')
         assert c.path.stat().st_ino == before.st_ino
+
+
+def readme(binary):
+    """The README's settings file is valid, and the commands below it write the same settings."""
+    blocks = re.findall(r'^```(\w+)\n(.*?)^```$', README.read_text(), re.M | re.S)
+    found = [i for i, (kind, text) in enumerate(blocks) if kind == 'json' and '"version"' in text]
+    assert len(found) == 1, f'expected one settings example in {README}, found {len(found)}'
+    text = blocks[found[0]][1]
+    with cli(binary) as c:
+        path = c.path.parent.parent / 'example.json'
+        path.write_text(text)
+        c.ok('settings', 'validate', str(path))
+        checked = c.json('settings', 'validate', str(path))
+        assert (checked['valid'], checked['format']) == (True, 1), checked
+        kind, commands = blocks[found[0] + 1]
+        assert kind == 'sh', (kind, commands)
+        for line in commands.splitlines():
+            program, *args = shlex.split(line, comments=True)
+            assert program == 'rproxy', line
+            code, output = c.terminal(args, [('[y/N]', 'y')] if '--allow-paid' in args else [])
+            assert code == 0, (line, output)
+        assert full(c.saved()) == full(json.loads(text))
 
 
 def targets(binary):
@@ -799,7 +824,7 @@ def openrouter_catalog(binary):
 
 if __name__ == '__main__':
     program = os.path.abspath(sys.argv[1])
-    scenarios = (example, targets, connections, typed_keys, keys_in_files, routes, modes, dry_run, paid, concurrent, validate, old_format, json_output,
+    scenarios = (example, readme, targets, connections, typed_keys, keys_in_files, routes, modes, dry_run, paid, concurrent, validate, old_format, json_output,
                  help_text, closed_output, running_server, quota, blocked, openrouter_catalog)
     for scenario in scenarios:
         if not sys.argv[2:] or scenario.__name__ in sys.argv[2:]:

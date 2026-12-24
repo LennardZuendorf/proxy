@@ -139,7 +139,7 @@ if args.installation == 'rproxy':
         assert result.returncode == 0, (result.stdout, result.stderr)
         assert 'rproxy/genius' in client('opencode', '--standalone', 'models')
         assert 'genius' in client('omp', 'models', 'list')
-        assert 'rproxy: Inspect and configure rproxy aliases and providers.' in client('omp', 'render-system', '-p', '--model', 'rproxy/genius', '--no-project')
+        assert 'rproxy: Inspect and configure rproxy routes and connections.' in client('omp', 'render-system', '-p', '--model', 'rproxy/genius', '--no-project')
     with tempfile.TemporaryDirectory(prefix='rproxy conflict ') as tmp:
         base = Path(tmp)
         env = {'HOME': tmp, 'PATH': '/opt/homebrew/bin:/usr/bin:/bin',
@@ -292,7 +292,7 @@ with tempfile.TemporaryDirectory(prefix='rproxy-native-') as tmp:
     refreshed = omp()
     assert 'stale' not in refreshed and 'untouched' in refreshed and 'genius' in refreshed
     rendered = run('omp', 'render-system', '-p', '--model', 'rproxy/genius', '--no-project')
-    assert 'rproxy: Inspect and configure rproxy aliases and providers.' in rendered
+    assert 'rproxy: Inspect and configure rproxy routes and connections.' in rendered
     settings_path = base / 'config/rproxy/settings.json'
     settings = json.loads(settings_path.read_text())
     del settings['routes']['custom']
