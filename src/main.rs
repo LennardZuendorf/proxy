@@ -8,6 +8,7 @@ mod meridian;
 mod named_routes;
 mod ollama_cloud;
 mod opencode_go;
+mod portability;
 mod provider_runtime;
 mod provider_setup;
 mod quota;

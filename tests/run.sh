@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The offline test arms CI runs on its ubuntu leg: cargo test, cargo build, the nine integration
+# The offline test arms CI runs on its ubuntu leg: cargo test, cargo build, the ten integration
 # suites against the built binary, the packaging tests, and this repo's tracked shell gate tests
 # (tests/unit/*.sh). Invoked by `task test` (Taskfile.yml) and tests/verify.sh (which publishes the
 # result as the `vm/tests` commit status).
@@ -47,6 +47,7 @@ if [ -x "$BIN" ]; then
     meridian_lifecycle.py \
     rig_chatgpt.py \
     settings_routing.py \
+    fallback_walk.py \
     provider_catalog_cache.py \
     session_binding_contract.py \
     background_control.py \
@@ -68,4 +69,4 @@ if [ "$fail" != 0 ]; then
   printf 'xx tests FAILED\n' >&2
   exit 1
 fi
-note "tests OK (gate tests, cargo test, build, 9 integration, packaging)"
+note "tests OK (gate tests, cargo test, build, 10 integration, packaging)"

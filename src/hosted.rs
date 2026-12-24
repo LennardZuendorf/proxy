@@ -26,9 +26,15 @@ pub enum HostedError {
     Unauthorized,
     Forbidden,
     Payment,
-    Throttled { retry_at: Option<SystemTime> },
-    GoQuota { retry_at: Option<SystemTime> },
+    Throttled {
+        retry_at: Option<SystemTime>,
+    },
+    GoQuota {
+        retry_at: Option<SystemTime>,
+    },
     Unavailable,
+    /// The upstream answered with this 5xx status.
+    Server(u16),
     InvalidResponse,
 }
 pub struct ModelCapabilities {
@@ -232,6 +238,7 @@ impl HostedConnection {
             402 => HostedError::Payment,
             429 => HostedError::Throttled { retry_at },
             400..=499 => HostedError::InvalidRequest,
+            500..=599 => HostedError::Server(status),
             _ => HostedError::Unavailable,
         })
     }

@@ -218,19 +218,22 @@ def run(binary):
                         assert dispatch('smart', prompt, 'continue') == (200, '1')
                         assert server.posts[before:] == fallback_attempts[-1:]
 
-                    for prompt, attempts in (
-                        ('ambiguous failure', primary_attempt),
-                        ('unavailable start', primary_attempt),
-                        ('ambiguous fallback', fallback_attempts),
-                    ):
+                    # Connection failures and 503 walk too; when every target
+                    # fails, the last status returns and nothing stays reserved.
+                    before = len(server.posts)
+                    assert dispatch('smart', 'dropped', 'new', 'ambiguous failure') == (200, '1')
+                    assert server.posts[before:] == fallback_attempts
+                    assert lookup('smart', 'dropped') == 'bound'
+                    for prompt, status in (('unavailable start', 503), ('ambiguous fallback', 502)):
                         before = len(server.posts)
-                        assert dispatch('smart', prompt, 'new', prompt) == (502, None)
-                        assert server.posts[before:] == attempts
+                        assert dispatch('smart', prompt, 'new', prompt) == (status, None)
+                        assert server.posts[before:] == fallback_attempts
                         assert lookup('smart', prompt) == 'pending'
-                        assert binding_for(prompt)['lease_until'] > 0
+                        assert binding_for(prompt)['reservations'] == []
+                        assert binding_for(prompt)['lease_until'] == 0
                         before = len(server.posts)
                         assert dispatch('smart', prompt, 'continue') == (200, '1')
-                        assert server.posts[before:] == attempts[-1:]
+                        assert server.posts[before:] == fallback_attempts[-1:]
                         assert lookup('smart', prompt) == 'bound'
 
                     before_stream = len(server.posts)

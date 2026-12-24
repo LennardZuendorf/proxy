@@ -1,6 +1,7 @@
 use crate::{
     Proxy, api_error,
     hosted::{HostedConnection, HostedError, HostedProvider, Protocol},
+    portability,
     provider_runtime::{NativeTransport, unavailable},
     quota::{Freshness, QuotaAccountKey, QuotaSnapshot, Scope, Window},
     route_policy::{self, BillingEligibility, Candidate},
@@ -88,13 +89,13 @@ fn choose(
     items: &[OptionTarget],
     mode: RouteMode,
     counts: &crate::session_routes::Counts,
-    skip: Option<usize>,
+    tried: &[usize],
 ) -> Option<usize> {
     let candidates: Vec<_> = items
         .iter()
         .map(|x| {
             let mut c = x.candidate.clone();
-            if skip.is_some_and(|s| {
+            if tried.iter().any(|&s| {
                 items[s].candidate.reservation_account == c.reservation_account
                     && items[s].spec.model == x.spec.model
             }) {
@@ -269,82 +270,16 @@ fn prepare_target(
     })
 }
 
-fn portable(payload: &Map<String, Value>) -> bool {
-    if ["previous_response_id", "conversation", "prompt"]
-        .iter()
-        .any(|k| payload.get(*k).is_some_and(|v| !v.is_null()))
-        || payload.get("store") == Some(&Value::Bool(true))
-    {
-        return false;
-    }
-    let Some(input) = payload.get("input") else {
-        // A Messages tool result may depend on an upstream-only call.
-        fn has_tool(value: &Value) -> bool {
-            match value {
-                Value::Array(values) => values.iter().any(has_tool),
-                Value::Object(object) => {
-                    object
-                        .get("type")
-                        .and_then(Value::as_str)
-                        .is_some_and(|t| matches!(t, "tool_use" | "tool_result"))
-                        || object.values().any(has_tool)
-                }
-                _ => false,
-            }
-        }
-        return payload
-            .get("messages")
-            .is_some_and(|v| v.is_array() && !has_tool(v));
-    };
-    if input.is_string() {
-        return true;
-    }
-    let Some(items) = input.as_array() else {
-        return false;
-    };
-    let mut calls = std::collections::HashSet::new();
-    for item in items {
-        match item.get("type").and_then(Value::as_str) {
-            Some(
-                "item_reference" | "reasoning" | "custom_tool_call" | "custom_tool_call_output",
-            ) => return false,
-            Some("function_call") => {
-                let Some(id) = item.get("call_id").and_then(Value::as_str) else {
-                    return false;
-                };
-                calls.insert(id);
-            }
-            Some("function_call_output")
-                if !item
-                    .get("call_id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| calls.contains(id)) =>
-            {
-                return false;
-            }
-            _ => {}
-        }
-    }
-    true
-}
-fn definitive(err: &HostedError) -> bool {
-    matches!(
-        err,
-        HostedError::InvalidRequest
-            | HostedError::Unauthorized
-            | HostedError::Forbidden
-            | HostedError::Payment
-            | HostedError::Throttled { .. }
-            | HostedError::GoQuota { .. }
-    )
-}
-fn retryable(err: &HostedError, payload: &Map<String, Value>) -> bool {
-    matches!(
-        err,
-        HostedError::Throttled { .. } | HostedError::GoQuota { .. }
-    ) && portable(payload)
+pub(crate) fn retry_status(status: u16) -> bool {
+    matches!(status, 429 | 500 | 502 | 503 | 504 | 529)
 }
 fn upstream_error(err: HostedError) -> Response {
+    // Credential, configuration and unreadable-response failures must not move
+    // the request, even where they are reported to the client as a 502.
+    let no_fallback = matches!(
+        err,
+        HostedError::Unauthorized | HostedError::Forbidden | HostedError::InvalidResponse
+    );
     let (status, message) = match err {
         HostedError::InvalidRequest => (StatusCode::BAD_REQUEST, "Upstream rejected the request."),
         HostedError::Unauthorized | HostedError::Forbidden => {
@@ -358,9 +293,17 @@ fn upstream_error(err: HostedError) -> Response {
             StatusCode::TOO_MANY_REQUESTS,
             "Upstream quota is exhausted.",
         ),
+        HostedError::Server(status) => (
+            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+            "Upstream request failed.",
+        ),
         _ => (StatusCode::BAD_GATEWAY, "Upstream request failed."),
     };
-    error(status, message)
+    let mut response = error(status, message);
+    if no_fallback {
+        response.extensions_mut().insert(crate::routing::NoFallback);
+    }
+    response
 }
 fn session_identity(headers: &HeaderMap) -> Result<SessionKey, ()> {
     if headers.get_all("x-rproxy-session").iter().count() != 1
@@ -495,6 +438,15 @@ async fn send(
             StatusCode::FORBIDDEN => Err(HostedError::Forbidden),
             StatusCode::PAYMENT_REQUIRED => Err(HostedError::Payment),
             status if status.is_success() => Ok(response),
+            status
+                if status.is_server_error()
+                    && response
+                        .extensions()
+                        .get::<crate::routing::NoFallback>()
+                        .is_none() =>
+            {
+                Err(HostedError::Server(status.as_u16()))
+            }
             _ => Err(HostedError::InvalidResponse),
         };
     }
@@ -571,6 +523,37 @@ async fn send(
         result.headers_mut().insert("content-type", value);
     }
     Ok(result)
+}
+async fn dispatch(
+    proxy: &Proxy,
+    item: &OptionTarget,
+    uri: &Uri,
+    headers: &HeaderMap,
+    payload: Map<String, Value>,
+) -> Response {
+    send(proxy, item, uri, headers, payload)
+        .await
+        .unwrap_or_else(upstream_error)
+}
+/// The next untried eligible target in the mode's order, if the history may move to it.
+fn next_target(
+    proxy: &Proxy,
+    settings: &Settings,
+    items: &[OptionTarget],
+    mode: RouteMode,
+    counts: &crate::session_routes::Counts,
+    tried: &[usize],
+    payload: &Map<String, Value>,
+) -> Option<usize> {
+    let next = choose(proxy, items, mode, counts, tried)?;
+    let provider = |i: usize| {
+        settings
+            .connections
+            .get(&items[i].spec.connection)
+            .map(|c| c.provider)
+    };
+    let same_provider = provider(*tried.last()?) == provider(next);
+    portability::portable(payload, same_provider).then_some(next)
 }
 pub async fn inference(
     proxy: &Proxy,
@@ -665,15 +648,6 @@ pub async fn inference(
     if uri.path() == "/v1/messages" && !crate::routing::messages_alias(settings, name) {
         return error(StatusCode::BAD_REQUEST, "This route requires Responses.");
     }
-    if uri.path() == "/v1/responses"
-        && !crate::routing::messages_alias(settings, name)
-        && !portable(&payload)
-    {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "This route requires portable history.",
-        );
-    }
     let metadata = if mode == RouteMode::Default {
         None
     } else {
@@ -693,53 +667,34 @@ pub async fn inference(
         };
     }
     let Some((key, continuation)) = metadata else {
-        let Some(i) = choose(proxy, &items, RouteMode::Default, &Default::default(), None) else {
+        let Some(mut i) = choose(proxy, &items, RouteMode::Default, &Default::default(), &[])
+        else {
             return error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "No eligible route is available.",
             );
         };
-        return match send(proxy, &items[i], uri, headers, payload.clone()).await {
-            Ok(response)
-                if response.status() == StatusCode::TOO_MANY_REQUESTS
-                    && response
-                        .extensions()
-                        .get::<crate::routing::NoFallback>()
-                        .is_none()
-                    && portable(&payload) =>
-            {
-                if let Some(next) = choose(
-                    proxy,
-                    &items,
-                    RouteMode::Default,
-                    &Default::default(),
-                    Some(i),
-                ) {
-                    send(proxy, &items[next], uri, headers, payload)
-                        .await
-                        .unwrap_or_else(upstream_error)
-                } else {
-                    response
-                }
-            }
-            Ok(response) => response,
-            Err(err) if retryable(&err, &payload) => {
-                if let Some(next) = choose(
-                    proxy,
-                    &items,
-                    RouteMode::Default,
-                    &Default::default(),
-                    Some(i),
-                ) {
-                    send(proxy, &items[next], uri, headers, payload)
-                        .await
-                        .unwrap_or_else(upstream_error)
-                } else {
-                    upstream_error(err)
-                }
-            }
-            Err(err) => upstream_error(err),
-        };
+        // Without session headers a pinned route is dispatched in default order.
+        let pinned = settings.effective_mode(name, None) == RouteMode::Pinned;
+        let mut tried = vec![i];
+        let mut response = dispatch(proxy, &items[i], uri, headers, payload.clone()).await;
+        while !pinned && crate::routing::retryable(&response) {
+            let Some(next) = next_target(
+                proxy,
+                settings,
+                &items,
+                RouteMode::Default,
+                &Default::default(),
+                &tried,
+                &payload,
+            ) else {
+                break;
+            };
+            i = next;
+            tried.push(i);
+            response = dispatch(proxy, &items[i], uri, headers, payload.clone()).await;
+        }
+        return response;
     };
     let Some(sessions) = &proxy.sessions else {
         return error(
@@ -767,7 +722,7 @@ pub async fn inference(
                     .map(|item| (old.target.clone(), grants(item)));
             }
             created = true;
-            let i = choose(proxy, &items, mode, counts, None)?;
+            let i = choose(proxy, &items, mode, counts, &[])?;
             {
                 let mut t = target(&items[i], name, mode);
                 t.protocol = Some(protocol.clone());
@@ -781,7 +736,7 @@ pub async fn inference(
             "Session route is unavailable; start a new session.",
         );
     };
-    let Some(i) = items.iter().position(|x| {
+    let Some(mut i) = items.iter().position(|x| {
         let mut t = target(x, name, mode);
         t.protocol = binding.target.protocol.clone();
         t == binding.target
@@ -796,68 +751,39 @@ pub async fn inference(
             "Session route changed; start a new session.",
         );
     };
-    let result = send(proxy, &items[i], uri, headers, payload.clone()).await;
-    match result {
-        Ok(response) if response.status().is_success() => {
-            if sessions.commit(&key, now()).is_err() {
-                return error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Could not save session route.",
-                );
-            }
-            bound(response)
-        }
-        Ok(response) => response,
-        Err(err) => {
-            let retry = retryable(&err, &payload);
-            if created && retry && mode != RouteMode::Pinned {
-                let replacement = sessions.replace_failed_start(&key, now(), |counts| {
-                    let next = choose(proxy, &items, mode, counts, Some(i))?;
-                    {
-                        let mut t = target(&items[next], name, mode);
-                        t.protocol = Some(protocol.clone());
-                        Some((t, grants(&items[next])))
-                    }
-                });
-                if let Ok(binding) = replacement
-                    && let Some(next) = items.iter().position(|x| {
-                        let mut t = target(x, name, mode);
-                        t.protocol = binding.target.protocol.clone();
-                        t == binding.target
-                            && binding
-                                .target
-                                .protocol
-                                .as_ref()
-                                .is_none_or(|p| p == &protocol)
-                    })
-                {
-                    return match send(proxy, &items[next], uri, headers, payload).await {
-                        Ok(response) if response.status().is_success() => {
-                            if sessions.commit(&key, now()).is_ok() {
-                                bound(response)
-                            } else {
-                                error(
-                                    StatusCode::INTERNAL_SERVER_ERROR,
-                                    "Could not save session route.",
-                                )
-                            }
-                        }
-                        Ok(response) => response,
-                        Err(next_error) => {
-                            if definitive(&next_error) {
-                                let _ = sessions.release_failed_start_reservations(&key);
-                            }
-                            upstream_error(next_error)
-                        }
-                    };
-                }
-            }
-            if !binding.committed && definitive(&err) {
-                let _ = sessions.release_failed_start_reservations(&key);
-            }
-            upstream_error(err)
-        }
+    let mut tried = vec![i];
+    let mut response = dispatch(proxy, &items[i], uri, headers, payload.clone()).await;
+    // Only the request that created the binding may move it, and only before
+    // any output reaches the client.
+    while created && mode != RouteMode::Pinned && crate::routing::retryable(&response) {
+        let mut next = None;
+        let replaced = sessions.replace_failed_start(&key, now(), |counts| {
+            let n = next_target(proxy, settings, &items, mode, counts, &tried, &payload)?;
+            next = Some(n);
+            let mut t = target(&items[n], name, mode);
+            t.protocol = Some(protocol.clone());
+            Some((t, grants(&items[n])))
+        });
+        let (Ok(_), Some(next)) = (replaced, next) else {
+            break;
+        };
+        i = next;
+        tried.push(i);
+        response = dispatch(proxy, &items[i], uri, headers, payload.clone()).await;
     }
+    if response.status().is_success() {
+        if sessions.commit(&key, now()).is_err() {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not save session route.",
+            );
+        }
+        return bound(response);
+    }
+    if !binding.committed {
+        let _ = sessions.release_failed_start_reservations(&key);
+    }
+    response
 }
 pub async fn binding(State(proxy): State<Proxy>, uri: Uri, headers: HeaderMap) -> Response {
     let Ok(key) = session_identity(&headers) else {

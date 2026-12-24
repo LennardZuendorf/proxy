@@ -1,5 +1,5 @@
 use crate::{
-    Proxy, api_error, chatgpt, meridian, rig_meridian,
+    Proxy, api_error, chatgpt, meridian, named_routes, portability, rig_meridian,
     settings::{self, Provider, Target},
     strip_hop_headers,
 };
@@ -16,54 +16,9 @@ use serde_json::{Map, Value, json};
 #[derive(Clone)]
 pub(crate) struct NoFallback;
 
-fn retryable(response: &Response) -> bool {
+pub(crate) fn retryable(response: &Response) -> bool {
     response.extensions().get::<NoFallback>().is_none()
-        && matches!(
-            response.status().as_u16(),
-            429 | 500 | 502 | 503 | 504 | 529
-        )
-}
-
-// Only self-contained history can be replayed to a different provider. A tool result
-// by itself points to a call made on the original provider.
-fn stored_history(payload: &Map<String, Value>) -> bool {
-    ["previous_response_id", "conversation"]
-        .iter()
-        .any(|key| payload.get(*key).is_some_and(|v| !v.is_null()))
-        || payload.get("store") == Some(&Value::Bool(true))
-        || payload
-            .get("input")
-            .and_then(Value::as_array)
-            .is_some_and(|items| items.iter().any(|item| item["type"] == "item_reference"))
-}
-
-fn portable_history(payload: &Map<String, Value>) -> bool {
-    if stored_history(payload) {
-        return false;
-    }
-    let Some(items) = payload.get("input").and_then(Value::as_array) else {
-        return payload.get("input").is_some_and(Value::is_string);
-    };
-    let mut calls = std::collections::HashSet::new();
-    for item in items {
-        match item["type"].as_str() {
-            Some("reasoning") if !item["encrypted_content"].is_null() => return false,
-            Some("function_call" | "custom_tool_call") => {
-                if let Some(id) = item["call_id"].as_str() {
-                    calls.insert(id);
-                }
-            }
-            Some("function_call_output" | "custom_tool_call_output")
-                if !item["call_id"]
-                    .as_str()
-                    .is_some_and(|id| calls.contains(id)) =>
-            {
-                return false;
-            }
-            _ => {}
-        }
-    }
-    true
+        && named_routes::retry_status(response.status().as_u16())
 }
 
 fn upstream_headers(mut headers: HeaderMap, proxy: &Proxy) -> HeaderMap {
@@ -285,7 +240,8 @@ pub(crate) async fn inference(
         .unwrap()
         .0;
     };
-    if primary_target.provider != fallback.provider && stored_history(&payload) {
+    let same_provider = primary_target.provider == fallback.provider;
+    if !same_provider && portability::stored(&payload) {
         return api_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
@@ -293,7 +249,7 @@ pub(crate) async fn inference(
         );
     }
     // Opaque state cannot also be used with a different model of the same provider.
-    let can_retry = uri.path() == "/v1/messages" || portable_history(&payload);
+    let can_retry = uri.path() == "/v1/messages" || portability::portable(&payload, same_provider);
     let (primary, resolved_primary) = attempt(
         &proxy,
         primary_target,
