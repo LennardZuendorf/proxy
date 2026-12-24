@@ -22,7 +22,7 @@ pass `-- --base <ref>` for another base or `-- --all` for everything.
 | Changed | Runs |
 |---|---|
 | `docs/spec/`, `docs/superpowers/` | `spec` |
-| Other docs, `README.md`, `LICENSE`, `assets/` | nothing |
+| Other docs, `README.md`, `AGENTS.md`, `LICENSE`, `assets/` | nothing |
 | `src/` | `lint`, `test`, `test (macos)`, `e2e` |
 | `plugins/` | `lint`, `test`, `e2e` |
 | `crates/rproxy-menu-bar/` | `lint`, `test`, `test (macos)` |

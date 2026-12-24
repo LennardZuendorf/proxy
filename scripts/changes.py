@@ -14,7 +14,7 @@ import sys
 
 PARTS = ('spec', 'lint', 'test', 'macos', 'e2e', 'menu')
 EVERYTHING = set(PARTS)
-PROSE = {'README.md', 'LICENSE', 'crates/rproxy-menu-bar/README.md',
+PROSE = {'README.md', 'AGENTS.md', 'CLAUDE.md', 'LICENSE', 'crates/rproxy-menu-bar/README.md',
          'crates/rproxy-menu-bar/ui/SHADCN-LICENSE.md'}
 RELEASE = ('packaging/', 'scripts/package-release.py', 'scripts/publish-release.py',
            'scripts/third-party-notices', 'scripts/update-homebrew.py', 'scripts/fixtures/',
