@@ -189,10 +189,30 @@ def all_exhausted(binary):
         Fixture.cloud_exhausted = False
 
 
+def version_1_targets(binary):
+    """Weights, reserves and OpenRouter targets come from the settings file."""
+    router = {'connection': 'router', 'model': 'vendor/model'}
+    settings = {'version': 1, 'connections': {**CONNECTIONS, 'router': {'provider': 'openrouter', 'allow_paid': True}}, 'routes': {
+        'weighted': {'mode': 'spread', 'targets': [{**CLOUD, 'weight': 3}, SECOND]},
+        'reserved': {'mode': 'intelligent', 'targets': [{**CLOUD, 'reserve': 99}, SECOND]},
+        'router': {'allow_paid': True, 'targets': [router, SECOND]},
+    }}
+    with proxy(binary, settings) as request:
+        result = ready(request, 'reserved', ['tight', 'healthy'])
+        assert result['decision']['model'] == 'cloud-second', result
+        result = ready(request, 'router', ['excluded', 'healthy'])
+        assert result['candidates'][0]['reason'] == 'provider_unavailable', result
+        check_sent(send(request, 'router'), 'cloud-second')
+        # Last, because its sessions reserve usage.
+        ready(request, 'weighted', ['healthy', 'healthy'])
+        sent = [send(request, 'weighted', f'weighted-{i}')[3][0] for i in range(8)]
+        assert (sent.count('cloud-fixture'), sent.count('cloud-second')) == (6, 2), sent
+
+
 def spread_turns(binary):
     """Only a new choice takes a turn: not explain, a resumed session or an unbound request."""
-    settings = {'aliases': {}, 'mode': 'spread', 'connections': CONNECTIONS,
-                'routes': {'turns': {'preferred': [CLOUD, SECOND]}}}
+    settings = {'version': 1, 'mode': 'spread', 'connections': CONNECTIONS,
+                'routes': {'turns': {'targets': [CLOUD, SECOND]}}}
     with proxy(binary, settings) as request:
         result = ready(request, 'turns', ['healthy', 'healthy'])
         assert result['mode'] == 'spread' and result['decision']['model'] == 'cloud-fixture', result
@@ -281,4 +301,5 @@ if __name__ == '__main__':
     exhausted_first_target(binary)
     all_exhausted(binary)
     spread_turns(binary)
+    version_1_targets(binary)
     print('smart quota routing fixtures passed')

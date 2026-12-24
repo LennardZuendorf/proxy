@@ -5,8 +5,9 @@ use crate::{
     provider_runtime::{NativeTransport, unavailable},
     quota::{Freshness, QuotaAccountKey, QuotaSnapshot},
     route_policy::{self, BillingEligibility, Candidate, Classification, RouteDecision},
+    routing::SentModel,
     session_routes::{Reservation, SessionKey, Target},
-    settings::{ConnectionProvider, NamedTarget, RouteConfig, RouteMode, Settings},
+    settings::{ConnectionProvider, RouteConfig, RouteMode, RouteTarget, Settings},
 };
 use axum::{
     Json,
@@ -17,6 +18,7 @@ use axum::{
 };
 use futures_util::StreamExt;
 use serde_json::{Map, Value, json};
+use std::collections::HashMap;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 enum Transport {
@@ -28,7 +30,9 @@ enum Transport {
 struct OptionTarget {
     /// Position in the route's target list, which `spread` counts turns by.
     index: usize,
-    spec: NamedTarget,
+    /// The `x-rproxy-route` value of a native target.
+    branch: &'static str,
+    spec: RouteTarget,
     provider: ConnectionProvider,
     transport: Transport,
     candidate: Candidate,
@@ -213,7 +217,7 @@ struct Requirements<'a> {
 
 struct Prepared<'a> {
     items: Vec<OptionTarget>,
-    excluded: Vec<(usize, &'a NamedTarget, &'static str)>,
+    excluded: Vec<(usize, &'a RouteTarget, &'static str)>,
 }
 
 fn prepare<'a>(
@@ -230,17 +234,24 @@ fn prepare<'a>(
     let Some(route) = settings.routes.get(name) else {
         return prepared;
     };
-    let targets = route.targets(mode);
+    let targets = route.for_mode(mode);
     for (index, spec) in targets.iter().enumerate() {
         let eligible = if mode == RouteMode::Pinned && targets.len() != 1 {
             Err("invalid_pin")
-        } else if requirements.protocol == Protocol::Messages
-            && !crate::routing::messages_alias(settings, name)
-        {
+        } else if requirements.protocol == Protocol::Messages && !settings.speaks_messages(name) {
             Err("protocol_unsupported")
         } else {
-            prepare_target(proxy, settings, route, spec, mode, requirements)
-                .map(|item| OptionTarget { index, ..item })
+            prepare_target(proxy, settings, route, spec, mode, requirements).map(|item| {
+                OptionTarget {
+                    index,
+                    branch: match index {
+                        _ if !settings.is_v0_alias(name) => "named",
+                        0 => "primary",
+                        _ => "fallback",
+                    },
+                    ..item
+                }
+            })
         };
         match eligible {
             Ok(item) => prepared.items.push(item),
@@ -254,7 +265,7 @@ fn prepare_target(
     proxy: &Proxy,
     settings: &Settings,
     route: &RouteConfig,
-    spec: &NamedTarget,
+    spec: &RouteTarget,
     mode: RouteMode,
     requirements: Requirements<'_>,
 ) -> Result<OptionTarget, &'static str> {
@@ -297,6 +308,7 @@ fn prepare_target(
                 billing,
             )
         }
+        ConnectionProvider::Openrouter => return Err("provider_unavailable"),
         provider if mode != RouteMode::Default => {
             if provider == ConnectionProvider::Meridian && spec.model == "auto" {
                 return Err("model_unverified");
@@ -344,6 +356,7 @@ fn prepare_target(
     };
     Ok(OptionTarget {
         index: 0,
+        branch: "named",
         spec: spec.clone(),
         provider: connection.provider,
         transport,
@@ -353,9 +366,8 @@ fn prepare_target(
             model: spec.model.clone(),
             billing,
             policy: route.policy.clone(),
-            // The settings carry neither per target until Task 3.
-            weight: 1,
-            reserve: None,
+            weight: spec.weight,
+            reserve: spec.reserve,
         },
         snapshot,
     })
@@ -500,11 +512,10 @@ async fn send(
                 uri,
                 &pinned,
                 payload.clone(),
-                None,
+                &[],
             )
             .await
-            .expect("no target is skipped")
-            .0;
+            .expect("nothing was sent before");
             if (response.status().is_success()
                 || response.status() == StatusCode::TOO_MANY_REQUESTS)
                 && !crate::meridian::fixture_profile_matches(
@@ -559,19 +570,6 @@ async fn send(
             }
             _ => Err(HostedError::InvalidResponse),
         };
-    }
-    if let Transport::Native(provider) = &item.transport {
-        let target = crate::settings::Target {
-            provider: *provider,
-            model: item.spec.model.clone(),
-        };
-        let mut response =
-            crate::routing::attempt(proxy, &target, "named", uri, headers, payload, None)
-                .await
-                .expect("no target is skipped")
-                .0;
-        response.headers_mut().remove("x-rproxy-session-bound");
-        return Ok(response);
     }
     let Transport::Hosted(transport) = &item.transport else {
         unreachable!()
@@ -646,7 +644,36 @@ fn definitive(err: &HostedError) -> bool {
             | HostedError::GoQuota { .. }
     )
 }
-/// The response for the client, and whether it is a definitive rejection.
+/// The response for the client, and whether it is a definitive rejection. `None`
+/// when a native target turns out to be one of `sent`, the models its connection
+/// already got for this request.
+async fn redispatch(
+    proxy: &Proxy,
+    item: &OptionTarget,
+    uri: &Uri,
+    headers: &HeaderMap,
+    payload: Map<String, Value>,
+    sent: &[String],
+) -> Option<(Response, bool)> {
+    if let Transport::Native(provider) = &item.transport {
+        let target = crate::settings::Target {
+            provider: *provider,
+            model: item.spec.model.clone(),
+        };
+        let payload = outgoing(item, payload);
+        let response =
+            crate::routing::attempt(proxy, &target, item.branch, uri, headers, payload, sent)
+                .await?;
+        return Some((response, false));
+    }
+    Some(match send(proxy, item, uri, headers, payload).await {
+        Ok(response) => (response, false),
+        Err(err) => {
+            let definitive = definitive(&err);
+            (upstream_error(err), definitive)
+        }
+    })
+}
 async fn dispatch(
     proxy: &Proxy,
     item: &OptionTarget,
@@ -654,13 +681,9 @@ async fn dispatch(
     headers: &HeaderMap,
     payload: Map<String, Value>,
 ) -> (Response, bool) {
-    match send(proxy, item, uri, headers, payload).await {
-        Ok(response) => (response, false),
-        Err(err) => {
-            let definitive = definitive(&err);
-            (upstream_error(err), definitive)
-        }
-    }
+    redispatch(proxy, item, uri, headers, payload, &[])
+        .await
+        .expect("nothing was sent before")
 }
 /// The next untried eligible target in the mode's order that accepts the body,
 /// if the history may move to it.
@@ -693,6 +716,8 @@ pub async fn inference(
     payload: Map<String, Value>,
 ) -> Response {
     let requested_metadata = match metadata(headers) {
+        // In 0.3.0 session headers meant nothing on an alias.
+        _ if settings.is_v0_alias(name) => None,
         Ok(value) => value,
         Err(()) => return error(StatusCode::BAD_REQUEST, "Invalid session metadata."),
     };
@@ -752,7 +777,7 @@ pub async fn inference(
     let configured = settings
         .routes
         .get(name)
-        .map_or(0, |route| route.targets(mode).len());
+        .map_or(0, |route| route.for_mode(mode).len());
     let coding_id = [
         "x-opencode-session",
         "session-id",
@@ -772,8 +797,12 @@ pub async fn inference(
             |i| !matches!(&i.transport, Transport::Hosted(t) if t.provider() == HostedProvider::Go),
         );
     }
-    if uri.path() == "/v1/messages" && !crate::routing::messages_alias(settings, name) {
-        return error(StatusCode::BAD_REQUEST, "This route requires Responses.");
+    if uri.path() == "/v1/messages" && !settings.speaks_messages(name) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "This route requires the Responses API. Run Connect to update your client.",
+        );
     }
     let metadata = if mode == RouteMode::Default {
         None
@@ -818,6 +847,7 @@ pub async fn inference(
         // Without session headers a pinned route is dispatched in default order.
         let pinned = settings.effective_mode(name, None) == RouteMode::Pinned;
         let mut tried = vec![i];
+        let mut sent: HashMap<&str, Vec<String>> = HashMap::new();
         let (mut response, _) = dispatch(proxy, &items[i], uri, headers, payload.clone()).await;
         while !pinned && crate::routing::retryable(&response) {
             let Some(next) = next_target(
@@ -831,9 +861,25 @@ pub async fn inference(
             ) else {
                 break;
             };
-            i = next;
-            tried.push(i);
-            (response, _) = dispatch(proxy, &items[i], uri, headers, payload.clone()).await;
+            if let Some(SentModel(model)) = response.extensions().get() {
+                let models = sent.entry(&items[i].spec.connection).or_default();
+                models.push(model.clone());
+            }
+            tried.push(next);
+            let item = &items[next];
+            let models = sent.get(item.spec.connection.as_str());
+            if let Some((reply, _)) = redispatch(
+                proxy,
+                item,
+                uri,
+                headers,
+                payload.clone(),
+                models.map_or(&[], Vec::as_slice),
+            )
+            .await
+            {
+                (i, response) = (next, reply);
+            }
         }
         return response;
     };
@@ -988,10 +1034,13 @@ pub async fn binding(State(proxy): State<Proxy>, uri: Uri, headers: HeaderMap) -
             "Invalid rproxy settings.",
         );
     };
+    let route = settings
+        .resolve(&alias)
+        .map(|(name, _)| name)
+        .filter(|name| !settings.is_v0_alias(name));
     let state = match sessions.get_at(&key, now()) {
         Some(binding)
-            if !settings.routes.contains_key(&alias)
-                || binding.target.alias != alias
+            if route != Some(&binding.target.alias)
                 || binding
                     .target
                     .protocol
@@ -1002,8 +1051,8 @@ pub async fn binding(State(proxy): State<Proxy>, uri: Uri, headers: HeaderMap) -
         }
         Some(binding) if binding.committed => "bound",
         Some(_) => "pending",
-        None if settings.routes.contains_key(&alias)
-            && settings.effective_mode(&alias, None) != RouteMode::Default =>
+        None if route
+            .is_some_and(|name| settings.effective_mode(name, None) != RouteMode::Default) =>
         {
             "unbound"
         }
@@ -1048,9 +1097,9 @@ pub async fn explain(State(proxy): State<Proxy>, uri: Uri) -> impl IntoResponse 
     let Ok(settings) = crate::settings::load() else {
         return Json(json!({"alias":alias,"decision":"unavailable","candidates":[]}));
     };
-    if !settings.routes.contains_key(alias) {
+    let Some((alias, _)) = settings.resolve(alias) else {
         return Json(json!({"alias":alias,"decision":"unavailable","candidates":[]}));
-    }
+    };
     let requested = pairs
         .iter()
         .find(|(k, _)| k == "mode")
@@ -1063,7 +1112,7 @@ pub async fn explain(State(proxy): State<Proxy>, uri: Uri) -> impl IntoResponse 
     {
         Some("messages") => Protocol::Messages,
         Some("responses") => Protocol::Responses,
-        None if crate::routing::messages_alias(&settings, alias) => Protocol::Messages,
+        None if settings.speaks_messages(alias) => Protocol::Messages,
         _ => Protocol::Responses,
     };
     let requirements = Requirements {

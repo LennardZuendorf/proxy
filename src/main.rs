@@ -20,6 +20,7 @@ mod routing;
 mod service;
 mod session_routes;
 mod settings;
+mod settings_v0;
 
 use std::{env, error::Error, future::IntoFuture, io, net::SocketAddr};
 
@@ -133,12 +134,14 @@ async fn run(
     if meridian.port() == 0 {
         return Err("MERIDIAN_ADDR requires a nonzero port.".into());
     }
-    let settings = settings::load()?;
-    let meridian_target = settings
-        .aliases
+    let snapshot = settings::Snapshot::read(settings::path()?)?;
+    let settings = &snapshot.settings;
+    let uses_meridian = settings
+        .routes
         .values()
-        .flat_map(|alias| alias.primary.iter().chain(alias.fallback.iter()))
-        .find(|target| target.provider == Provider::Meridian);
+        .flat_map(settings::RouteConfig::all_targets)
+        .filter_map(|target| settings.connections.get(&target.connection))
+        .any(|connection| connection.provider == settings::ConnectionProvider::Meridian);
     let api_key = match env::var("MERIDIAN_API_KEY") {
         Ok(value) if !value.is_empty() => {
             let mut key = HeaderValue::from_str(&value).map_err(|_| "Invalid MERIDIAN_API_KEY.")?;
@@ -156,7 +159,7 @@ async fn run(
         .retry_canceled_requests(false)
         .build_http();
     let mut verified = false;
-    if meridian_target.is_some() {
+    if uses_meridian {
         match meridian::prepare(&client, meridian, api_key.as_ref(), owned).await {
             Ok(_) => verified = true,
             Err(error) if error.kind() != io::ErrorKind::InvalidData => {
@@ -184,7 +187,7 @@ async fn run(
             .as_secs();
         session_routes::SessionRoutes::open_at(session_path, now).map(Arc::new)
     })()
-    .map_err(|_| eprintln!("Session routing unavailable; legacy routes remain available."))
+    .map_err(|_| eprintln!("Session routing unavailable; routes in default mode remain available."))
     .ok();
     let proxy = Proxy {
         sessions,
@@ -210,10 +213,15 @@ async fn run(
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
         .with_state(proxy.clone());
     eprintln!(
-        "Listening on http://{} for {} aliases",
+        "Listening on http://{} for {} routes",
         listener.local_addr()?,
-        settings.aliases.len()
+        settings.routes.len()
     );
+    if snapshot.legacy.is_some() {
+        eprintln!(
+            "Settings are in the 0.3.0 format and keep working. Migration pending: run rproxy settings migrate."
+        );
+    }
     control.ready();
     let server = axum::serve(listener, app).into_future();
     tokio::pin!(server);
@@ -231,7 +239,7 @@ async fn run(
                 let ready = if proxy.meridian_verified.load(Ordering::Acquire) {
                     Ok(())
                 } else {
-                    // Startup owns the child even when an edit adds the first Meridian alias.
+                    // Startup owns the child even when an edit adds the first Meridian route.
                     // Continue accepting HTTP while a cold Meridian boots.
                     let prepare = async {
                         if owned.is_some() {

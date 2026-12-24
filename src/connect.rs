@@ -182,19 +182,11 @@ impl Change {
             }
             Client::Claude => {
                 let mut options = vec![];
-                for id in crate::routing::alias_names(settings) {
-                    if !settings.routes.contains_key(id)
-                        && settings
-                            .aliases
-                            .get(id)
-                            .is_some_and(|alias| alias.messages())
-                    {
+                for id in settings.mapped() {
+                    if settings.speaks_messages(id) {
                         proposed.insert(id.to_owned());
                         options.push(json!({"model":id,"label":format!("rproxy/{id}")}));
                         preview += &format!("  rproxy/{id}  Messages\n");
-                    } else if settings.routes.contains_key(id) {
-                        preview +=
-                            &format!("  Skip {id} (Claude Code picker uses legacy aliases)\n");
                     } else {
                         preview += &format!("  Skip {id} (requires Responses)\n");
                     }
@@ -204,7 +196,7 @@ impl Change {
                     .find(|r| r["model"] == old["model"])
                     .or_else(|| options.iter().find(|r| r["model"] == "genius"))
                     .or(options.first())
-                    .ok_or("No Messages-compatible aliases available for Claude Code")?["model"]
+                    .ok_or("No Messages-compatible routes available for Claude Code")?["model"]
                     .clone();
                 preview += &format!(
                     "  User-wide gateway: {} -> {url}\n",
@@ -460,54 +452,53 @@ fn yaml_fields(map: &Mapping, patch: &Value) -> Result<()> {
 mod tests {
     use super::*;
     fn prepare(client: Client, path: &Path) -> Change {
+        let settings = serde_json::from_value(json!({
+            "version": 1,
+            "connections": {"meridian": {"provider": "meridian"}},
+            "routes": {"genius": {"targets": [{"connection": "meridian", "model": "opus"}]}, "smart": {"targets": []}},
+        }))
+        .unwrap();
+        prepare_with(client, path, &settings)
+    }
+    fn prepare_with(client: Client, path: &Path, settings: &Settings) -> Change {
         Change::prepare(
             client,
             path.into(),
-            &{
-                let mut settings = Settings::default();
-                settings.aliases.get_mut("genius").unwrap().primary =
-                    Some(crate::settings::Target {
-                        provider: crate::settings::Provider::Meridian,
-                        model: "opus".into(),
-                    });
-                settings
-            },
+            settings,
             "127.0.0.1:8788".parse().unwrap(),
         )
         .unwrap()
     }
 
     #[test]
-    fn named_routes_are_unioned_and_mixed_routes_are_excluded_from_claude() {
-        let mut settings = Settings::default();
-        let extra: Settings = serde_json::from_value(json!({
-            "aliases": {},
-            "connections": {"ollama": {"provider":"ollama-cloud"}, "go": {"provider":"opencode-go"}},
+    fn claude_gets_every_route_that_speaks_messages() {
+        let settings: Settings = serde_json::from_value(json!({
+            "version": 1,
+            "connections": {
+                "claude": {"provider": "meridian"}, "gpt": {"provider": "chatgpt"},
+                "ollama": {"provider": "ollama-cloud"}, "go": {"provider": "opencode-go"},
+            },
             "routes": {
-                "cloud": {"preferred": [{"connection":"ollama", "model":"fixture"}]},
-                "mixed": {"preferred": [{"connection":"ollama", "model":"fixture"}, {"connection":"go", "model":"fixture"}]}
+                "genius": {"targets": [{"connection":"claude", "model":"opus"}]},
+                "smart": {"targets": []},
+                "cloud": {"mode": "spread", "targets": [{"connection":"ollama", "model":"m"}, {"connection":"go", "model":"m"}]},
+                "seat": {"targets": [{"connection":"claude", "model":"gpt-6"}]},
+                "mixed": {"targets": [{"connection":"claude", "model":"opus"}, {"connection":"gpt", "model":"gpt-6"}]},
             }
-        })).unwrap();
-        settings.aliases.get_mut("genius").unwrap().primary = Some(crate::settings::Target {
-            provider: crate::settings::Provider::Meridian,
-            model: "opus".into(),
-        });
-        settings.connections = extra.connections;
-        settings.routes = extra.routes;
+        }))
+        .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
-        fs::write(&path, json!({"model":"genius", "other":true}).to_string()).unwrap();
-        let change = Change::prepare(
-            Client::Claude,
-            path,
-            &settings,
-            "127.0.0.1:8788".parse().unwrap(),
-        )
-        .unwrap();
+        fs::write(&path, json!({"model":"ultra", "other":true}).to_string()).unwrap();
+        let change = prepare_with(Client::Claude, &path, &settings);
         let doc: Value = serde_json::from_str(&change.after).unwrap();
-        let models = doc["modelPicker"]["options"].as_array().unwrap();
-        assert!(!models.iter().any(|m| m["model"] == "cloud"));
-        assert!(!models.iter().any(|m| m["model"] == "mixed"));
+        let models: Vec<_> = doc["modelPicker"]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["model"].as_str().unwrap())
+            .collect();
+        assert_eq!(models, ["cloud", "genius"]);
         assert_eq!(doc["model"], "genius");
         assert_eq!(doc["other"], true);
     }

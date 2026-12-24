@@ -302,7 +302,7 @@ fn desired(settings: &Settings) -> (HashMap<QuotaAccountKey, HostedSpec>, HashSe
     let mut hosted = HashMap::new();
     let mut native = HashSet::new();
     for route in settings.routes.values() {
-        for target in route.preferred.iter().chain(route.saving.iter().flatten()) {
+        for target in route.all_targets() {
             let Some(connection) = settings.connections.get(&target.connection) else {
                 continue;
             };

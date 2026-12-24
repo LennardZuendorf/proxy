@@ -1,5 +1,5 @@
 use crate::{
-    Proxy, api_error, chatgpt, meridian, named_routes, portability, rig_meridian,
+    Proxy, api_error, chatgpt, meridian, named_routes, rig_meridian,
     settings::{self, Provider, Target},
     strip_hop_headers,
 };
@@ -15,6 +15,10 @@ use serde_json::{Map, Value, json};
 /// Auth/configuration errors detected locally are never retried with another credential.
 #[derive(Clone)]
 pub(crate) struct NoFallback;
+
+/// The model a native provider was asked for, with `auto` resolved.
+#[derive(Clone)]
+pub(crate) struct SentModel(pub(crate) String);
 
 pub(crate) fn retryable(response: &Response) -> bool {
     response.extensions().get::<NoFallback>().is_none()
@@ -71,6 +75,8 @@ async fn meridian_responses(
     }
 }
 
+/// Send to a native provider. `None` when the model is one of `sent`, those this
+/// connection already got for the request. Only `auto` can hide such a repeat.
 pub(crate) async fn attempt(
     proxy: &Proxy,
     target: &Target,
@@ -78,21 +84,18 @@ pub(crate) async fn attempt(
     uri: &Uri,
     headers: &HeaderMap,
     payload: Map<String, Value>,
-    skip: Option<&Target>,
-) -> Option<(Response, Option<Target>)> {
-    if target.model != "auto" && skip == Some(target) {
+    sent: &[String],
+) -> Option<Response> {
+    if sent.contains(&target.model) {
         return None;
     }
     let (provider, model, mut response) = match target.provider {
         Provider::Meridian => {
             if let Err(status) = proxy.ready_meridian().await {
-                return Some((
-                    api_error(
-                        status,
-                        "api_error",
-                        "Meridian is unavailable. Check its address and credentials.",
-                    ),
-                    None,
+                return Some(api_error(
+                    status,
+                    "api_error",
+                    "Meridian is unavailable. Check its address and credentials.",
                 ));
             }
             let model = if target.model == "auto" {
@@ -101,20 +104,17 @@ pub(crate) async fn attempt(
                 {
                     Ok(model) => model,
                     Err(err) => {
-                        return Some((
-                            api_error(
-                                meridian::catalog_status(&err),
-                                "api_error",
-                                "Could not resolve a Meridian Opus model. Check the upstream catalog and credentials.",
-                            ),
-                            None,
+                        return Some(api_error(
+                            meridian::catalog_status(&err),
+                            "api_error",
+                            "Could not resolve a Meridian Opus model. Check the upstream catalog and credentials.",
                         ));
                     }
                 }
             } else {
                 target.model.clone()
             };
-            if skip.is_some_and(|prior| prior.provider == target.provider && prior.model == model) {
+            if sent.contains(&model) {
                 return None;
             }
             let headers = upstream_headers(headers.clone(), proxy);
@@ -130,16 +130,11 @@ pub(crate) async fn attempt(
             }
             ("meridian", model, response)
         }
-        Provider::Chatgpt => {
-            if skip == Some(target) {
-                return None;
-            }
-            (
-                "chatgpt",
-                target.model.clone(),
-                chatgpt::responses(&target.model, headers, payload).await,
-            )
-        }
+        Provider::Chatgpt => (
+            "chatgpt",
+            target.model.clone(),
+            chatgpt::responses(&target.model, headers, payload).await,
+        ),
     };
     response.headers_mut().remove("x-rproxy-session-bound");
     response
@@ -151,13 +146,8 @@ pub(crate) async fn attempt(
     if let Ok(value) = HeaderValue::from_str(&model) {
         response.headers_mut().insert("x-rproxy-model", value);
     }
-    Some((
-        response,
-        Some(Target {
-            provider: target.provider,
-            model,
-        }),
-    ))
+    response.extensions_mut().insert(SentModel(model));
+    Some(response)
 }
 
 pub(crate) async fn inference(
@@ -180,147 +170,45 @@ pub(crate) async fn inference(
             "Expected a model string.",
         );
     };
-    let Ok(mut settings) = settings::load() else {
+    let Ok(settings) = settings::load() else {
         return api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "configuration_error",
             "Invalid rproxy settings. Run rproxy settings to inspect them.",
         );
     };
-    if settings.routes.contains_key(name) {
-        return crate::named_routes::inference(
-            &proxy,
-            &settings,
-            name,
-            &uri,
-            &headers,
-            payload.clone(),
-        )
-        .await;
-    }
-    if crate::named_routes::explicit_continuation(&headers) {
+    let route = settings.resolve(name);
+    // These have never held a session, so no client can continue one on them.
+    let sessionless =
+        route.is_none_or(|(name, route)| route.targets.is_empty() || settings.is_v0_alias(name));
+    if sessionless && named_routes::explicit_continuation(&headers) {
         return api_error(
             StatusCode::CONFLICT,
             "api_error",
             "Session route changed; start a new session.",
         );
     }
-    let Some(alias) = settings.aliases.remove(name) else {
+    let Some((name, route)) = route else {
         return api_error(
             StatusCode::NOT_FOUND,
             "not_found_error",
             "Unknown model alias.",
         );
     };
-    let Some(primary_target) = alias.primary.as_ref() else {
+    if route.targets.is_empty() {
         return api_error(
             StatusCode::BAD_REQUEST,
             "configuration_error",
             &format!("Alias {name} is unmapped. Run rproxy provider connect."),
         );
-    };
-    if uri.path() == "/v1/messages" && !alias.messages() {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "This alias requires the Responses API. Run Connect to update your client.",
-        );
     }
-    let Some(fallback) = &alias.fallback else {
-        return attempt(
-            &proxy,
-            primary_target,
-            "primary",
-            &uri,
-            &headers,
-            payload,
-            None,
-        )
-        .await
-        .unwrap()
-        .0;
-    };
-    let same_provider = primary_target.provider == fallback.provider;
-    if !same_provider && portability::stored(&payload) {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "A cross-provider alias requires full Responses history, store: false and no stored item references.",
-        );
-    }
-    // Opaque state cannot also be used with a different model of the same provider.
-    let can_retry = uri.path() == "/v1/messages" || portability::portable(&payload, same_provider);
-    let (primary, resolved_primary) = attempt(
-        &proxy,
-        primary_target,
-        "primary",
-        &uri,
-        &headers,
-        payload.clone(),
-        None,
-    )
-    .await
-    .unwrap();
-    if can_retry
-        && retryable(&primary)
-        && let Some((response, _)) = attempt(
-            &proxy,
-            fallback,
-            "fallback",
-            &uri,
-            &headers,
-            payload,
-            resolved_primary.as_ref(),
-        )
-        .await
-    {
-        return response;
-    }
-    primary
-}
-
-pub(crate) fn alias_names(settings: &settings::Settings) -> std::collections::BTreeSet<&str> {
-    settings
-        .aliases
-        .iter()
-        .filter(|(_, alias)| alias.primary.is_some())
-        .map(|(name, _)| name)
-        .chain(settings.routes.keys())
-        .map(String::as_str)
-        .collect()
-}
-
-/// A named route can use native Messages only when every configured target has
-/// the same Messages-capable provider. Mixed routes use portable Responses.
-pub(crate) fn messages_alias(settings: &settings::Settings, name: &str) -> bool {
-    if let Some(route) = settings.routes.get(name) {
-        let mut providers = route
-            .preferred
-            .iter()
-            .chain(route.saving.iter().flatten())
-            .filter_map(|target| {
-                settings
-                    .connections
-                    .get(&target.connection)
-                    .map(|c| c.provider)
-            });
-        let Some(first) = providers.next() else {
-            return false;
-        };
-        return first != settings::ConnectionProvider::Chatgpt && providers.all(|p| p == first);
-    }
-    settings
-        .aliases
-        .get(name)
-        .is_some_and(|alias| alias.messages())
+    named_routes::inference(&proxy, &settings, name, &uri, &headers, payload).await
 }
 
 pub(crate) async fn models() -> Response {
     match settings::load() {
-        Ok(settings) => Json(
-            json!({"object":"list", "data": alias_names(&settings).into_iter().map(|name|
-            json!({"id":name,"object":"model","owned_by":"rproxy"})).collect::<Vec<_>>()}),
-        )
+        Ok(settings) => Json(json!({"object":"list", "data": settings.mapped().map(|name|
+            json!({"id":name,"object":"model","owned_by":"rproxy"})).collect::<Vec<_>>()}))
         .into_response(),
         Err(_) => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,

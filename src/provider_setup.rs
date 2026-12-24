@@ -1,6 +1,6 @@
 use crate::{
     address, chatgpt, meridian,
-    settings::{self, Provider, Snapshot, Target, TargetEdit},
+    settings::{self, Provider, Snapshot, Target},
 };
 use axum::http::{HeaderValue, StatusCode};
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
@@ -54,8 +54,8 @@ pub(crate) fn in_family(id: &str, family: &str) -> bool {
 pub fn meridian_suggestions(ids: &[String]) -> BTreeMap<&'static str, String> {
     let mut result = BTreeMap::new();
     for (alias, family) in [
-        ("ultra", "fable"),
-        ("genius", "opus"),
+        ("genius", "fable"),
+        ("smart", "opus"),
         ("responsive", "sonnet"),
         ("efficient", "haiku"),
     ] {
@@ -287,6 +287,7 @@ pub fn wizard(mut snapshot: Snapshot, providers: &[ProviderDiscovery]) -> Result
         println!("Scripted preview: rproxy alias set genius --primary meridian/opus --dry-run");
         return Ok(());
     }
+    snapshot.check_writable()?;
     let before = snapshot.settings.clone();
     loop {
         println!("Staged routes:");
@@ -314,12 +315,7 @@ pub fn wizard(mut snapshot: Snapshot, providers: &[ProviderDiscovery]) -> Result
         loop {
             println!("{} proposals:", row.id);
             for (name, model) in &row.suggestions {
-                if snapshot
-                    .settings
-                    .aliases
-                    .get(*name)
-                    .is_none_or(|a| a.primary.is_none())
-                {
+                if unmapped(&snapshot.settings, name) {
                     println!("  {name} → {}/{model}", row.id);
                 }
             }
@@ -333,54 +329,48 @@ pub fn wizard(mut snapshot: Snapshot, providers: &[ProviderDiscovery]) -> Result
                 "s" | "skip" | "back" => break,
                 "a" | "accept" => {
                     for (name, model) in &row.suggestions {
-                        if snapshot
-                            .settings
-                            .aliases
-                            .get(*name)
-                            .is_none_or(|a| a.primary.is_none())
-                        {
-                            snapshot.settings.set_alias(
-                                name,
-                                TargetEdit::Set(Target {
-                                    provider: row.id,
-                                    model: model.clone(),
-                                }),
-                                TargetEdit::Keep,
-                            )?;
+                        if unmapped(&snapshot.settings, name) {
+                            let target = Target {
+                                provider: row.id,
+                                model: model.clone(),
+                            };
+                            snapshot
+                                .settings
+                                .edit_pair(name, [Some(Some(target)), None])?;
                         }
                     }
                 }
                 "e" | "edit" | "n" | "new" => {
                     let name = prompt("Alias name:")?;
                     if action == "e" || action == "edit" {
-                        if !snapshot.settings.aliases.contains_key(&name) {
+                        if !snapshot.settings.routes.contains_key(&name) {
                             println!("Unknown alias.");
                             continue;
                         }
-                    } else if snapshot.settings.aliases.contains_key(&name) {
+                    } else if snapshot.settings.routes.contains_key(&name) {
                         println!("Alias already exists.");
                         continue;
                     }
                     let edit = prompt("Primary: [s]et, [k]eep, [c]lear:")?;
                     let primary = match edit.as_str() {
-                        "s" | "set" => TargetEdit::Set(select_target(providers, row.id)?),
-                        "c" | "clear" => TargetEdit::Clear,
-                        "" | "k" | "keep" => TargetEdit::Keep,
+                        "s" | "set" => Some(Some(select_target(providers, row.id)?)),
+                        "c" | "clear" => Some(None),
+                        "" | "k" | "keep" => None,
                         _ => {
                             println!("Unknown action.");
                             continue;
                         }
                     };
                     let fallback = match prompt("Fallback: [s]et, [k]eep, [c]lear:")?.as_str() {
-                        "s" | "set" => TargetEdit::Set(select_target(providers, row.id)?),
-                        "c" | "clear" => TargetEdit::Clear,
-                        "" | "k" | "keep" => TargetEdit::Keep,
+                        "s" | "set" => Some(Some(select_target(providers, row.id)?)),
+                        "c" | "clear" => Some(None),
+                        "" | "k" | "keep" => None,
                         _ => {
                             println!("Unknown action.");
                             continue;
                         }
                     };
-                    if let Err(e) = snapshot.settings.set_alias(&name, primary, fallback) {
+                    if let Err(e) = snapshot.settings.edit_pair(&name, [primary, fallback]) {
                         println!("{e}");
                     }
                 }
@@ -404,22 +394,20 @@ pub fn wizard(mut snapshot: Snapshot, providers: &[ProviderDiscovery]) -> Result
     }
     Ok(())
 }
+fn unmapped(settings: &settings::Settings, name: &str) -> bool {
+    settings
+        .routes
+        .get(name)
+        .is_none_or(|route| route.targets.is_empty())
+}
 fn preview(settings: &settings::Settings) {
-    for (name, alias) in &settings.aliases {
+    for (name, route) in &settings.routes {
+        let [primary, fallback] = crate::alias_cli::columns(route);
         println!(
-            "{}: primary={} fallback={} transport={}",
-            name,
-            alias
-                .primary
-                .as_ref()
-                .map(ToString::to_string)
-                .unwrap_or_else(|| "unmapped".into()),
-            alias
-                .fallback
-                .as_ref()
-                .map(ToString::to_string)
-                .unwrap_or_else(|| "none".into()),
-            alias.transport().unwrap_or("none")
+            "{name}: primary={} fallback={} transport={}",
+            primary.as_deref().unwrap_or("unmapped"),
+            fallback.as_deref().unwrap_or("none"),
+            crate::alias_cli::transport(settings, name).unwrap_or("none")
         );
     }
 }
@@ -444,8 +432,8 @@ mod tests {
     fn matches_families_and_orders_versions_and_dates() {
         let bare = ["fable", "opus", "sonnet", "haiku"];
         let expected = suggest(&bare);
-        assert_eq!(expected["ultra"], "fable");
-        assert_eq!(expected["genius"], "opus");
+        assert_eq!(expected["genius"], "fable");
+        assert_eq!(expected["smart"], "opus");
         assert_eq!(expected["responsive"], "sonnet");
         assert_eq!(expected["efficient"], "haiku");
         assert_eq!(suggest(&["haiku", "sonnet", "opus", "fable"]), expected);
@@ -465,11 +453,11 @@ mod tests {
             "claude-opus-4-10-20260101",
             "claude-4-10-opus-20260202",
         ];
-        assert_eq!(suggest(&ids)["genius"], "claude-4-10-opus-20260202");
+        assert_eq!(suggest(&ids)["smart"], "claude-4-10-opus-20260202");
         assert_eq!(suggest(&[ids[2], ids[1], ids[0]]), suggest(&ids));
-        assert_eq!(suggest(&["claude-opus-4-10", "opus"])["genius"], "opus");
+        assert_eq!(suggest(&["claude-opus-4-10", "opus"])["smart"], "opus");
         assert_eq!(
-            suggest(&["claude-opus-4-10", "claude-4-10-opus"])["genius"],
+            suggest(&["claude-opus-4-10", "claude-4-10-opus"])["smart"],
             "claude-4-10-opus"
         );
     }

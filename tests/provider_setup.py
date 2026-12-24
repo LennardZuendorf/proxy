@@ -66,7 +66,7 @@ if '--network' in sys.argv:
             assert '\x1b' not in result.stdout
             assert '\\u{1b}' in result.stdout
             Fixture.payload = b'{"object":"list","data":[{"id":"opus"},{"id":"sonnet"}]}'
-            def terminal(inputs):
+            def terminal(inputs, code=0):
                 master, slave = pty.openpty()
                 proc = subprocess.Popen([binary, 'provider', 'connect'], stdin=slave, stdout=slave, stderr=slave, env=env)
                 os.close(slave)
@@ -89,7 +89,7 @@ if '--network' in sys.argv:
                         proc.wait(timeout=max(.1, deadline - time.monotonic()))
                     except subprocess.TimeoutExpired:
                         raise AssertionError('terminal timed out: ' + output.decode(errors='replace'))
-                    assert proc.returncode == 0, output.decode(errors='replace')
+                    assert proc.returncode == code, output.decode(errors='replace')
                     return output.decode(errors='replace')
                 finally:
                     if proc.poll() is None:
@@ -102,14 +102,18 @@ if '--network' in sys.argv:
             output = terminal('meridian\na\ns\nf\ny\n')
             assert 'transport=anthropic-messages' in output
             saved = json.loads(path.read_text())
-            assert saved['aliases']['genius']['primary'] == {'provider': 'meridian', 'model': 'opus'}
-            terminal('meridian\ne\ngenius\nk\ns\nchatgpt/gpt-fixture\ns\nchatgpt\nn\ncustom\ns\nmanual-model\nk\ns\nf\ny\n')
+            assert saved['version'] == 1
+            assert saved['connections'] == {'meridian': {'provider': 'meridian'}}
+            assert saved['routes'] == {'genius': {'targets': []}, 'efficient': {'targets': []},
+                                       'smart': {'targets': [{'connection': 'meridian', 'model': 'opus'}]},
+                                       'responsive': {'targets': [{'connection': 'meridian', 'model': 'sonnet'}]}}
+            terminal('meridian\ne\nsmart\nk\ns\nchatgpt/gpt-fixture\ns\nchatgpt\nn\ncustom\ns\nmanual-model\nk\ns\nf\ny\n')
             saved = json.loads(path.read_text())
-            assert saved['aliases']['genius']['primary']['model'] == 'opus'
-            assert saved['aliases']['genius']['fallback'] == {'provider': 'chatgpt', 'model': 'gpt-fixture'}
-            assert saved['aliases']['custom']['primary'] == {'provider': 'chatgpt', 'model': 'manual-model'}
+            assert saved['routes']['smart']['targets'] == [{'connection': 'meridian', 'model': 'opus'},
+                                                           {'connection': 'chatgpt', 'model': 'gpt-fixture'}]
+            assert saved['routes']['custom']['targets'] == [{'connection': 'chatgpt', 'model': 'manual-model'}]
             original = path.read_bytes()
-            output = terminal('meridian\ne\ngenius\nk\nc\ns\nf\nn\n')
+            output = terminal('meridian\ne\nsmart\nk\nc\ns\nf\nn\n')
             assert 'Save these routes?' in output
             assert path.read_bytes() == original
             # Race the final confirmation: another writer wins after the snapshot.
@@ -117,7 +121,7 @@ if '--network' in sys.argv:
             proc = subprocess.Popen([binary, 'provider', 'connect', 'meridian'], stdin=slave, stdout=slave, stderr=slave, env=env)
             os.close(slave)
             try:
-                os.write(master, b'meridian\ne\ngenius\nk\nc\ns\nf\n')
+                os.write(master, b'meridian\ne\nsmart\nk\nc\ns\nf\n')
                 output = b''
                 deadline = time.monotonic() + 10
                 while b'Save these routes?' not in output and time.monotonic() < deadline:
@@ -130,12 +134,17 @@ if '--network' in sys.argv:
                             break
                         output += chunk
                 assert b'Save these routes?' in output, output
-                winning = b'{"aliases":{}}\n'
+                winning = b'{"version":1,"routes":{}}\n'
                 path.write_bytes(winning)
                 os.write(master, b'y\n')
                 proc.wait(timeout=5)
                 assert proc.returncode != 0
                 assert path.read_bytes() == winning
+                # A 0.3.0 file is not offered for editing.
+                legacy = b'{"aliases":{}}\n'
+                path.write_bytes(legacy)
+                assert 'rproxy settings migrate' in terminal('meridian\na\ns\nf\ny\n', code=1)
+                assert path.read_bytes() == legacy
             finally:
                 if proc.poll() is None:
                     proc.kill()

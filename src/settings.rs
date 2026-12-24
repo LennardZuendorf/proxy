@@ -1,5 +1,7 @@
+use crate::settings_v0;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -51,47 +53,13 @@ impl fmt::Display for Target {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Alias {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub primary: Option<Target>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fallback: Option<Target>,
-}
-
-impl Alias {
-    pub fn messages(&self) -> bool {
-        self.primary
-            .as_ref()
-            .is_some_and(|p| p.provider == Provider::Meridian)
-            && self
-                .fallback
-                .as_ref()
-                .is_none_or(|f| f.provider == Provider::Meridian)
-    }
-    pub fn transport(&self) -> Option<&'static str> {
-        self.primary.as_ref().map(|_| {
-            if self.messages() {
-                "anthropic-messages"
-            } else {
-                "openai-responses"
-            }
-        })
-    }
-}
-
-pub const DEFAULT_ALIASES: [(&str, &str); 4] = [
-    ("ultra", "Ultra"),
+/// The four tiers, strongest first. Only these may have no targets.
+pub const TIERS: [(&str, &str); 4] = [
     ("genius", "Genius"),
+    ("smart", "Smart"),
     ("responsive", "Responsive"),
     ("efficient", "Efficient"),
 ];
-pub enum TargetEdit {
-    Keep,
-    Set(Target),
-    Clear,
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -112,9 +80,23 @@ pub enum ConnectionProvider {
     #[serde(rename = "ollama-cloud")]
     Ollama,
     OpencodeGo,
+    Openrouter,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+impl From<Provider> for ConnectionProvider {
+    fn from(provider: Provider) -> Self {
+        match provider {
+            Provider::Meridian => Self::Meridian,
+            Provider::Chatgpt => Self::Chatgpt,
+        }
+    }
+}
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Connection {
     pub provider: ConnectionProvider,
@@ -122,29 +104,90 @@ pub struct Connection {
     pub key_env: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_group: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub allow_paid: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub included_only_confirmed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// A soft cap on what an OpenRouter connection may spend in a month.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monthly_budget_usd: Option<f64>,
 }
 impl Connection {
+    pub fn new(provider: ConnectionProvider) -> Self {
+        Self {
+            provider,
+            key_env: None,
+            quota_group: None,
+            allow_paid: false,
+            included_only_confirmed: false,
+            profile: None,
+            monthly_budget_usd: None,
+        }
+    }
     pub fn key_env(&self) -> Option<&str> {
         self.key_env.as_deref().or(match self.provider {
             ConnectionProvider::Ollama => Some("OLLAMA_API_KEY"),
             ConnectionProvider::OpencodeGo => Some("OPENCODE_API_KEY"),
-            _ => None,
+            ConnectionProvider::Openrouter => Some("OPENROUTER_API_KEY"),
+            ConnectionProvider::Meridian | ConnectionProvider::Chatgpt => None,
         })
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+
+/// The connection that stands for a bare provider name. It has no options of its
+/// own, so a connection the user configured is never picked up by accident.
+pub(crate) fn plain_connection(
+    connections: &mut BTreeMap<String, Connection>,
+    provider: Provider,
+) -> String {
+    let plain = Connection::new(provider.into());
+    let mut name = provider.to_string();
+    let mut number = 1;
+    while connections.get(&name).is_some_and(|c| *c != plain) {
+        number += 1;
+        name = format!("{provider}-{number}");
+    }
+    connections.entry(name.clone()).or_insert(plain);
+    name
+}
+
+fn one() -> u32 {
+    1
+}
+fn is_one(weight: &u32) -> bool {
+    *weight == 1
+}
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct NamedTarget {
+pub struct RouteTarget {
     pub connection: String,
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// Share of the turns in `spread` mode.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub weight: u32,
+    /// Percentage that replaces the route's reserve for this target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserve: Option<f64>,
+}
+impl RouteTarget {
+    pub fn new(connection: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            connection: connection.into(),
+            model: model.into(),
+            effort: None,
+            weight: 1,
+            reserve: None,
+        }
+    }
+}
+impl fmt::Display for RouteTarget {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "{}/{}", self.connection, self.model)
+    }
 }
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -173,59 +216,60 @@ impl Default for PolicyValues {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RouteConfig {
-    pub preferred: Vec<NamedTarget>,
+    /// In the user's order. Empty means unmapped.
+    pub targets: Vec<RouteTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub saving: Option<Vec<NamedTarget>>,
+    pub saving: Option<Vec<RouteTarget>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<RouteMode>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub policy: PolicyValues,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub allow_paid: bool,
 }
 impl RouteConfig {
-    pub fn targets(&self, mode: RouteMode) -> &[NamedTarget] {
+    pub fn for_mode(&self, mode: RouteMode) -> &[RouteTarget] {
         if mode == RouteMode::Saving {
-            self.saving.as_deref().unwrap_or(&self.preferred)
+            self.saving.as_deref().unwrap_or(&self.targets)
         } else {
-            &self.preferred
+            &self.targets
         }
+    }
+    pub fn all_targets(&self) -> impl Iterator<Item = &RouteTarget> {
+        self.targets.iter().chain(self.saving.iter().flatten())
     }
 }
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
-    #[serde(default = "default_aliases")]
-    pub aliases: BTreeMap<String, Alias>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub connections: BTreeMap<String, Connection>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub routes: BTreeMap<String, RouteConfig>,
+    pub version: u32,
     #[serde(default)]
     pub mode: RouteMode,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub connections: BTreeMap<String, Connection>,
+    #[serde(default = "unmapped_tiers")]
+    pub routes: BTreeMap<String, RouteConfig>,
+    /// Set only by `settings_v0::to_engine`: the routes that were aliases in the
+    /// 0.3.0 file. While it is set, the 0.3.0 rules for protocols, session
+    /// headers and labels stay in force.
+    #[serde(skip)]
+    pub(crate) v0_aliases: Option<BTreeSet<String>>,
 }
-fn default_aliases() -> BTreeMap<String, Alias> {
-    Settings::default().aliases
+fn unmapped_tiers() -> BTreeMap<String, RouteConfig> {
+    TIERS
+        .iter()
+        .map(|(name, _)| ((*name).into(), RouteConfig::default()))
+        .collect()
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            aliases: DEFAULT_ALIASES
-                .iter()
-                .map(|(name, _)| {
-                    (
-                        (*name).into(),
-                        Alias {
-                            primary: None,
-                            fallback: None,
-                        },
-                    )
-                })
-                .collect(),
-            connections: BTreeMap::new(),
-            routes: BTreeMap::new(),
+            version: 1,
             mode: RouteMode::Default,
+            connections: BTreeMap::new(),
+            routes: unmapped_tiers(),
+            v0_aliases: None,
         }
     }
 }
@@ -239,184 +283,384 @@ pub fn path() -> io::Result<PathBuf> {
     Ok(dir.join("rproxy/settings.json"))
 }
 
-fn invalid(message: impl Into<String>) -> io::Error {
+pub(crate) fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
-impl Settings {
-    pub fn set_alias(
-        &mut self,
-        name: &str,
-        primary: TargetEdit,
-        fallback: TargetEdit,
-    ) -> io::Result<()> {
-        let mut candidate = self.clone();
-        let alias = candidate.aliases.entry(name.into()).or_insert(Alias {
-            primary: None,
-            fallback: None,
-        });
-        fn apply(slot: &mut Option<Target>, edit: TargetEdit) {
-            match edit {
-                TargetEdit::Keep => (),
-                TargetEdit::Set(target) => *slot = Some(target),
-                TargetEdit::Clear => *slot = None,
-            }
+/// Letters, digits, dot, hyphen and underscore: safe in URLs, headers and configs.
+pub(crate) fn safe_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+}
+pub(crate) fn valid_key_env(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()))
+}
+pub(crate) fn valid_model(model: &str) -> bool {
+    !model.is_empty() && model.len() <= 256 && model.bytes().all(|b| b.is_ascii_graphic())
+}
+fn percentage(value: f64) -> bool {
+    (0.0..=100.0).contains(&value)
+}
+
+/// ChatGPT models speak only the Responses API, whichever connection serves them.
+pub fn responses_only(connection: &Connection, model: &str) -> bool {
+    match connection.provider {
+        ConnectionProvider::Chatgpt => true,
+        ConnectionProvider::Meridian => {
+            ["gpt-", "chatgpt-", "codex"]
+                .iter()
+                .any(|prefix| model.starts_with(prefix))
+                || model
+                    .strip_prefix('o')
+                    .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
         }
-        apply(&mut alias.primary, primary);
-        apply(&mut alias.fallback, fallback);
+        ConnectionProvider::Ollama
+        | ConnectionProvider::OpencodeGo
+        | ConnectionProvider::Openrouter => false,
+    }
+}
+
+impl Settings {
+    /// The route a model name stands for. `ultra` is a hidden name for `genius`.
+    pub fn resolve(&self, name: &str) -> Option<(&str, &RouteConfig)> {
+        let find = |name: &str| {
+            self.routes
+                .get_key_value(name)
+                .map(|(name, route)| (name.as_str(), route))
+        };
+        find(name).or_else(|| {
+            (name == "ultra" && self.v0_aliases.is_none())
+                .then(|| find("genius"))
+                .flatten()
+        })
+    }
+    /// The names clients may select.
+    pub fn mapped(&self) -> impl Iterator<Item = &str> {
+        self.routes
+            .iter()
+            .filter(|(_, route)| !route.targets.is_empty())
+            .map(|(name, _)| name.as_str())
+    }
+    /// Whether the name is an alias from a 0.3.0 file.
+    pub fn is_v0_alias(&self, name: &str) -> bool {
+        self.v0_aliases
+            .as_ref()
+            .is_some_and(|names| names.contains(name))
+    }
+    /// Whether every target of the route speaks Messages.
+    pub fn speaks_messages(&self, name: &str) -> bool {
+        let Some((_, route)) = self.resolve(name) else {
+            return false;
+        };
+        let mut targets = route.all_targets().filter_map(|target| {
+            let connection = self.connections.get(&target.connection)?;
+            Some((connection, target.model.as_str()))
+        });
+        if self.v0_aliases.is_some() {
+            // In 0.3.0 mixed providers always meant Responses.
+            let mut providers = targets.map(|(connection, _)| connection.provider);
+            return providers.next().is_some_and(|first| {
+                first != ConnectionProvider::Chatgpt && providers.all(|p| p == first)
+            });
+        }
+        !route.targets.is_empty() && targets.all(|(c, model)| !responses_only(c, model))
+    }
+    /// The PROVIDER/MODEL form of a target. A profile or an effort has none.
+    pub fn shorthand(&self, target: &RouteTarget) -> Option<Target> {
+        let connection = self.connections.get(&target.connection)?;
+        if connection.profile.is_some() || target.effort.is_some() {
+            return None;
+        }
+        let provider = match connection.provider {
+            ConnectionProvider::Meridian => Provider::Meridian,
+            ConnectionProvider::Chatgpt => Provider::Chatgpt,
+            _ => return None,
+        };
+        Some(Target {
+            provider,
+            model: target.model.clone(),
+        })
+    }
+    /// The first two targets of a route, for the commands that edit only those.
+    pub fn pair(&self, name: &str) -> io::Result<[Option<RouteTarget>; 2]> {
+        let targets = self
+            .routes
+            .get(name)
+            .map_or(&[][..], |route| route.targets.as_slice());
+        if targets.len() > 2 {
+            return Err(invalid(format!(
+                "routes.{name} has {} targets. This command edits routes with at most two. Edit the settings file instead.",
+                targets.len()
+            )));
+        }
+        Ok([targets.first().cloned(), targets.get(1).cloned()])
+    }
+    /// Replace the first two targets, given as PROVIDER/MODEL edits. `None` keeps
+    /// a target and `Some(None)` clears it. Nothing changes on an error.
+    pub fn edit_pair(&mut self, name: &str, edits: [Option<Option<Target>>; 2]) -> io::Result<()> {
+        let mut candidate = self.clone();
+        let mut pair = self.pair(name)?;
+        for (slot, edit) in pair.iter_mut().zip(edits) {
+            let Some(edit) = edit else { continue };
+            // Naming the current target again keeps its weight and reserve.
+            if edit.is_some() && slot.as_ref().and_then(|old| self.shorthand(old)) == edit {
+                continue;
+            }
+            *slot = edit.map(|target| {
+                let connection = plain_connection(&mut candidate.connections, target.provider);
+                RouteTarget::new(connection, target.model)
+            });
+        }
+        if pair[0].is_none() && pair[1].is_some() {
+            return Err(invalid(format!("{name}: fallback requires a primary")));
+        }
+        candidate.routes.entry(name.into()).or_default().targets =
+            pair.into_iter().flatten().collect();
         candidate.validate()?;
         *self = candidate;
         Ok(())
     }
-    pub fn add_missing_defaults(&mut self) -> Vec<(&'static str, bool)> {
-        DEFAULT_ALIASES
+    pub fn add_missing_tiers(&mut self) -> Vec<(&'static str, bool)> {
+        TIERS
             .into_iter()
             .map(|(name, _)| {
-                let added = if self.aliases.contains_key(name) {
-                    false
-                } else {
-                    self.aliases.insert(
-                        name.into(),
-                        Alias {
-                            primary: None,
-                            fallback: None,
-                        },
-                    );
-                    true
-                };
+                let added = !self.routes.contains_key(name);
+                self.routes.entry(name.into()).or_default();
                 (name, added)
             })
             .collect()
     }
-    pub fn effective_mode(&self, alias: &str, session: Option<RouteMode>) -> RouteMode {
+    pub fn effective_mode(&self, route: &str, session: Option<RouteMode>) -> RouteMode {
         session
-            .or_else(|| self.routes.get(alias).and_then(|r| r.mode))
+            .or_else(|| self.routes.get(route).and_then(|r| r.mode))
             .unwrap_or(self.mode)
     }
     #[allow(dead_code)] // Retained for provider capability validation.
     pub fn validate_capabilities(
         &self,
-        mut supported: impl FnMut(&Connection, &NamedTarget) -> bool,
+        mut supported: impl FnMut(&Connection, &RouteTarget) -> bool,
     ) -> io::Result<()> {
-        for (alias, route) in &self.routes {
-            for target in route.preferred.iter().chain(route.saving.iter().flatten()) {
+        for (name, route) in &self.routes {
+            for target in route.all_targets() {
                 let connection = self
                     .connections
                     .get(&target.connection)
-                    .ok_or_else(|| invalid(format!("{alias}: unknown connection")))?;
+                    .ok_or_else(|| invalid(format!("{name}: unknown connection")))?;
                 if !supported(connection, target) {
-                    return Err(invalid(format!("{alias}: unsupported target capability")));
+                    return Err(invalid(format!("{name}: unsupported target capability")));
                 }
             }
         }
         Ok(())
     }
+    /// Every error starts with the JSON path of the value to correct.
     pub fn validate(&self) -> io::Result<()> {
-        let safe = |s: &str| {
-            !s.is_empty()
-                && s.len() <= 128
-                && s.bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-        };
-        for (name, c) in &self.connections {
-            if !safe(name)
-                || c.profile.as_ref().is_some_and(|s| !safe(s))
-                || (c.profile.is_some() && c.provider != ConnectionProvider::Meridian)
-                || c.quota_group.as_ref().is_some_and(|s| !safe(s))
-                || c.key_env.as_ref().is_some_and(|s| {
-                    s.is_empty()
-                        || !s.bytes().enumerate().all(|(i, b)| {
-                            b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit())
-                        })
-                })
-            {
-                return Err(invalid("Invalid connection or environment variable name"));
-            }
-            if c.key_env.is_some()
-                && !matches!(
-                    c.provider,
-                    ConnectionProvider::Ollama | ConnectionProvider::OpencodeGo
-                )
-            {
-                return Err(invalid(
-                    "Credential environment is only supported for cloud connections",
-                ));
-            }
+        for (name, connection) in &self.connections {
+            check_name("connections", name)?;
+            connection.check().map_err(|(field, problem)| {
+                invalid(format!("connections.{name}.{field}: {problem}"))
+            })?;
         }
         for (name, route) in &self.routes {
-            if !safe(name)
-                || route.preferred.is_empty()
-                || route.saving.as_ref().is_some_and(Vec::is_empty)
-            {
-                return Err(invalid("Invalid route or empty target list"));
-            }
-            let p = &route.policy;
-            if [
-                Some(p.five_hour),
-                Some(p.weekly),
-                Some(p.monthly),
-                Some(p.budget),
-                Some(p.intelligent_reserve),
-                Some(p.saving_reserve),
-                p.other,
-            ]
-            .into_iter()
-            .flatten()
-            .any(|v| !v.is_finite() || !(0.0..=100.0).contains(&v))
-            {
-                return Err(invalid("Invalid quota allowance or reserve"));
-            }
-            for list in std::iter::once(&route.preferred).chain(route.saving.iter()) {
-                let mut seen = std::collections::HashSet::new();
-                for t in list {
-                    if !self.connections.contains_key(&t.connection)
-                        || t.model.is_empty()
-                        || t.model.len() > 256
-                        || !t.model.bytes().all(|b| b.is_ascii_graphic())
-                        || t.effort.as_ref().is_some_and(|e| {
-                            e.is_empty() || !e.bytes().all(|b| b.is_ascii_graphic())
-                        })
-                        || !seen.insert((&t.connection, &t.model, &t.effort))
-                    {
-                        return Err(invalid(format!("{name}: invalid or duplicate target")));
-                    }
-                }
-            }
-        }
-        for (name, alias) in &self.aliases {
-            if name.is_empty()
-                || name.len() > 128
-                || !name
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-            {
+            check_name("routes", name)?;
+            let path = format!("routes.{name}");
+            if route.targets.is_empty() && !TIERS.iter().any(|(tier, _)| tier == name) {
                 return Err(invalid(format!(
-                    "Invalid alias {name:?}; use letters, digits, dot, hyphen or underscore"
+                    "{path}.targets: a custom route needs at least one target"
                 )));
             }
-            if alias.primary.is_none() && alias.fallback.is_some() {
-                return Err(invalid(format!("{name}: fallback requires a primary")));
+            if let Some(saving) = &route.saving
+                && (saving.is_empty() || route.targets.is_empty())
+            {
+                return Err(invalid(format!(
+                    "{path}.saving: needs at least one target here and in targets"
+                )));
             }
-            for target in alias.primary.iter().chain(alias.fallback.iter()) {
-                if target.model.is_empty()
-                    || target.model.len() > 256
-                    || !target.model.bytes().all(|b| b.is_ascii_graphic())
-                    || (target.model == "auto" && target.provider != Provider::Meridian)
-                {
+            let p = &route.policy;
+            for (field, value) in [
+                ("five_hour", Some(p.five_hour)),
+                ("weekly", Some(p.weekly)),
+                ("monthly", Some(p.monthly)),
+                ("budget", Some(p.budget)),
+                ("intelligent_reserve", Some(p.intelligent_reserve)),
+                ("saving_reserve", Some(p.saving_reserve)),
+                ("other", p.other),
+            ] {
+                if value.is_some_and(|v| !percentage(v)) {
                     return Err(invalid(format!(
-                        "Invalid model for {name} ({})",
-                        target.provider
+                        "{path}.policy.{field}: must be from 0 to 100"
                     )));
                 }
             }
-            if alias.primary.is_some() && alias.fallback == alias.primary {
-                return Err(invalid(format!(
-                    "{name}: primary and fallback are identical"
-                )));
+            self.check_targets(&format!("{path}.targets"), &route.targets)?;
+            if let Some(saving) = &route.saving {
+                self.check_targets(&format!("{path}.saving"), saving)?;
             }
         }
         Ok(())
     }
+    fn check_targets(&self, path: &str, targets: &[RouteTarget]) -> io::Result<()> {
+        for (i, target) in targets.iter().enumerate() {
+            let fail = |field: &str, problem: String| {
+                Err(invalid(format!("{path}[{i}]{field}: {problem}")))
+            };
+            let Some(connection) = self.connections.get(&target.connection) else {
+                return fail(
+                    ".connection",
+                    format!("unknown connection {:?}", target.connection),
+                );
+            };
+            if !valid_model(&target.model) {
+                return fail(".model", "expected a model ID without spaces".into());
+            }
+            if target.model == "auto" && connection.provider == ConnectionProvider::Chatgpt {
+                return fail(".model", "auto works only on meridian".into());
+            }
+            if target
+                .effort
+                .as_ref()
+                .is_some_and(|e| e.is_empty() || !e.bytes().all(|b| b.is_ascii_graphic()))
+            {
+                return fail(".effort", "expected a word such as high".into());
+            }
+            if !(1..=100).contains(&target.weight) {
+                return fail(".weight", "must be from 1 to 100".into());
+            }
+            if target.reserve.is_some_and(|r| !percentage(r)) {
+                return fail(".reserve", "must be from 0 to 100".into());
+            }
+            if let Some(first) = targets[..i].iter().position(|other| {
+                (&other.connection, &other.model, &other.effort)
+                    == (&target.connection, &target.model, &target.effort)
+            }) {
+                let list = path.rsplit('.').next().unwrap_or(path);
+                return fail("", format!("duplicate of {list}[{first}]"));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn check_name(path: &str, name: &str) -> io::Result<()> {
+    if safe_name(name) {
+        return Ok(());
+    }
+    Err(invalid(format!(
+        "{path}: invalid name {name:?}; use letters, digits, dot, hyphen or underscore"
+    )))
+}
+
+impl Connection {
+    /// The first invalid field and what is wrong with it.
+    fn check(&self) -> Result<(), (&'static str, &'static str)> {
+        use ConnectionProvider::{Chatgpt, Meridian, Openrouter};
+        if let Some(name) = &self.key_env {
+            if matches!(self.provider, Meridian | Chatgpt) {
+                return Err(("key_env", "only cloud connections read a key"));
+            }
+            if !valid_key_env(name) {
+                return Err(("key_env", "expected an environment variable name"));
+            }
+        }
+        if let Some(profile) = &self.profile {
+            if self.provider != Meridian {
+                return Err(("profile", "only meridian connections have a profile"));
+            }
+            if !safe_name(profile) {
+                return Err(("profile", "expected a profile name"));
+            }
+        }
+        if self.quota_group.as_ref().is_some_and(|g| !safe_name(g)) {
+            return Err(("quota_group", "expected a group name"));
+        }
+        if let Some(budget) = self.monthly_budget_usd {
+            if self.provider != Openrouter {
+                return Err((
+                    "monthly_budget_usd",
+                    "only openrouter connections have a budget",
+                ));
+            }
+            if !budget.is_finite() || budget <= 0.0 {
+                return Err(("monthly_budget_usd", "must be greater than 0"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Settings from a file, and the 0.3.0 file they came from if it is one.
+fn parse(data: &[u8]) -> io::Result<(Settings, Option<settings_v0::Settings>)> {
+    #[derive(Deserialize)]
+    struct Probe {
+        version: Option<Value>,
+    }
+    let probe: Probe = serde_json::from_slice(data)?;
+    let Some(version) = probe.version else {
+        let old = settings_v0::parse(data)?;
+        return Ok((settings_v0::to_engine(&old), Some(old)));
+    };
+    match version.as_u64() {
+        Some(1) => {}
+        Some(newer) if newer > 1 => {
+            return Err(invalid(format!(
+                "Settings version {newer} was written by a newer rproxy. Upgrade rproxy to read it."
+            )));
+        }
+        _ => return Err(invalid("version: expected 1")),
+    }
+    let settings: Settings = serde_json::from_slice(data).map_err(|error| {
+        serde_json::from_slice(data)
+            .ok()
+            .and_then(|value| misplaced(&value))
+            .map_or_else(|| error.into(), invalid)
+    })?;
+    settings.validate()?;
+    Ok((settings, None))
+}
+
+/// The path and problem of the innermost entry that does not have the right
+/// shape. Serde itself reports only a line and column.
+fn misplaced(file: &Value) -> Option<String> {
+    fn check<T: serde::de::DeserializeOwned>(path: &str, value: &Value) -> Option<String> {
+        T::deserialize(value)
+            .err()
+            .map(|error| format!("{path}: {error}"))
+    }
+    let entries = |key: &str| {
+        file.get(key)
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+    };
+    for (name, connection) in entries("connections") {
+        let path = format!("connections.{}", name.escape_default());
+        if let Some(problem) = check::<Connection>(&path, connection) {
+            return Some(problem);
+        }
+    }
+    for (name, route) in entries("routes") {
+        let path = format!("routes.{}", name.escape_default());
+        for list in ["targets", "saving"] {
+            let targets = route.get(list).and_then(Value::as_array);
+            for (i, target) in targets.into_iter().flatten().enumerate() {
+                if let Some(problem) = check::<RouteTarget>(&format!("{path}.{list}[{i}]"), target)
+                {
+                    return Some(problem);
+                }
+            }
+        }
+        if let Some(problem) = check::<RouteConfig>(&path, route) {
+            return Some(problem);
+        }
+    }
+    None
 }
 
 fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
@@ -459,6 +703,8 @@ pub fn replace_if_unchanged(path: &Path, expected: Option<&[u8]>, bytes: &[u8]) 
 
 pub struct Snapshot {
     pub settings: Settings,
+    /// The file as read, if it is in the 0.3.0 format.
+    pub legacy: Option<settings_v0::Settings>,
     bytes: Option<Vec<u8>>,
     path: PathBuf,
 }
@@ -466,20 +712,31 @@ pub struct Snapshot {
 impl Snapshot {
     pub fn read(path: PathBuf) -> io::Result<Self> {
         let bytes = read_optional(&path)?;
-        let settings: Settings = match &bytes {
-            Some(data) => serde_json::from_slice(data)
-                .map_err(|e| invalid(format!("{}: {e}", path.display())))?,
-            None => Settings::default(),
+        let (settings, legacy) = match &bytes {
+            Some(data) => parse(data).map_err(|e| invalid(format!("{}: {e}", path.display())))?,
+            None => (Settings::default(), None),
         };
-        settings.validate()?;
         Ok(Self {
             path,
             settings,
+            legacy,
             bytes,
         })
     }
 
+    /// Fails for a 0.3.0 file, which only the migration may replace.
+    pub fn check_writable(&self) -> io::Result<()> {
+        if self.legacy.is_none() {
+            return Ok(());
+        }
+        Err(invalid(format!(
+            "{} is in the 0.3.0 format. Run rproxy settings migrate, then try again.",
+            self.path.display()
+        )))
+    }
+
     pub fn save(&self) -> io::Result<()> {
+        self.check_writable()?;
         self.settings.validate()?;
         let mut bytes = serde_json::to_vec_pretty(&self.settings)?;
         bytes.push(b'\n');
@@ -494,94 +751,281 @@ pub fn load() -> io::Result<Settings> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    fn read(value: Value) -> io::Result<Settings> {
+        Ok(parse(&serde_json::to_vec(&value).unwrap())?.0)
+    }
+    fn target(provider: Provider, model: &str) -> Option<Target> {
+        Some(Target {
+            provider,
+            model: model.into(),
+        })
+    }
+
     #[test]
-    fn fresh_settings_have_four_unmapped_aliases() {
+    fn fresh_settings_have_four_unmapped_tiers() {
         let value = serde_json::to_value(Settings::default()).unwrap();
-        let aliases = value["aliases"].as_object().unwrap();
-        assert_eq!(aliases.len(), 4);
-        for name in ["ultra", "genius", "responsive", "efficient"] {
-            assert!(aliases[name].get("primary").is_none_or(|v| v.is_null()));
-            assert!(aliases[name].get("fallback").is_none_or(|v| v.is_null()));
+        assert_eq!(value["version"], 1);
+        let routes = value["routes"].as_object().unwrap();
+        assert_eq!(routes.len(), 4);
+        for name in ["genius", "smart", "responsive", "efficient"] {
+            assert_eq!(routes[name], json!({"targets": []}));
+        }
+        assert_eq!(Settings::default().mapped().count(), 0);
+        assert_eq!(read(value).unwrap(), Settings::default());
+        assert_eq!(read(json!({"version": 1})).unwrap(), Settings::default());
+        assert!(
+            read(json!({"version": 1, "routes": {}}))
+                .unwrap()
+                .routes
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn newer_version_is_explained() {
+        // Fields this version does not know must not hide the reason.
+        for file in [json!({"version": 2}), json!({"version": 2, "future": true})] {
+            assert_eq!(
+                read(file).unwrap_err().to_string(),
+                "Settings version 2 was written by a newer rproxy. Upgrade rproxy to read it."
+            );
+        }
+        for version in [json!(0), json!("1"), json!(1.5)] {
+            let error = read(json!({"version": version})).unwrap_err().to_string();
+            assert_eq!(error, "version: expected 1");
         }
     }
+
     #[test]
-    fn edits_validate_atomically_and_preserve_legacy_routes() {
-        let mut settings: Settings = serde_json::from_str(r#"{"aliases":{"genius":{"primary":{"provider":"meridian","model":"auto"},"fallback":{"provider":"chatgpt","model":"gpt"}}}}"#).unwrap();
-        settings.validate().unwrap();
-        let legacy = settings.clone();
-        assert_eq!(
-            serde_json::from_str::<Settings>(&serde_json::to_string(&settings).unwrap()).unwrap(),
-            legacy
-        );
-        assert_eq!(
-            settings.aliases["genius"].transport(),
-            Some("openai-responses")
-        );
-        let primary = settings.aliases["genius"].primary.clone();
-        settings
-            .set_alias("genius", TargetEdit::Keep, TargetEdit::Clear)
-            .unwrap();
-        assert_eq!(settings.aliases["genius"].primary, primary);
-        settings
-            .set_alias(
-                "genius",
-                TargetEdit::Keep,
-                TargetEdit::Set(Target {
-                    provider: Provider::Meridian,
-                    model: "other".into(),
-                }),
-            )
-            .unwrap();
-        assert_eq!(settings.aliases["genius"].primary, primary);
-        let before = settings.clone();
-        assert!(
-            settings
-                .set_alias("genius", TargetEdit::Clear, TargetEdit::Keep)
-                .is_err()
-        );
-        assert!(
-            settings
-                .set_alias("bad name", TargetEdit::Keep, TargetEdit::Keep)
-                .is_err()
-        );
-        assert!(
-            settings
-                .set_alias(
-                    "genius",
-                    TargetEdit::Keep,
-                    TargetEdit::Set(primary.clone().unwrap())
-                )
-                .is_err()
-        );
-        assert_eq!(settings, before);
-        let added = settings.add_missing_defaults();
-        assert!(added.contains(&("genius", false)));
-        assert_eq!(settings.aliases["genius"].primary, primary);
-        assert_eq!(settings.aliases["ultra"].transport(), None);
-        let empty: Settings = serde_json::from_str(r#"{"aliases":{}}"#).unwrap();
-        assert!(empty.aliases.is_empty());
-        let null: Settings = serde_json::from_str(r#"{"aliases":{"x":{"primary":null}}}"#).unwrap();
-        assert!(null.aliases["x"].primary.is_none());
+    fn errors_name_the_json_path() {
+        let opus = json!({"connection": "claude", "model": "opus"});
+        let genius = |targets: Value| {
+            json!({"version": 1, "connections": {"claude": {"provider": "meridian"}},
+                   "routes": {"genius": {"targets": targets}}})
+        };
+        let with = |extra: Value| {
+            let mut second = json!({"connection": "claude", "model": "sonnet"});
+            second
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            genius(json!([opus, second]))
+        };
+        let connection = |value: Value| json!({"version": 1, "connections": {"c": value}});
+        for (file, expected) in [
+            (
+                with(json!({"connection": "router"})),
+                r#"routes.genius.targets[1].connection: unknown connection "router""#,
+            ),
+            (
+                genius(json!([opus, opus])),
+                "routes.genius.targets[1]: duplicate of targets[0]",
+            ),
+            (
+                json!({"version": 1, "connections": {"claude": {"provider": "meridian"}},
+                       "routes": {"smart": {"targets": [opus], "saving": [opus, opus]}}}),
+                "routes.smart.saving[1]: duplicate of saving[0]",
+            ),
+            (
+                with(json!({"weight": 0})),
+                "routes.genius.targets[1].weight: must be from 1 to 100",
+            ),
+            (
+                with(json!({"weight": 101})),
+                "routes.genius.targets[1].weight: must be from 1 to 100",
+            ),
+            (
+                with(json!({"reserve": 101})),
+                "routes.genius.targets[1].reserve: must be from 0 to 100",
+            ),
+            (
+                with(json!({"model": ""})),
+                "routes.genius.targets[1].model: expected a model ID without spaces",
+            ),
+            (
+                connection(json!({"provider": "openrouter", "monthly_budget_usd": 0})),
+                "connections.c.monthly_budget_usd: must be greater than 0",
+            ),
+            (
+                connection(json!({"provider": "ollama-cloud", "monthly_budget_usd": 5})),
+                "connections.c.monthly_budget_usd: only openrouter connections have a budget",
+            ),
+            (
+                json!({"version": 1, "routes": {"custom": {"targets": []}}}),
+                "routes.custom.targets: a custom route needs at least one target",
+            ),
+            (
+                json!({"version": 1, "routes": {"smart": {"targets": [], "policy": {"weekly": 101}}}}),
+                "routes.smart.policy.weekly: must be from 0 to 100",
+            ),
+        ] {
+            assert_eq!(read(file).unwrap_err().to_string(), expected);
+        }
+        // Misspelled fields and wrong types name the entry they are in.
+        for (file, expected) in [
+            (
+                with(json!({"wieght": 2})),
+                "routes.genius.targets[1]: unknown field `wieght`",
+            ),
+            (
+                with(json!({"weight": "2"})),
+                "routes.genius.targets[1]: invalid type",
+            ),
+            (
+                connection(json!({"provider": "claude"})),
+                "connections.c: unknown variant `claude`",
+            ),
+            (
+                json!({"version": 1, "routes": {"smart": {"preferred": []}}}),
+                "routes.smart: unknown field `preferred`",
+            ),
+            (
+                json!({"version": 1, "aliases": {}}),
+                "unknown field `aliases`",
+            ),
+        ] {
+            let error = read(file).unwrap_err().to_string();
+            assert!(error.starts_with(expected), "{error}");
+        }
     }
+
+    #[test]
+    fn messages_support() {
+        let speaks = |targets: Value| {
+            read(json!({"version": 1, "connections": {
+                "claude": {"provider": "meridian"}, "gpt": {"provider": "chatgpt"},
+                "router": {"provider": "openrouter"}, "cloud": {"provider": "ollama-cloud"},
+                "go": {"provider": "opencode-go"},
+            }, "routes": {"genius": {"targets": targets}}}))
+            .unwrap()
+            .speaks_messages("genius")
+        };
+        let on = |connection: &str, model: &str| json!({"connection": connection, "model": model});
+        assert!(speaks(json!([
+            on("claude", "opus"),
+            on("router", "vendor/gpt-9")
+        ])));
+        assert!(speaks(json!([on("cloud", "gpt-oss"), on("go", "m")])));
+        assert!(!speaks(json!([])));
+        assert!(!speaks(json!([on("claude", "opus"), on("gpt", "m")])));
+        for model in [
+            "gpt-6",
+            "chatgpt-latest",
+            "codex",
+            "codex-mini",
+            "o3",
+            "o4-mini",
+        ] {
+            assert!(!speaks(json!([on("claude", model)])), "{model}");
+        }
+        for model in ["opus", "claude-opus-5", "auto"] {
+            assert!(speaks(json!([on("claude", model)])), "{model}");
+        }
+    }
+
+    #[test]
+    fn ultra_is_a_hidden_name_for_genius() {
+        let mut settings = Settings::default();
+        settings
+            .edit_pair("genius", [Some(target(Provider::Meridian, "opus")), None])
+            .unwrap();
+        assert_eq!(settings.resolve("ultra").unwrap().0, "genius");
+        assert!(settings.speaks_messages("ultra"));
+        assert_eq!(settings.mapped().collect::<Vec<_>>(), ["genius"]);
+        settings
+            .edit_pair("ultra", [Some(target(Provider::Chatgpt, "gpt")), None])
+            .unwrap();
+        assert_eq!(settings.resolve("ultra").unwrap().0, "ultra");
+        assert!(settings.resolve("other").is_none());
+    }
+
+    #[test]
+    fn pair_edits_are_atomic_and_keep_the_rest_of_the_route() {
+        let mut settings = read(json!({"version": 1,
+        "connections": {"meridian": {"provider": "meridian", "profile": "work"},
+                        "cloud": {"provider": "ollama-cloud"}},
+        "routes": {
+            "genius": {"mode": "spread", "targets": [
+                {"connection": "cloud", "model": "m", "weight": 3, "effort": "high"}]},
+            "three": {"targets": [
+                {"connection": "cloud", "model": "a"}, {"connection": "cloud", "model": "b"},
+                {"connection": "cloud", "model": "c"}]},
+        }}))
+        .unwrap();
+        let first = settings.routes["genius"].targets[0].clone();
+        settings
+            .edit_pair("genius", [None, Some(target(Provider::Meridian, "opus"))])
+            .unwrap();
+        let genius = &settings.routes["genius"];
+        assert_eq!(genius.mode, Some(RouteMode::Spread));
+        // A connection with a profile is a different account from plain meridian.
+        assert_eq!(
+            genius.targets,
+            [first.clone(), RouteTarget::new("meridian-2", "opus")]
+        );
+        settings.routes.get_mut("genius").unwrap().targets[1].weight = 5;
+        settings
+            .edit_pair("genius", [None, Some(target(Provider::Meridian, "opus"))])
+            .unwrap();
+        assert_eq!(settings.routes["genius"].targets[1].weight, 5);
+
+        let before = settings.clone();
+        for (name, edits) in [
+            ("genius", [Some(None), None]),
+            ("bad name", [Some(target(Provider::Meridian, "opus")), None]),
+            ("new", [None, Some(None)]),
+            ("new", [None, Some(target(Provider::Meridian, "opus"))]),
+            ("genius", [Some(target(Provider::Meridian, "opus")), None]),
+            ("genius", [Some(target(Provider::Chatgpt, "auto")), None]),
+        ] {
+            assert!(settings.edit_pair(name, edits).is_err(), "{name}");
+        }
+        let error = settings.edit_pair("three", [None, Some(None)]).unwrap_err();
+        assert!(error.to_string().contains("3 targets"), "{error}");
+        assert_eq!(settings, before);
+
+        settings.edit_pair("genius", [None, Some(None)]).unwrap();
+        assert_eq!(settings.routes["genius"].targets, [first]);
+        settings.edit_pair("genius", [Some(None), None]).unwrap();
+        assert!(settings.routes["genius"].targets.is_empty());
+        let added = settings.add_missing_tiers();
+        assert!(added.contains(&("genius", false)) && added.contains(&("smart", true)));
+    }
+
+    #[test]
+    fn legacy_files_load_but_are_never_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        for text in [
+            "{}",
+            r#"{"aliases":{"x":{"primary":null}}}"#,
+            r#"{"aliases":{"genius":{"primary":{"provider":"meridian","model":"opus"}}}}"#,
+        ] {
+            fs::write(&path, text).unwrap();
+            let snapshot = Snapshot::read(path.clone()).unwrap();
+            assert!(snapshot.legacy.is_some());
+            let error = snapshot.save().unwrap_err().to_string();
+            assert!(error.contains("rproxy settings migrate"), "{error}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
+    }
+
     #[test]
     fn concurrent_snapshots_preserve_winning_bytes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         let first = Snapshot::read(path.clone()).unwrap();
+        assert!(first.legacy.is_none());
         let mut second = Snapshot::read(path.clone()).unwrap();
-        second.settings.aliases.clear();
+        second.settings.routes.clear();
         first.save().unwrap();
         let bytes = fs::read(&path).unwrap();
         assert!(second.save().is_err());
         assert_eq!(fs::read(path).unwrap(), bytes);
     }
-    #[test]
-    fn empty_settings_are_readable() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.json");
-        fs::write(&path, "{}").unwrap();
-        assert_eq!(Snapshot::read(path).unwrap().settings.aliases.len(), 4);
-    }
+
     #[test]
     fn validates_routes_and_detects_concurrent_changes() {
         let dir = tempfile::tempdir().unwrap();
@@ -590,39 +1034,40 @@ mod tests {
         s.save().unwrap();
         assert!(s.save().is_err());
         let mut edit = Snapshot::read(path.clone()).unwrap();
-        let alias = edit.settings.aliases.get_mut("genius").unwrap();
-        alias.primary = Some(Target {
-            provider: Provider::Meridian,
-            model: "opus".into(),
-        });
-        alias.fallback = alias.primary.clone();
+        edit.settings
+            .routes
+            .insert("custom".into(), RouteConfig::default());
         assert!(edit.save().is_err());
         fs::write(&path, "broken").unwrap();
         assert!(Snapshot::read(path).is_err());
     }
+
     #[test]
     fn route_defaults_and_validation() {
-        let mut settings: Settings = serde_json::from_str(r#"{"aliases":{},"connections":{"cloud":{"provider":"ollama-cloud"}},"routes":{"new":{"preferred":[{"connection":"cloud","model":"m"}]}}}"#).unwrap();
-        assert!(settings.aliases.is_empty());
+        let mut settings = read(json!({"version": 1,
+            "connections": {"cloud": {"provider": "ollama-cloud"}, "router": {"provider": "openrouter"}},
+            "routes": {"new": {"targets": [{"connection": "cloud", "model": "m"}]}}}))
+        .unwrap();
         assert_eq!(
             settings.connections["cloud"].key_env(),
             Some("OLLAMA_API_KEY")
         );
-        assert!(!settings.connections["cloud"].allow_paid && !settings.routes["new"].allow_paid);
         assert_eq!(
-            settings.routes["new"].targets(RouteMode::Saving),
-            settings.routes["new"].preferred
+            settings.connections["router"].key_env(),
+            Some("OPENROUTER_API_KEY")
         );
+        let route = &settings.routes["new"];
+        assert!(!settings.connections["cloud"].allow_paid && !route.allow_paid);
+        assert_eq!(
+            (route.targets[0].weight, route.targets[0].reserve),
+            (1, None)
+        );
+        assert_eq!(route.for_mode(RouteMode::Saving), route.targets);
         assert_eq!(
             settings.effective_mode("new", Some(RouteMode::Pinned)),
             RouteMode::Pinned
         );
-        assert!(settings.validate().is_ok());
         settings.routes.get_mut("new").unwrap().policy.weekly = f64::NAN;
-        assert!(settings.validate().is_err());
-        settings.routes.get_mut("new").unwrap().policy.weekly = 5.0;
-        let route = settings.routes.get_mut("new").unwrap();
-        route.preferred.push(route.preferred[0].clone());
         assert!(settings.validate().is_err());
     }
 }
