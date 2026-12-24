@@ -200,8 +200,6 @@ Update its `baseUrl` if the listener changes. Copy [icon-512.png](assets/brand/i
 
 On macOS and Linux, `rproxy start` launches a background process. Use `rproxy status`, `rproxy stop`, and `rproxy restart` from any terminal. Running `rproxy` without arguments serves in the foreground. An externally started Meridian remains running when rproxy stops.
 
-**When GitHub Actions is unavailable.** `task verify -- --pr <n>` ([docs/verification.md](docs/verification.md)) runs the gate on the machine that invokes it and publishes `vm/lint`, `vm/tests`, `vm/gateway` and `vm/secret-scan` as commit statuses on a pull request's head SHA. A check that did not run (for example the client-gateway arm without its pinned harnesses) posts `pending`, never `success`.
-
 The checks, as CI runs them ([docs/verification.md](docs/verification.md)):
 
 ```sh

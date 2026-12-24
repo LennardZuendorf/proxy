@@ -38,4 +38,7 @@ pass `-- --base <ref>` for another base or `-- --all` for everything.
 
 None of this proves a live provider account. Every suite talks to loopback fixtures.
 
-`task verify` still publishes these results as `vm/*` commit statuses (`tests/verify.sh`).
+## When GitHub Actions is unavailable
+
+Run `task check -- --all` (old name: `task verify`) and report its output on the pull request.
+Nothing publishes commit statuses.

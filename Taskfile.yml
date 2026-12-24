@@ -34,5 +34,5 @@ tasks:
     cmds: ['./scripts/check.sh {{.CLI_ARGS}}']
 
   verify:
-    desc: "Run this repo's gate here and publish vm/* commit statuses on a commit: task verify [-- --pr <n>] [-- --sha <sha>] [-- --dry-run]"
-    cmds: ['./tests/verify.sh {{.CLI_ARGS}}']
+    desc: Alias for 'task check -- --all'
+    cmds: ['./scripts/check.sh --all {{.CLI_ARGS}}']
