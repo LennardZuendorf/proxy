@@ -251,13 +251,11 @@ pub async fn run() -> Result<()> {
     if let [action, rest @ ..] = args.as_slice()
         && action == "migrate"
     {
-        if let Err(error) = migrate::command(rest).await {
-            // Not returned to main, which prints with Debug: that would escape
-            // the command some of these errors tell the user to run.
-            let _ = writeln!(io::stderr(), "Error: {error}");
-            std::process::exit(1);
-        }
-        return Ok(());
+        return migrate::command(rest).await;
+    }
+    if args.first().is_some_and(|action| action == "validate") {
+        let args = std::iter::once("settings".into()).chain(args).collect();
+        return crate::config_cli::command(args).await;
     }
     let path = settings::path()?;
     let initial = Snapshot::read(path.clone())?;
@@ -278,7 +276,7 @@ pub async fn run() -> Result<()> {
                 println!("Saved {name}.");
                 Ok(())
             }
-            _ => Err("Usage: rproxy settings [list | test ALIAS | set ALIAS PROVIDER/MODEL [FALLBACK_PROVIDER/MODEL] | migrate [--dry-run] [--yes]]".into()),
+            _ => Err("Usage: rproxy settings [list | test ALIAS | set ALIAS PROVIDER/MODEL [FALLBACK_PROVIDER/MODEL] | validate [FILE] | migrate [--dry-run] [--yes]]".into()),
         };
     }
     loop {

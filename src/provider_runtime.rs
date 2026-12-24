@@ -271,6 +271,13 @@ pub enum NativeUsage {
     ProfileRequired { spends: bool },
 }
 
+const LOGIN: &str = "The ChatGPT login does not report usage.";
+const NOT_READ: &str = "Usage has not been read from Meridian yet.";
+const NO_PROFILE: &str = "Meridian reports no usage for this profile.";
+const WRONG_PROFILE: &str = "This profile does not serve the model.";
+pub const SEVERAL_PROFILES: &str =
+    "Meridian has several profiles. Set a profile on the connection.";
+
 /// The last Meridian read, which serves every connection.
 #[derive(Default)]
 struct MeridianUsage {
@@ -285,22 +292,23 @@ impl MeridianUsage {
             .is_some_and(|at| now.duration_since(at).unwrap_or_default() <= USAGE_LIFETIME)
     }
 
-    fn of(&self, connection: &Connection, model: &str, now: SystemTime) -> NativeUsage {
-        if !self.current(now) {
-            return NativeUsage::Unknown(
-                self.problem
-                    .unwrap_or("Usage has not been read from Meridian yet."),
-            );
-        }
-        let gpt = crate::settings::is_gpt(model);
-        let candidates: Vec<_> = (self.profiles.iter())
+    /// The profiles that could serve the connection's Claude or `chatgpt` models.
+    fn candidates(&self, connection: &Connection, chatgpt: bool) -> Vec<&ProfileUsage> {
+        (self.profiles.iter())
             .filter(|p| match &connection.profile {
                 Some(name) => p.id == *name,
-                None => p.chatgpt == gpt,
+                None => p.chatgpt == chatgpt,
             })
-            .collect();
+            .collect()
+    }
+
+    fn of(&self, connection: &Connection, model: &str, now: SystemTime) -> NativeUsage {
+        if !self.current(now) {
+            return NativeUsage::Unknown(self.problem.unwrap_or(NOT_READ));
+        }
+        let candidates = self.candidates(connection, crate::settings::is_gpt(model));
         let profile = match candidates.as_slice() {
-            [] => return NativeUsage::Unknown("Meridian reports no usage for this profile."),
+            [] => return NativeUsage::Unknown(NO_PROFILE),
             [profile] => profile,
             several => {
                 let last = several.iter().all(|p| p.used_up(now));
@@ -312,7 +320,7 @@ impl MeridianUsage {
             }
         };
         let Some(seen) = profile.snapshot(model, now) else {
-            return NativeUsage::Unknown("This profile does not serve the model.");
+            return NativeUsage::Unknown(WRONG_PROFILE);
         };
         NativeUsage::Known {
             profile: profile.id.clone(),
@@ -327,6 +335,9 @@ impl MeridianUsage {
         }
     }
 }
+
+/// Why the usage of a connection is not known: a reason name, and a sentence if it needs one.
+pub type Unread = (&'static str, Option<&'static str>);
 
 /// An opaque account for a profile, whose ID may be an e-mail address.
 pub fn meridian_account(profile: &str) -> QuotaAccountKey {
@@ -392,12 +403,36 @@ impl ProviderRuntime {
     /// The cached usage of the account that serves a model on a native connection.
     pub fn native_usage(&self, connection: &Connection, model: &str) -> NativeUsage {
         if connection.provider != ConnectionProvider::Meridian {
-            return NativeUsage::Unknown("The ChatGPT login does not report usage.");
+            return NativeUsage::Unknown(LOGIN);
         }
         self.meridian
             .read()
             .unwrap()
             .of(connection, model, SystemTime::now())
+    }
+
+    /// Every window of the profile that serves a native connection's Claude or `chatgpt`
+    /// models, also when the reading is stale, and why there is no newer one.
+    pub fn native_windows(
+        &self,
+        connection: &Connection,
+        chatgpt: bool,
+        now: SystemTime,
+    ) -> Result<(Observation, Option<&'static str>), Unread> {
+        let unknown = |usage| Err(("unknown_quota", Some(usage)));
+        if connection.provider != ConnectionProvider::Meridian {
+            return unknown(LOGIN);
+        }
+        let usage = self.meridian.read().unwrap();
+        if usage.read_at.is_none() {
+            return unknown(usage.problem.unwrap_or(NOT_READ));
+        }
+        match usage.candidates(connection, chatgpt).as_slice() {
+            [] => unknown(NO_PROFILE),
+            [profile] if profile.chatgpt != chatgpt => unknown(WRONG_PROFILE),
+            [profile] => Ok((profile.windows(now, |_| true), usage.problem)),
+            _ => Err(("profile_required", Some(SEVERAL_PROFILES))),
+        }
     }
 
     /// The profile behind an account that `meridian_account` made, which serves `model`.

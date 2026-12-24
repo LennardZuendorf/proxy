@@ -335,7 +335,7 @@ pub fn wizard(mut snapshot: Snapshot, providers: &[ProviderDiscovery]) -> Result
                 }
             }
             let action =
-                prompt("[a]ccept proposals, [e]dit alias, [n]ew alias, [s]kip/back, [q] cancel:")?;
+                prompt("[a]ccept proposals, [e]dit route, [n]ew route, [s]kip/back, [q] cancel:")?;
             match action.as_str() {
                 "q" | "cancel" => {
                     println!("Cancelled.");
@@ -356,14 +356,14 @@ pub fn wizard(mut snapshot: Snapshot, providers: &[ProviderDiscovery]) -> Result
                     }
                 }
                 "e" | "edit" | "n" | "new" => {
-                    let name = prompt("Alias name:")?;
+                    let name = prompt("Route name:")?;
                     if action == "e" || action == "edit" {
                         if !snapshot.settings.routes.contains_key(&name) {
-                            println!("Unknown alias.");
+                            println!("Unknown route.");
                             continue;
                         }
                     } else if snapshot.settings.routes.contains_key(&name) {
-                        println!("Alias already exists.");
+                        println!("Route already exists.");
                         continue;
                     }
                     let edit = prompt("Primary: [s]et, [k]eep, [c]lear:")?;

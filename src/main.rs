@@ -1,5 +1,6 @@
 mod alias_cli;
 mod chatgpt;
+mod config_cli;
 mod connect;
 mod hosted;
 mod install;
@@ -26,7 +27,14 @@ mod session_routes;
 mod settings;
 mod settings_v0;
 
-use std::{env, error::Error, future::IntoFuture, io, net::SocketAddr};
+use std::{
+    env,
+    error::Error,
+    fmt::Display,
+    future::IntoFuture,
+    io::{self, Write},
+    net::SocketAddr,
+};
 
 use axum::{
     Json, Router,
@@ -146,6 +154,21 @@ fn api_error(status: StatusCode, kind: &str, message: &str) -> Response {
         .into_response()
 }
 
+/// Print a line. A reader that went away must not end a command that still has work to do.
+pub(crate) fn say(line: impl Display) {
+    let _ = writeln!(io::stdout(), "{line}");
+}
+
+/// Print the error of a command for people. Returned from `main` it would be printed with
+/// Debug, which escapes the quotes in paths and in commands to run.
+fn explained(result: Result<(), Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
+    if let Err(error) = result {
+        let _ = writeln!(io::stderr(), "Error: {error}");
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
 async fn run(
     owned: &mut Option<tokio::process::Child>,
     control: &service::Control,
@@ -224,6 +247,7 @@ async fn run(
         .route("/internal/routes/explain", get(named_routes::explain))
         .route("/internal/routes/binding", get(named_routes::binding))
         .route("/internal/routes/sessions", get(named_routes::sessions))
+        .route("/internal/quota", get(named_routes::quota))
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
         .with_state(proxy.clone());
     eprintln!(
@@ -280,14 +304,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut args = env::args_os().skip(1);
     if let Some(command) = args.next() {
         const HELP: &str =
-            "Usage: rproxy [aliases|alias|install|settings|start|status|stop|restart|login chatgpt|quota|route]
+            "Usage: rproxy [aliases|alias|install|settings|start|status|stop|restart|login chatgpt|connection|route|mode|quota]
 
   aliases [--json | --catalog]        List alias mappings or discover client models
   install [CLIENT] [--dry-run]       Install or preview OMP, OpenCode, Pi, or Codex CLI
   provider connect [meridian|chatgpt]  Configure provider routes
+  connection list|add|set|remove     Edit provider accounts
+  route list|show|set|remove|target  Edit routes and their targets
+  route explain ROUTE                Show what a new session would get
+  mode [default|intelligent|spread]  Show or set how routes choose a target
+  quota [--json]                     Show the remaining usage per connection
+  settings validate [FILE]           Check a settings file
   settings migrate [--dry-run] [--yes]  Convert a 0.3.0 settings file
   models [--json]                     Discover providers and models
 
+Add --help to connection, route, mode or quota for their flags.
 Run without arguments to start the router. Use login chatgpt to connect your account.";
         if command == "--help" || command == "-h" {
             println!("{HELP}");
@@ -342,16 +373,23 @@ Run without arguments to start the router. Use login chatgpt to connect your acc
             };
         }
         if command == "route" {
-            return route_cli::command(args).await;
+            return explained(route_cli::command(args).await);
         }
         if command == "quota" {
             let args = args
                 .map(|arg| arg.into_string().map_err(|_| "Invalid quota argument."))
                 .collect::<Result<Vec<_>, _>>()?;
-            return quota_identity::command(args).await;
+            return explained(quota_identity::command(args).await);
         }
         if command == "settings" {
-            return menu::run().await;
+            return explained(menu::run().await);
+        }
+        if command == "connection" || command == "mode" {
+            let values = std::iter::once(command)
+                .chain(args)
+                .map(|arg| arg.into_string().map_err(|_| "Invalid argument"))
+                .collect::<Result<Vec<_>, _>>()?;
+            return explained(config_cli::command(values).await);
         }
         if let Some(action @ ("start" | "stop" | "restart" | "status")) = command.to_str()
             && args.len() == 0

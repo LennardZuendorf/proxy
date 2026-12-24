@@ -39,13 +39,15 @@ impl ProfileUsage {
 
     /// The usage that limits this model now. `None` if the profile does not serve it.
     pub fn snapshot(&self, model: &str, now: SystemTime) -> Option<Observation> {
-        if !self.serves(model) {
-            return None;
-        }
-        let mut seen = self.observation.clone();
         // Another family's window says nothing about this model, not even by its age.
-        seen.buckets
-            .retain(|bucket| crate::route_policy::applicable(&bucket.scope, model));
+        let limits = |bucket: &QuotaBucket| crate::route_policy::applicable(&bucket.scope, model);
+        self.serves(model).then(|| self.windows(now, limits))
+    }
+
+    /// The usage in these windows now, and whether the plan is used up without them.
+    pub fn windows(&self, now: SystemTime, keep: impl Fn(&QuotaBucket) -> bool) -> Observation {
+        let mut seen = self.observation.clone();
+        seen.buckets.retain(keep);
         seen.age(now);
         if seen.buckets.is_empty()
             || (seen.buckets.iter()).any(|b| b.freshness == Freshness::Unavailable)
@@ -55,7 +57,7 @@ impl ProfileUsage {
         if self.plan_spent && !spent(&seen) {
             seen.buckets.push(credits(now));
         }
-        Some(seen)
+        seen
     }
 
     /// Whether a request may cost credits now, because the plan has nothing left.

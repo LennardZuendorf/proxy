@@ -150,6 +150,28 @@ if '--network' in sys.argv:
                     proc.kill()
                     proc.wait(timeout=5)
                 os.close(master)
+            # One family for each free tier. What the wizard does not touch stays as it is.
+            Fixture.payload = json.dumps({"object": "list", "data": [
+                {"id": f"claude-{family}-5"} for family in ("fable", "opus", "sonnet", "haiku")]}).encode()
+            kept = {'version': 1, 'mode': 'spread',
+                    'connections': {'cloud': {'provider': 'ollama-cloud', 'included_only_confirmed': True},
+                                    'meridian': {'provider': 'meridian', 'profile': 'work'}},
+                    'routes': {'custom': {'mode': 'saving', 'policy': {'weekly': 9.0},
+                                          'targets': [{'connection': 'cloud', 'model': m} for m in 'abc'],
+                                          'saving': [{'connection': 'cloud', 'model': 'd', 'effort': 'high'}]},
+                               'smart': {'targets': [{'connection': 'cloud', 'model': 'mine', 'weight': 4}]}}}
+            path.write_text(json.dumps(kept))
+            output = terminal('meridian\na\ns\nf\ny\n')
+            saved = json.loads(path.read_text())
+            weekly = saved['routes']['custom']['policy']['weekly']
+            saved['routes']['custom']['policy'] = {'weekly': weekly}
+            assert saved == {**kept, 'connections': {**kept['connections'], 'meridian-2': {'provider': 'meridian'}},
+                             'routes': {**kept['routes'], **{
+                                 tier: {'targets': [{'connection': 'meridian-2', 'model': f'claude-{family}-5'}]}
+                                 for tier, family in [('genius', 'fable'), ('responsive', 'sonnet'), ('efficient', 'haiku')]}}}, saved
+            # It names the commands for a route that has more targets than it can edit.
+            output = terminal('meridian\ne\ncustom\nc\nk\nq\n')
+            assert 'rproxy route target' in output, output
     finally:
         server.shutdown()
         server.server_close()

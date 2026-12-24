@@ -2,6 +2,7 @@
 //! Meridian shutdown. CLI commands stop it through its socket, never by PID.
 #[cfg(unix)]
 mod unix {
+    use crate::say;
     use std::{
         env,
         fs::{self, File, OpenOptions},
@@ -176,11 +177,6 @@ mod unix {
         Ok(Some(reply[0]))
     }
 
-    /// A closed stdout must not end a command that still has a server to start.
-    fn say(line: &str) {
-        let _ = writeln!(io::stdout(), "{line}");
-    }
-
     fn start(paths: &Paths) -> io::Result<()> {
         let mut child: Option<Child> = None;
         let deadline = Instant::now() + START_WAIT;
@@ -265,7 +261,7 @@ mod unix {
                 None => "starting or stopping",
                 _ => return Err(io::Error::other("Invalid rproxy control reply")),
             };
-            say(&format!("rproxy is {state}"));
+            say(format!("rproxy is {state}"));
             return Ok(());
         }
         let operations = lock_file(&paths.operations)?;

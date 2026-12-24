@@ -1,8 +1,11 @@
 use std::{error::Error, ffi::OsString, time::Duration};
 
 use rig_reqwest::reqwest::{self, Url};
+use serde_json::Value;
 
-const USAGE: &str = "Usage: rproxy route explain ALIAS [--mode MODE] [--protocol messages|responses] [--tools] [--json] | rproxy route sessions [--json]";
+use crate::say;
+
+const USAGE: &str = "Usage: rproxy route explain ROUTE [--mode MODE] [--protocol messages|responses] [--tools] [--json] | rproxy route sessions [--json]";
 
 struct Command {
     alias: Option<String>,
@@ -92,7 +95,36 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, Box<dyn Error>
 }
 
 pub async fn command(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
-    let cmd = parse(args)?;
+    let args: Vec<_> = args.collect();
+    let diagnostics = args
+        .first()
+        .is_some_and(|a| a == "explain" || a == "sessions");
+    if !diagnostics || args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        let args = std::iter::once("route".into())
+            .chain(args)
+            .map(|arg| arg.into_string().map_err(|_| "Invalid argument"))
+            .collect::<Result<Vec<_>, _>>()?;
+        return crate::config_cli::command(args).await;
+    }
+    let cmd = parse(args.into_iter())?;
+    let value = ask(
+        &cmd.path(),
+        "Route diagnostics",
+        "Route diagnostics unavailable: daemon is not reachable.",
+    )
+    .await?;
+    if cmd.json {
+        say(value);
+    } else if cmd.alias.is_some() {
+        explain(&value)?;
+    } else {
+        say(serde_json::to_string_pretty(&value)?);
+    }
+    Ok(())
+}
+
+/// Get a diagnostic from the running server.
+pub(crate) async fn ask(path: &str, what: &str, offline: &str) -> Result<Value, Box<dyn Error>> {
     let address = crate::address("PROXY_ADDR", "127.0.0.1:8788")?;
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -101,25 +133,70 @@ pub async fn command(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn
         .build()
         .map_err(|_| "Could not initialize diagnostics client.")?;
     let response = client
-        .get(format!("http://{address}{}", cmd.path()))
+        .get(format!("http://{address}{path}"))
         .send()
         .await
-        .map_err(|_| "Route diagnostics unavailable: daemon is not reachable.")?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "Route diagnostics failed (HTTP {}).",
-            response.status().as_u16()
-        )
-        .into());
+        .map_err(|_| offline)?;
+    let status = response.status();
+    let value = response.json::<Value>().await;
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Err("The running server is older than this command. Run rproxy restart.".into());
     }
-    let value: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|_| "Invalid route diagnostics response.")?;
-    if cmd.json {
-        println!("{}", serde_json::to_string(&value)?);
-    } else {
-        println!("{}", serde_json::to_string_pretty(&value)?);
+    if !status.is_success() {
+        let detail = value.ok().and_then(|v| {
+            let message = v.pointer("/error/message")?.as_str()?;
+            Some(format!(" {message}"))
+        });
+        let detail = detail.unwrap_or_default();
+        return Err(format!("{what} failed (HTTP {}).{detail}", status.as_u16()).into());
+    }
+    value.map_err(|_| format!("{what} failed: invalid response.").into())
+}
+
+/// Print a decision for people.
+fn explain(value: &Value) -> Result<(), Box<dyn Error>> {
+    let text = |value: &Value| value.as_str().unwrap_or("unknown").to_owned();
+    let target = |row: &Value| {
+        let name = format!("{}/{}", text(&row["connection"]), text(&row["model"]));
+        match row["effort"].as_str() {
+            Some(effort) => format!("{name} (effort {effort})"),
+            None => name,
+        }
+    };
+    let name = text(&value["alias"]);
+    if value["decision"] == "unavailable" {
+        return Err(format!("There is no route {name:?}, or the settings are invalid.").into());
+    }
+    say(format!("Route {name}, mode {}", text(&value["mode"])));
+    say(match &value["decision"] {
+        Value::Null => "Next session: no target can be used".into(),
+        decision => format!("Next session: {}", target(decision)),
+    });
+    let rows = value["candidates"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    for (i, row) in rows.iter().enumerate() {
+        let mut line = format!(
+            "  {}. {}: {} ({})",
+            i + 1,
+            target(row),
+            text(&row["classification"]),
+            text(&row["reason"])
+        );
+        line += match row["quota_freshness"].as_str() {
+            Some("fresh") => "",
+            Some("stale") => ", usage stale",
+            _ => ", usage unknown",
+        };
+        let limits = row["limiting_buckets"].as_array().into_iter().flatten();
+        let limits: Vec<_> = limits.map(text).collect();
+        if !limits.is_empty() {
+            line += &format!(", limited by {}", limits.join(", "));
+        }
+        if let Some(note) = row["usage"].as_str() {
+            line += &format!(". {note}");
+        }
+        say(line);
     }
     Ok(())
 }

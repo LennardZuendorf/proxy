@@ -19,9 +19,8 @@ fn output(
     windows: &[String],
     transports: Value,
 ) {
-    println!(
-        "{}",
-        json!({"connection":connection,"adapter_version":env!("CARGO_PKG_VERSION"),"status":status,"evidence":evidence,"reason":reason,"windows":windows,"transports":transports})
+    crate::say(
+        json!({"connection":connection,"adapter_version":env!("CARGO_PKG_VERSION"),"status":status,"evidence":evidence,"reason":reason,"windows":windows,"transports":transports}),
     );
 }
 async fn inference(connection: &HostedConnection, protocol: Protocol, model: &str) -> bool {
@@ -162,7 +161,107 @@ async fn meridian_windows(
         Ok(windows)
     })
 }
+const USAGE: &str = "Usage: rproxy quota [--json]
+       rproxy quota verify CONNECTION [--inference] --json
+
+Without verify, show the usage that the running server last read for each connection. quota verify
+makes one read-only check itself, and needs no running server.";
+
+/// The usage that the running server has cached.
+async fn show(as_json: bool) -> Result<(), Box<dyn Error>> {
+    let value = crate::route_cli::ask(
+        "/internal/quota",
+        "Reading usage",
+        "No running server, so there is no usage to show. Run rproxy start, or check one connection with rproxy quota verify CONNECTION --json.",
+    )
+    .await?;
+    if as_json {
+        crate::say(value);
+        return Ok(());
+    }
+    let text = |value: &Value| {
+        let text = value.as_str().unwrap_or("unknown");
+        text.escape_default().to_string()
+    };
+    let header = [
+        "CONNECTION",
+        "PROVIDER",
+        "WINDOW",
+        "REMAINING",
+        "RESETS",
+        "AGE",
+        "STATE",
+    ];
+    let mut rows = vec![header.map(String::from)];
+    let mut notes = vec![];
+    for row in value["connections"].as_array().into_iter().flatten() {
+        let (name, provider) = (text(&row["connection"]), text(&row["provider"]));
+        let mut state = text(&row["state"]);
+        if let Some(reason) = row["reason"].as_str() {
+            state += &format!(" ({reason})");
+        }
+        if let Some(note) = row["usage"].as_str() {
+            notes.push(format!("{name}: {note}"));
+        }
+        let windows = row["windows"].as_array().map_or(&[][..], Vec::as_slice);
+        // What is wrong with the connection as a whole gets a line of its own.
+        if windows.is_empty() || row["state"] == "unknown" || row["reason"] == "exhausted" {
+            let [window, reset, age] = ["—"; 3].map(String::from);
+            rows.push([
+                name.clone(),
+                provider.clone(),
+                window,
+                "unknown".into(),
+                reset,
+                age,
+                state,
+            ]);
+        }
+        for window in windows {
+            let mut id = text(&window["id"]);
+            if let Some(serves) = window["serves"].as_str() {
+                id = format!("{serves} {id}");
+            }
+            rows.push([
+                name.clone(),
+                provider.clone(),
+                id,
+                window["remaining_percent"]
+                    .as_f64()
+                    .map_or("unknown".into(), percent),
+                window["resets_at"]
+                    .as_str()
+                    .map_or("—".into(), String::from),
+                window["age_seconds"]
+                    .as_u64()
+                    .map_or("unknown".into(), |age| format!("{age}s")),
+                text(&window["state"]),
+            ]);
+        }
+    }
+    crate::config_cli::table(&rows);
+    notes.iter().for_each(crate::say);
+    Ok(())
+}
+
+/// One decimal at most. What is left of nearly nothing does not look like nothing.
+fn percent(value: f64) -> String {
+    if value > 0.0 && value < 0.1 {
+        return "<0.1%".into();
+    }
+    format!("{}%", (value * 10.0).round() / 10.0)
+}
+
 pub(crate) async fn command(args: Vec<String>) -> Result<(), Box<dyn Error>> {
+    match args.as_slice() {
+        [] => return show(false).await,
+        [flag] if flag == "--json" => return show(true).await,
+        _ if args.iter().any(|arg| arg == "--help" || arg == "-h") => {
+            crate::say(USAGE);
+            return Ok(());
+        }
+        _ => {}
+    }
     if args.len() < 3
         || args[0] != "verify"
         || !args[2..].iter().any(|a| a == "--json")
@@ -172,7 +271,7 @@ pub(crate) async fn command(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         || args[2..].iter().filter(|a| *a == "--json").count() != 1
         || args[2..].iter().filter(|a| *a == "--inference").count() > 1
     {
-        return Err("Usage: rproxy quota verify CONNECTION [--inference] --json".into());
+        return Err(USAGE.into());
     }
     let name = args[1].as_str();
     let settings = crate::settings::load()?;

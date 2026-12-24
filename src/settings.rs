@@ -427,7 +427,7 @@ impl Settings {
             .map_or(&[][..], |route| route.targets.as_slice());
         if targets.len() > 2 {
             return Err(invalid(format!(
-                "routes.{name} has {} targets. This command edits routes with at most two. Edit the settings file instead.",
+                "routes.{name} has {} targets. This command edits routes with at most two. Use rproxy route target add, remove or move instead.",
                 targets.len()
             )));
         }
@@ -789,7 +789,8 @@ pub struct Snapshot {
 
 impl Snapshot {
     pub fn read(path: PathBuf) -> io::Result<Self> {
-        let bytes = read_optional(&path)?;
+        let bytes = read_optional(&path)
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
         let (settings, legacy) = match &bytes {
             Some(data) => parse(data).map_err(|e| invalid(format!("{}: {e}", path.display())))?,
             None => (Settings::default(), None),

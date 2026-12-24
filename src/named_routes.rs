@@ -5,9 +5,10 @@ use crate::{
     openrouter::{MONTHLY_BUDGET, NO_BUDGET},
     portability,
     provider_runtime::{
-        HostedContext, NativeTransport, NativeUsage, meridian_account, unavailable,
+        HostedContext, NativeTransport, NativeUsage, SEVERAL_PROFILES, Unread, meridian_account,
+        unavailable,
     },
-    quota::{Freshness, QuotaAccountKey, QuotaBucket, QuotaSnapshot},
+    quota::{Freshness, QuotaAccountKey, QuotaBucket, QuotaSnapshot, Units},
     route_policy::{self, BillingEligibility, Candidate, Classification, RouteDecision},
     routing::SentModel,
     session_routes::{
@@ -552,7 +553,7 @@ fn native_account(
         }
         NativeUsage::Unknown(note) => Some(*note),
         NativeUsage::ProfileRequired { .. } if mode == RouteMode::Default || untied => {
-            Some("Meridian has several profiles. Set a profile on the connection.")
+            Some(SEVERAL_PROFILES)
         }
         NativeUsage::ProfileRequired { .. } => return Err("profile_required"),
     };
@@ -1615,6 +1616,129 @@ pub async fn explain(State(proxy): State<Proxy>, uri: Uri) -> impl IntoResponse 
     Json(
         json!({"alias":alias,"mode":mode_name(mode),"decision":selected.map(|i| json!({"connection":items[i].spec.connection,"model":items[i].spec.model})).unwrap_or(Value::Null),"candidates":rows}),
     )
+}
+
+/// The cached usage of every connection. Reads nothing from a provider, and names no account.
+pub async fn quota(State(proxy): State<Proxy>) -> Response {
+    let Ok(settings) = crate::settings::load() else {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "configuration_error",
+            "Invalid rproxy settings. Run rproxy settings validate.",
+        );
+    };
+    let now = SystemTime::now();
+    let rows: Vec<_> = (settings.connections.iter())
+        .map(|(name, connection)| connection_usage(&proxy, &settings, name, connection, now))
+        .collect();
+    Json(json!({"connections": rows})).into_response()
+}
+
+fn usage_state(freshness: Freshness) -> &'static str {
+    match freshness {
+        Freshness::Fresh | Freshness::Inapplicable => "fresh",
+        Freshness::Stale => "stale",
+        Freshness::Unavailable => "unknown",
+    }
+}
+
+fn connection_usage(
+    proxy: &Proxy,
+    settings: &Settings,
+    name: &str,
+    connection: &Connection,
+    now: SystemTime,
+) -> Value {
+    let uses: Vec<_> = (settings.routes.values())
+        .flat_map(|route| route.all_targets().map(move |target| (route, target)))
+        .filter(|(_, target)| target.connection == name)
+        .collect();
+    let mut states = vec![];
+    let mut windows = vec![];
+    let mut unread: Option<Unread> = None;
+    let mut blocked = false;
+    let mut add = |buckets: &[QuotaBucket], freshness, serves: Option<&str>| {
+        states.push(usage_state(freshness));
+        windows.extend(buckets.iter().map(|b| window_json(b, serves, now)));
+    };
+    match connection.provider {
+        _ if uses.is_empty() => {
+            let usage = "No route uses this connection, so its usage is not read.";
+            unread = Some(("unknown_quota", Some(usage)));
+        }
+        ConnectionProvider::Meridian | ConnectionProvider::Chatgpt => {
+            let kinds: Vec<_> = [false, true]
+                .into_iter()
+                .filter(|&chatgpt| {
+                    (uses.iter()).any(|(_, t)| crate::settings::is_gpt(&t.model) == chatgpt)
+                })
+                .collect();
+            for &chatgpt in &kinds {
+                // Two profiles have windows of the same name.
+                let kind = if chatgpt { "chatgpt" } else { "claude" };
+                let serves = (kinds.len() > 1).then_some(kind);
+                match (proxy.providers).native_windows(connection, chatgpt, now) {
+                    Ok((seen, problem)) => {
+                        add(&seen.buckets, seen.freshness, serves);
+                        if seen.freshness != Freshness::Fresh && problem.is_some() {
+                            unread = unread.or(Some(("unknown_quota", problem)));
+                        }
+                    }
+                    Err(reason) => {
+                        add(&[], Freshness::Unavailable, serves);
+                        unread = Some(reason);
+                    }
+                }
+            }
+        }
+        ConnectionProvider::Ollama
+        | ConnectionProvider::OpencodeGo
+        | ConnectionProvider::Openrouter => {
+            let paid = connection.allow_paid && uses.iter().any(|(route, _)| route.allow_paid);
+            match proxy.providers.hosted(connection, paid) {
+                Ok(context) => {
+                    let budget = connection.monthly_budget_usd;
+                    let (seen, reason) = context.usage(&proxy.quota, budget, now);
+                    add(&seen.buckets, seen.freshness, None);
+                    blocked = seen.blocks.iter().any(|block| block.until > now);
+                    unread = reason.map(|reason| (reason, None));
+                }
+                Err(reason) => unread = Some((reason, None)),
+            }
+        }
+    }
+    let state = if states.is_empty() || states.contains(&"unknown") {
+        "unknown"
+    } else if states.contains(&"stale") {
+        "stale"
+    } else {
+        "fresh"
+    };
+    let (reason, usage) = unread.unzip();
+    let reason = match state {
+        _ if blocked => Some("exhausted"),
+        "stale" => Some("stale_quota"),
+        "unknown" => reason.or(Some("unknown_quota")),
+        _ => None,
+    };
+    json!({"connection": name, "provider": connection.provider, "state": state,
+           "reason": reason, "usage": usage.flatten(), "windows": windows})
+}
+
+fn window_json(bucket: &QuotaBucket, serves: Option<&str>, now: SystemTime) -> Value {
+    let reset = bucket
+        .reset_at
+        .and_then(|at| at.duration_since(UNIX_EPOCH).ok());
+    let age = now.duration_since(bucket.observed_at).unwrap_or_default();
+    let mut row = json!({
+        "id": bucket.id, "state": usage_state(bucket.freshness),
+        "remaining_percent": bucket.remaining_percent.filter(|_| bucket.units == Units::Percent),
+        "resets_at": reset.map(|at| utc(at.as_secs())), "age_seconds": age.as_secs(),
+    });
+    if let Some(serves) = serves {
+        row["serves"] = serves.into();
+    }
+    row
 }
 
 #[cfg(test)]
