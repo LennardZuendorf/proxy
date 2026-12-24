@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -78,6 +79,8 @@ class Upstream(BaseHTTPRequestHandler):
         state = self.server.state
         with state['lock']:
             state['posts'].append((body['model'], self.headers.get('x-meridian-profile')))
+        # A slow target answers at the time in `hold`.
+        time.sleep(max(0, state['hold'].get(body['model'], 0) - time.time()))
         status = state['status'].get(body['model'], 200)
         if status != 200:
             self.reply({'error': {'message': 'fixture'}}, status)
@@ -111,11 +114,23 @@ CONNECTIONS = {'claude': {'provider': 'meridian'}, 'gpt': {'provider': 'meridian
                'cloud': {'provider': 'ollama-cloud', 'included_only_confirmed': True},
                'go': {'provider': 'opencode-go', 'included_only_confirmed': True},
                'router': {'provider': 'openrouter', 'allow_paid': True}}
+# The same accounts, with the user's consent to spend.
+PAID = {f'{name}-paid': {**CONNECTIONS[name], 'allow_paid': True} for name in ('gpt', 'cloud', 'go')}
+# History that only the provider it came from can read.
+REASONING = [{'type': 'reasoning', 'id': 'r', 'summary': [], 'encrypted_content': 'x'},
+             {'role': 'user', 'content': 'hello'}]
 TARGETS = {'claude': CLAUDE, 'gpt': GPT, 'cloud': 'cloud', 'go': 'go', 'router': 'vendor/model'}
 
 
 def targets(*names):
-    return [{'connection': name, 'model': TARGETS[name]} for name in names]
+    return [{'connection': name, 'model': TARGETS[name.removesuffix('-paid')]} for name in names]
+
+
+def consent(name, **fields):
+    """Settings with a route that may not spend, `free`, and one that may, `paid`."""
+    return {'connections': {**CONNECTIONS, **PAID},
+            'routes': {'free': {'mode': 'intelligent', 'targets': targets(name)},
+                       'paid': {'mode': 'intelligent', 'allow_paid': True, 'targets': targets(name + '-paid')}, **fields}}
 
 
 class Router:
@@ -201,6 +216,11 @@ class Router:
         assert status == 200 and len(posts) == 1, (args, status, data, posts)
         return posts[0]
 
+    def refused(self, expected, *args, **kwargs):
+        """rproxy answers with this status by itself."""
+        status, data, posts = self.send(*args, **kwargs)
+        assert (status, posts) == (expected, []), (args, status, data, posts)
+
     def binding(self, session):
         store = json.loads((self.home / 'rproxy/session-routes.json').read_text())
         return next(entry for key, entry in store['entries'] if key['session'] == session)
@@ -214,7 +234,7 @@ class Router:
 
 @contextlib.contextmanager
 def router(binary, settings, answers, start=True):
-    state = {'lock': threading.Lock(), 'done': threading.Event(), 'gets': [], 'posts': [], 'status': {}, 'usage': answers}
+    state = {'lock': threading.Lock(), 'done': threading.Event(), 'gets': [], 'posts': [], 'status': {}, 'hold': {}, 'usage': answers}
     server = ThreadingHTTPServer(('127.0.0.1', 0), Upstream)
     server.state, server.daemon_threads = state, True
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -413,10 +433,8 @@ def budgets(binary):
             assert (status, posts) == (429, []), (args, status, data)
         assert daemon.sent('both')[0] == 'vendor/model'
         # History that cannot move stays on the first target, which would spend.
-        reasoning = [{'type': 'reasoning', 'id': 'r', 'summary': [], 'encrypted_content': 'x'},
-                     {'role': 'user', 'content': 'hello'}]
-        assert daemon.sent('large', content=reasoning)[0] == 'vendor/model'
-        status, data, posts = daemon.send('both', content=reasoning)
+        assert daemon.sent('large', content=REASONING)[0] == 'vendor/model'
+        status, data, posts = daemon.send('both', content=REASONING)
         assert (status, posts) == (429, []), (status, data)
         # A session that was only seen on this target moves on.
         routes['moves']['mode'] = 'intelligent'
@@ -459,6 +477,181 @@ def credits(binary):
             status, data, posts = daemon.send(*args)
             assert (status, posts) == (429, []), (args, status, data)
         assert daemon.sent('paid', 'new-paid') == (GPT, 'grace')
+
+
+def spent_allowance(binary):
+    """An included-only target gets nothing without a reading that shows allowance left."""
+    for name, path in (('cloud', OLLAMA), ('go', GO)):
+        settings = consent(name)
+        answers = usage()
+        with router(binary, settings, answers) as daemon:
+            for route in ('free', 'paid'):
+                daemon.ready(route, ['preferred'])
+                daemon.sent(route, f'held-{route}')
+
+            answers[path] = usage(ollama=1, go=1)[path]
+            daemon.start()
+            daemon.ready('free', ['exhausted'])
+            daemon.ready('paid', ['included_allowance_used'])
+            daemon.refused(429, 'free', 'held-free', 'continue')
+            daemon.refused(429, 'free', 'new')
+            assert daemon.sent('paid', 'held-paid', 'continue')[0] == name
+
+            answers[path] = {}
+            daemon.start()
+            daemon.ready('free', ['allowance_unverified'])
+            daemon.ready('paid', ['unknown_quota'])
+            daemon.refused(503, 'free', 'held-free', 'continue')
+            assert daemon.sent('paid', 'held-paid', 'continue')[0] == name
+
+
+def slow_first_target(binary):
+    """A fallback needs a current reading when its turn comes, not when the request came."""
+    settings = consent('cloud')
+    for route in settings['routes'].values():
+        route['targets'].insert(0, *targets('gpt'))
+    settings['routes']['ordered'] = {**settings['routes']['free'], 'mode': 'default'}
+    for args, allowed in ((('ordered',), False), (('free', 'new'), False), (('paid', 'new'), True)):
+        answers = usage()
+        reset = int(time.time()) + 6
+        left = {'remaining_percent': 50, 'resets_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(reset))}
+        answers[OLLAMA] = {'included': {'session': left, 'weekly': left}}
+        with router(binary, settings, answers) as daemon:
+            daemon.state['status'][GPT] = 503
+            daemon.state['hold'][GPT] = reset + .3
+            daemon.ready(args[0], ['preferred', 'preferred'])
+            status, data, posts = daemon.send(*args)
+            assert status == (200 if allowed else 503), (args, status, data)
+            assert [model for model, _ in posts] == [GPT] + ['cloud'] * allowed, (args, posts)
+
+
+def slow_first_budget(binary):
+    """The same for a monthly budget, whose reading only ends by its age of two minutes."""
+    connections = {**CONNECTIONS, 'router': {**CONNECTIONS['router'], 'monthly_budget_usd': 20},
+                   'small': {**CONNECTIONS['router'], 'monthly_budget_usd': 5}}
+    routes = {'ordered': {'allow_paid': True, 'targets': targets('gpt', 'router')},
+              'spent': {'allow_paid': True, 'targets': [{'connection': 'small', 'model': 'vendor/model'}]}}
+    answers = usage()
+    with router(binary, {'connections': connections, 'routes': routes}, answers) as daemon:
+        daemon.ready('ordered', ['preferred', 'preferred'])
+        daemon.ready('spent', ['exhausted'])
+        answers[KEY], stale = {}, time.time() + 121
+        daemon.state['status'][GPT] = 503
+        assert [model for model, _ in daemon.send('ordered')[2]] == [GPT, 'vendor/model']
+        time.sleep(stale - 6 - time.time())
+        daemon.ready('ordered', ['preferred', 'preferred'])
+        daemon.state['hold'][GPT] = stale
+        status, data, posts = daemon.send('ordered')
+        assert (status, [model for model, _ in posts]) == (503, [GPT]), (status, data, posts)
+        # A used-up budget is not known to be so for longer than that either.
+        daemon.ready('spent', ['budget_unverified'])
+        daemon.refused(503, 'spent')
+
+
+def untied_sessions(binary):
+    """A session bound before its profile was known still may not spend."""
+    settings = consent('gpt', ordered={'targets': targets('gpt')})
+    answers = usage()
+    del answers[MERIDIAN]
+    spent = lambda name, policy: profile(name, 1, 'chatgpt', creditsPolicy=policy, planSpent=True, servingOnCredits=False)
+    fresh = lambda name: profile(name, kind='chatgpt')
+    unread = profile('hopper', kind='chatgpt', stale=True)
+    with router(binary, settings, answers) as daemon:
+        for route in ('free', 'paid'):
+            daemon.ready(route, ['unknown_quota'])
+            assert daemon.sent(route, f'held-{route}') == (GPT, None)
+
+        # Meridian picks the seat, so only what holds for all of them counts.
+        for seats, spends in (([spent('grace', 'reserve'), fresh('hopper')], False),
+                              ([spent('grace', 'reserve'), unread], False),
+                              ([spent('grace', 'never'), spent('hopper', 'never')], False),
+                              ([spent('grace', 'never'), spent('hopper', 'reserve')], True)):
+            answers[MERIDIAN] = {'profiles': seats}
+            daemon.start()
+            daemon.ready('free', ['profile_required'])
+            daemon.ready('ordered', ['exhausted' if spends else 'unknown_quota'])
+            for args in (('free', 'held-free', 'continue'), ('ordered',)):
+                if spends:
+                    daemon.refused(429, *args)
+                else:
+                    assert daemon.sent(*args) == (GPT, None)
+            assert daemon.sent('paid', 'held-paid', 'continue') == (GPT, None)
+
+        answers[MERIDIAN] = {'profiles': [profile('grace', .5, 'chatgpt', servingOnCredits=True)]}
+        daemon.start()
+        daemon.ready('free', ['exhausted'])
+        daemon.refused(429, 'free', 'held-free', 'continue')
+        assert daemon.sent('paid', 'held-paid', 'continue') == (GPT, 'grace')
+
+        # From now on the session belongs to the profile, also beside another one.
+        answers[MERIDIAN] = {'profiles': [fresh('grace')]}
+        daemon.start()
+        daemon.ready('free', ['preferred'])
+        assert daemon.sent('free', 'held-free', 'continue') == (GPT, 'grace')
+        answers[MERIDIAN] = {'profiles': [fresh('hopper'), fresh('grace')]}
+        daemon.start()
+        daemon.ready('free', ['profile_required'])
+        for route in ('free', 'paid'):
+            assert daemon.sent(route, f'held-{route}', 'continue') == (GPT, 'grace')
+
+
+def spent_plan(binary):
+    """A spent ChatGPT plan goes on with credits, unless the seat's policy forbids it."""
+    settings = consent('gpt', first={'targets': targets('gpt', 'claude')},
+                       claude={'targets': targets('claude', 'gpt')})
+    answers = usage()
+    ada, grace = answers[MERIDIAN]['profiles']
+    with router(binary, settings, answers) as daemon:
+        for route in ('free', 'paid'):
+            daemon.ready(route, ['preferred'])
+            daemon.sent(route, f'held-{route}')
+        for used, fields in ((1, {}), (1, {'creditsPolicy': 'reserve'}), (1, {'creditsPolicy': 'immediately'}),
+                             (1, {'creditsPolicy': 'fixture'}), (.1, {'planSpent': True, 'creditsPolicy': 'reserve'})):
+            answers[MERIDIAN] = {'profiles': [ada, profile('grace', used, 'chatgpt', servingOnCredits=False, **fields)]}
+            daemon.start()
+            daemon.ready('free', ['exhausted'])
+            daemon.ready('paid', ['included_allowance_used'])
+            daemon.refused(429, 'free', 'held-free', 'continue')
+            daemon.refused(429, 'free', 'new')
+            # History that cannot move goes to the first target, or nowhere.
+            daemon.ready('first', ['exhausted', 'preferred'])
+            daemon.refused(429, 'first', content=REASONING)
+            assert daemon.sent('first')[0] == CLAUDE
+            assert daemon.sent('paid', 'held-paid', 'continue') == (GPT, 'grace')
+        # These cannot spend, so the provider answers with its own limit error.
+        answers[MERIDIAN] = {'profiles': [ada, profile('grace', 1, 'chatgpt', planSpent=True, creditsPolicy='never')]}
+        daemon.start()
+        daemon.ready('first', ['exhausted', 'preferred'])
+        assert daemon.sent('free', 'held-free', 'continue') == (GPT, 'grace')
+        assert daemon.sent('first', content=REASONING) == (GPT, 'grace')
+        daemon.refused(429, 'free', 'new')
+        answers[MERIDIAN] = {'profiles': [profile('ada@example.test', 1), grace]}
+        daemon.start()
+        daemon.ready('claude', ['exhausted', 'preferred'])
+        assert daemon.sent('claude', content=REASONING) == (CLAUDE, 'ada@example.test')
+
+
+def unread_claude(binary):
+    """Meridian lists no Claude entry while its default profile has no reading."""
+    routes = {'smart': {'mode': 'intelligent', 'targets': targets('claude')}, 'gpt': {'targets': targets('gpt')}}
+    answers = usage()
+    ada, grace = answers[MERIDIAN]['profiles']
+    with router(binary, {'routes': routes}, answers) as daemon:
+        daemon.ready('smart', ['preferred'])
+        assert daemon.sent('smart', 'held') == (CLAUDE, 'ada@example.test')
+        answers[MERIDIAN] = {'profiles': [grace]}
+        daemon.start()
+        daemon.ready('gpt', ['preferred'])
+        daemon.refused(503, 'smart', 'held', 'continue')
+        answers[MERIDIAN] = {'profiles': [ada, grace]}
+        daemon.start()
+        daemon.ready('smart', ['preferred'])
+        assert daemon.sent('smart', 'held', 'continue') == (CLAUDE, 'ada@example.test')
+        # With another Claude profile in its place, the account is gone.
+        answers[MERIDIAN] = {'profiles': [profile('work'), grace]}
+        daemon.start()
+        daemon.ready('smart', ['preferred'])
+        daemon.refused(409, 'smart', 'held', 'continue')
 
 
 def passed_reset(binary):
@@ -517,9 +710,18 @@ def verify(binary):
 if __name__ == '__main__':
     program = os.path.abspath(sys.argv[1])
     scenarios = (nearly_empty, profiles, sessions, old_meridian, malformed, slow_reads, budgets, credits,
+                 spent_allowance, slow_first_target, untied_sessions, spent_plan, unread_claude,
                  passed_reset, reads_only_what_routes_use, verify)
     chosen = sys.argv[2:]
-    for scenario in scenarios:
-        if not chosen or scenario.__name__ in chosen:
-            scenario(program)
+    with ThreadPoolExecutor(1) as pool:
+        # This one mostly waits, so it runs beside the others.
+        if not chosen or 'slow_first_budget' in chosen:
+            waiting = pool.submit(slow_first_budget, program)
+        else:
+            waiting = None
+        for scenario in scenarios:
+            if not chosen or scenario.__name__ in chosen:
+                scenario(program)
+        if waiting:
+            waiting.result()
     print('live usage fixtures passed')

@@ -13,10 +13,7 @@ use std::{
     collections::{HashMap, HashSet},
     fmt::Write,
     hash::{Hash, Hasher},
-    sync::{
-        Arc, Mutex, RwLock,
-        atomic::{AtomicU32, Ordering},
-    },
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant, SystemTime},
 };
 use tokio::{sync::Semaphore, task::JoinSet};
@@ -26,6 +23,8 @@ const CATALOG_LIFETIME: Duration = Duration::from_secs(300);
 const BOUND_CATALOG_LIFETIME: Duration = Duration::from_secs(900);
 const NATIVE_INTERVAL: Duration = Duration::from_secs(30);
 const MERIDIAN_INTERVAL: Duration = Duration::from_secs(60);
+/// The shortest time between two usage reads that `QuotaCache` allows.
+const READ_RETRY: Duration = Duration::from_secs(30);
 const USAGE_LIFETIME: Duration = Duration::from_secs(120);
 
 #[derive(Default)]
@@ -261,13 +260,15 @@ pub enum NativeUsage {
     Known {
         profile: String,
         snapshot: QuotaSnapshot,
-        /// The seat spends purchased credits.
-        on_credits: bool,
+        /// A request may cost purchased credits.
+        spends: bool,
     },
     /// Why nothing is known, for the user.
     Unknown(&'static str),
-    /// Several profiles could serve the model, and the connection names none.
-    ProfileRequired,
+    /// Several profiles could serve the model, and the connection names none. Meridian
+    /// prefers one with plan usage left, so a request `spends` if none has any and at
+    /// least one uses credits.
+    ProfileRequired { spends: bool },
 }
 
 /// The last Meridian read, which serves every connection.
@@ -292,16 +293,22 @@ impl MeridianUsage {
             );
         }
         let gpt = crate::settings::is_gpt(model);
-        let mut candidates = self.profiles.iter().filter(|p| match &connection.profile {
-            Some(name) => p.id == *name,
-            None => p.chatgpt == gpt,
-        });
-        let Some(profile) = candidates.next() else {
-            return NativeUsage::Unknown("Meridian reports no usage for this profile.");
+        let candidates: Vec<_> = (self.profiles.iter())
+            .filter(|p| match &connection.profile {
+                Some(name) => p.id == *name,
+                None => p.chatgpt == gpt,
+            })
+            .collect();
+        let profile = match candidates.as_slice() {
+            [] => return NativeUsage::Unknown("Meridian reports no usage for this profile."),
+            [profile] => profile,
+            several => {
+                return NativeUsage::ProfileRequired {
+                    spends: several.iter().all(|p| p.used_up(now))
+                        && several.iter().any(|p| p.spends(now)),
+                };
+            }
         };
-        if candidates.next().is_some() {
-            return NativeUsage::ProfileRequired;
-        }
         let Some(seen) = profile.snapshot(model, now) else {
             return NativeUsage::Unknown("This profile does not serve the model.");
         };
@@ -314,7 +321,7 @@ impl MeridianUsage {
                 freshness: seen.freshness,
                 blocks: vec![],
             },
-            on_credits: profile.on_credits,
+            spends: profile.spends(now),
         }
     }
 }
@@ -391,14 +398,16 @@ impl ProviderRuntime {
             .of(connection, model, SystemTime::now())
     }
 
-    /// The profile behind an account that `meridian_account` made.
-    pub fn meridian_profile(&self, account: &str) -> Result<String, &'static str> {
+    /// The profile behind an account that `meridian_account` made, which serves `model`.
+    pub fn meridian_profile(&self, account: &str, model: &str) -> Result<String, &'static str> {
         let usage = self.meridian.read().unwrap();
         let known = (usage.profiles.iter()).find(|p| meridian_account(&p.id).account == account);
+        // Meridian leaves Claude out while its default profile has no reading.
+        let unread = !crate::settings::is_gpt(model) && usage.profiles.iter().all(|p| p.chatgpt);
         match known {
             Some(profile) => Ok(profile.id.clone()),
-            None if usage.current(SystemTime::now()) => Err("profile_missing"),
-            None if usage.problem.is_some() => Err("usage_unreadable"),
+            None if usage.current(SystemTime::now()) && !unread => Err("profile_missing"),
+            None if usage.problem.is_some() || usage.read_at.is_some() => Err("usage_unreadable"),
             None => Err("account_unverified"),
         }
     }
@@ -547,9 +556,13 @@ fn desired(settings: &Settings) -> Desired {
     }
 }
 
-/// How long to wait after this many failed reads in a row.
-fn backoff(interval: Duration, failures: u32) -> Duration {
-    (interval * 2_u32.pow(failures.min(8))).min(Duration::from_secs(120).max(interval))
+/// How long to wait for the next read after this many failed ones in a row. The first
+/// retry comes after `retry`, soon enough to replace the last good reading in time.
+fn pause(interval: Duration, retry: Duration, failures: u32) -> Duration {
+    match failures {
+        0 => interval,
+        _ => (retry * 2_u32.pow((failures - 1).min(8))).min(Duration::from_secs(120)),
+    }
 }
 
 async fn refresh_hosted(
@@ -583,17 +596,17 @@ async fn refresh_hosted(
             } else {
                 Duration::from_secs(30)
             };
-            let failures = Arc::new(AtomicU32::new(0));
+            let mut failures = 0;
             loop {
                 let reader = context.clone();
-                let failed = failures.clone();
+                let (done, read) = tokio::sync::oneshot::channel();
                 let quota_reads = quota_reads.clone();
                 quota
                     .get_or_refresh(
                         context.account.clone(),
                         context.generation,
                         SystemTime::now(),
-                        interval,
+                        READ_RETRY,
                         SystemTime::now,
                         move || async move {
                             let _permit = quota_reads
@@ -601,17 +614,18 @@ async fn refresh_hosted(
                                 .await
                                 .expect("runtime owns quota semaphore");
                             let read = reader.read_usage().await;
-                            match read {
-                                Ok(_) => failed.store(0, Ordering::Relaxed),
-                                Err(_) => {
-                                    failed.fetch_add(1, Ordering::Relaxed);
-                                }
-                            }
+                            let _ = done.send(read.is_ok());
                             read
                         },
                     )
                     .await;
-                tokio::time::sleep(backoff(interval, failures.load(Ordering::Relaxed))).await;
+                match read.await {
+                    Ok(true) => failures = 0,
+                    Ok(false) => failures += 1,
+                    // The provider asked for a longer wait, so nothing was read.
+                    Err(_) => {}
+                }
+                tokio::time::sleep(pause(interval, READ_RETRY, failures)).await;
             }
         }
     );
@@ -640,7 +654,7 @@ async fn refresh_meridian(usage: Arc<RwLock<MeridianUsage>>, proxy: Proxy) {
                     eprintln!("{problem}");
                 }
                 // Meridian may only be starting, so the first retries come soon.
-                backoff(Duration::from_secs(4), failures)
+                pause(MERIDIAN_INTERVAL, Duration::from_secs(8), failures)
             }
         };
         tokio::time::sleep(delay).await;
@@ -849,17 +863,23 @@ mod tests {
             NativeUsage::Unknown("unreadable")
         ));
         usage.profiles.push(usage.profiles[0].clone());
-        assert!(matches!(of(&usage, now), NativeUsage::ProfileRequired));
+        assert!(matches!(
+            of(&usage, now),
+            NativeUsage::ProfileRequired { .. }
+        ));
     }
 
     #[test]
     fn failing_reads_back_off() {
-        let delays = |interval: u64| {
-            [0, 1, 2, 3, 9, u32::MAX]
-                .map(|failures| backoff(Duration::from_secs(interval), failures).as_secs())
+        let delays = |interval: u64, first: u64| {
+            [0, 1, 2, 3, 9, u32::MAX].map(|failures| {
+                let secs = Duration::from_secs;
+                pause(secs(interval), secs(first), failures).as_secs()
+            })
         };
-        assert_eq!(delays(30), [30, 60, 120, 120, 120, 120]);
-        assert_eq!(delays(60), [60, 120, 120, 120, 120, 120]);
-        assert_eq!(delays(4), [4, 8, 16, 32, 120, 120]);
+        // One failed read is made up for before the last good one is stale.
+        assert_eq!(delays(30, 30), [30, 30, 60, 120, 120, 120]);
+        assert_eq!(delays(60, 30), [60, 30, 60, 120, 120, 120]);
+        assert_eq!(delays(60, 8), [60, 8, 16, 32, 120, 120]);
     }
 }

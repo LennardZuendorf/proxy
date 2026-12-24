@@ -7,13 +7,18 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+/// The bucket of a ChatGPT seat whose plan is used up although no window says so.
+const CREDITS: &str = "credits";
+
 #[derive(Clone, Debug)]
 pub struct ProfileUsage {
     /// May hold an e-mail address, so it goes only into the profile header.
     pub id: String,
     pub chatgpt: bool,
-    /// The seat spends purchased credits, because its plan is used up.
-    pub on_credits: bool,
+    /// Meridian says that the plan of the seat is used up.
+    pub plan_spent: bool,
+    /// The seat may go on with purchased credits once its plan is used up.
+    pub uses_credits: bool,
     pub observation: Observation,
 }
 
@@ -38,7 +43,46 @@ impl ProfileUsage {
         {
             seen.freshness = Freshness::Unavailable;
         }
+        if self.plan_spent && !spent(&seen) {
+            seen.buckets.push(credits(now));
+        }
         Some(seen)
+    }
+
+    /// Whether a request may cost credits now, because the plan has nothing left.
+    pub fn spends(&self, now: SystemTime) -> bool {
+        self.uses_credits && self.used_up(now)
+    }
+
+    /// Whether the plan has nothing left, as far as is known.
+    pub fn used_up(&self, now: SystemTime) -> bool {
+        let mut seen = self.observation.clone();
+        seen.age(now);
+        self.plan_spent || spent(&seen)
+    }
+}
+
+/// Whether a window of the whole account is used up.
+fn spent(seen: &Observation) -> bool {
+    seen.buckets.iter().any(|bucket| {
+        bucket.scope == Scope::Account
+            && bucket.freshness == Freshness::Fresh
+            && bucket.remaining_percent == Some(0.0)
+    })
+}
+
+/// A used-up plan, whatever its windows say.
+pub fn credits(now: SystemTime) -> QuotaBucket {
+    QuotaBucket {
+        id: CREDITS.into(),
+        scope: Scope::Account,
+        window: Window::Unknown,
+        duration: None,
+        units: Units::Percent,
+        remaining_percent: Some(0.0),
+        observed_at: now,
+        reset_at: None,
+        freshness: Freshness::Fresh,
     }
 }
 
@@ -60,11 +104,20 @@ pub fn parse(value: &Value, now: SystemTime) -> Result<Vec<ProfileUsage>, &'stat
                 // An ID that no header can carry could not be pinned.
                 .filter(|id| HeaderValue::from_str(id).is_ok())
                 .ok_or("Invalid profile")?;
-            let credits = entry.get("servingOnCredits");
+            let chatgpt = entry.get("type").and_then(Value::as_str) == Some("chatgpt");
+            let says = |name| {
+                !matches!(
+                    entry.get(name),
+                    None | Some(Value::Null | Value::Bool(false))
+                )
+            };
             Ok(ProfileUsage {
                 id: id.to_owned(),
-                chatgpt: entry.get("type").and_then(Value::as_str) == Some("chatgpt"),
-                on_credits: !matches!(credits, None | Some(Value::Null | Value::Bool(false))),
+                chatgpt,
+                plan_spent: chatgpt && (says("planSpent") || says("servingOnCredits")),
+                // The other policies, `reserve` and `immediately`, spend.
+                uses_credits: chatgpt
+                    && entry.get("creditsPolicy").and_then(Value::as_str) != Some("never"),
                 observation: observation(entry, now),
             })
         })
@@ -122,6 +175,10 @@ fn kind(id: &str) -> Option<(Window, Scope, Duration)> {
     }
 }
 
+/// Meridian passes on what Claude reports, which can be somewhat over the limit. More
+/// than this is no share.
+const MOST_USED: f64 = 2.0;
+
 fn bucket(
     id: &str,
     window: Window,
@@ -138,14 +195,14 @@ fn bucket(
     let used = value
         .get("utilization")
         .and_then(Value::as_f64)
-        .filter(|used| (0.0..=1.0).contains(used) && reset.is_some());
+        .filter(|used| (0.0..=MOST_USED).contains(used) && reset.is_some());
     QuotaBucket {
         id: id.to_owned(),
         scope,
         window,
         duration: Some(length),
         units: Units::Percent,
-        remaining_percent: used.map(|used| (1.0 - used) * 100.0),
+        remaining_percent: used.map(|used| (1.0 - used).max(0.0) * 100.0),
         observed_at,
         reset_at: reset.flatten(),
         freshness: if used.is_some() {
@@ -261,6 +318,21 @@ mod tests {
     }
 
     #[test]
+    fn use_beyond_the_limit_leaves_nothing() {
+        for used in [1.0, 1.004, 1.5, 2.0] {
+            let profile = read(entry(json!([
+                {"type": "five_hour", "utilization": used, "resetsAt": null},
+            ])));
+            let seen = &profile.observation.buckets[0];
+            assert_eq!(
+                (seen.remaining_percent, seen.freshness),
+                (Some(0.0), Freshness::Fresh),
+                "{used}"
+            );
+        }
+    }
+
+    #[test]
     fn a_passed_reset_spoils_only_the_models_it_limits() {
         let profile = read(entry(json!([
             {"type": "five_hour", "utilization": 0.25, "resetsAt": NOW + 3_600_000},
@@ -290,7 +362,7 @@ mod tests {
             entry["servingOnCredits"] = true.into();
             let profile = read(entry);
             assert_eq!(profile.chatgpt, gpt);
-            assert!(profile.on_credits);
+            assert_eq!((profile.plan_spent, profile.uses_credits), (gpt, gpt));
             assert_eq!(profile.serves("gpt-6"), gpt);
             assert_eq!(profile.serves("claude-opus-5-6"), !gpt);
             assert_eq!(profile.serves("auto"), !gpt);
@@ -317,7 +389,7 @@ mod tests {
         for used in [
             json!("25%"),
             json!("NaN"),
-            json!(1.5),
+            json!(2.1),
             json!(-0.1),
             Value::Null,
             json!([]),

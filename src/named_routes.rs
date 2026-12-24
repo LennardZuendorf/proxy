@@ -1,12 +1,13 @@
 use crate::{
     Proxy, api_error,
     hosted::{HostedError, HostedProvider, Protocol},
-    openrouter::NO_BUDGET,
+    meridian_usage::credits,
+    openrouter::{MONTHLY_BUDGET, NO_BUDGET},
     portability,
     provider_runtime::{
         HostedContext, NativeTransport, NativeUsage, meridian_account, unavailable,
     },
-    quota::{Freshness, QuotaAccountKey, QuotaBucket, QuotaSnapshot, Scope, Units, Window},
+    quota::{Freshness, QuotaAccountKey, QuotaBucket, QuotaSnapshot},
     route_policy::{self, BillingEligibility, Candidate, Classification, RouteDecision},
     routing::SentModel,
     session_routes::{
@@ -35,6 +36,8 @@ enum Transport {
     },
     Native {
         provider: crate::settings::Provider,
+        /// The connection, with the profile of the session.
+        connection: Box<Connection>,
         /// The Meridian profile that must serve the request.
         profile: Option<String>,
     },
@@ -57,8 +60,6 @@ struct OptionTarget {
     /// Why usage is unknown, for the user.
     note: Option<&'static str>,
 }
-/// The bucket of a ChatGPT seat that spends purchased credits.
-const CREDITS: &str = "credits";
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -139,6 +140,84 @@ fn target(item: &OptionTarget, alias: &str, mode: RouteMode) -> Target {
         alias,
     )
 }
+/// The latest cached usage of a target, and whether a request may cost credits.
+fn current(proxy: &Proxy, item: &OptionTarget) -> (QuotaSnapshot, bool) {
+    let native = |connection| {
+        let usage = proxy.providers.native_usage(connection, &item.spec.model);
+        native_reading(&item.candidate.account, usage)
+    };
+    match &item.transport {
+        Transport::Hosted {
+            context,
+            monthly_budget,
+        } => {
+            let usage = context.usage(&proxy.quota, *monthly_budget, SystemTime::now());
+            (usage.0, false)
+        }
+        Transport::Native { connection, .. } => native(connection),
+        Transport::MeridianFixture { .. } | Transport::ChatgptFixture(_) => {
+            (item.snapshot.clone(), false)
+        }
+    }
+}
+/// The usage of a native account, and whether a request may cost credits.
+fn native_reading(account: &QuotaAccountKey, usage: NativeUsage) -> (QuotaSnapshot, bool) {
+    match usage {
+        NativeUsage::Known {
+            snapshot, spends, ..
+        } => (snapshot, spends),
+        NativeUsage::Unknown(_) => (unavailable(account.clone(), 0), false),
+        NativeUsage::ProfileRequired { spends } => {
+            let mut snapshot = unavailable(account.clone(), 0);
+            if spends {
+                snapshot.buckets.push(credits(SystemTime::now()));
+            }
+            (snapshot, spends)
+        }
+    }
+}
+enum Refusal {
+    /// Nothing is left that the user allowed to use.
+    Spent,
+    /// Only a current reading would show that something is left. Holds the reason.
+    Unread(&'static str),
+}
+/// Whether a request may go to the target now, by the latest cached usage. Every path
+/// that sends asks this, as the provider would serve a request that costs money.
+fn permitted(proxy: &Proxy, item: &OptionTarget) -> Result<(), Refusal> {
+    let (snapshot, spends) = current(proxy, item);
+    let paid = item.candidate.billing == BillingEligibility::PaidAllowed;
+    let budget = match &item.transport {
+        Transport::Hosted { monthly_budget, .. } => monthly_budget.is_some(),
+        _ if spends && !paid => return Err(Refusal::Spent),
+        // Otherwise the provider has its own limits, and unknown usage is no reason.
+        _ => return Ok(()),
+    };
+    // A budget holds whatever the user pays for. Consent covers everything else.
+    let used_up = |b: &QuotaBucket| {
+        b.id == MONTHLY_BUDGET
+            && b.freshness == Freshness::Fresh
+            && b.remaining_percent == Some(0.0)
+    };
+    if budget && snapshot.buckets.iter().any(used_up) {
+        return Err(Refusal::Spent);
+    }
+    if !paid {
+        let mode = RouteMode::Default;
+        let now = SystemTime::now();
+        let counts = Default::default();
+        let state = route_policy::assess(&item.candidate, Some(&snapshot), &counts, mode, now);
+        if state.class == Classification::Exhausted {
+            return Err(Refusal::Spent);
+        }
+    }
+    match snapshot.freshness {
+        Freshness::Fresh => Ok(()),
+        _ if budget => Err(Refusal::Unread("budget_unverified")),
+        _ if !paid => Err(Refusal::Unread("allowance_unverified")),
+        _ => Ok(()),
+    }
+}
 /// The targets with their latest cached usage, paired by position. Two connections may
 /// share an account and still differ, by their budgets.
 fn assessable(proxy: &Proxy, items: &[OptionTarget]) -> (Vec<Candidate>, Vec<QuotaSnapshot>) {
@@ -147,17 +226,10 @@ fn assessable(proxy: &Proxy, items: &[OptionTarget]) -> (Vec<Candidate>, Vec<Quo
         .enumerate()
         .map(|(i, item)| {
             let mut candidate = item.candidate.clone();
-            let mut snapshot = match &item.transport {
-                Transport::Hosted {
-                    context,
-                    monthly_budget,
-                } => {
-                    context
-                        .usage(&proxy.quota, *monthly_budget, SystemTime::now())
-                        .0
-                }
-                _ => item.snapshot.clone(),
-            };
+            let mut snapshot = current(proxy, item).0;
+            if let Err(Refusal::Unread(_)) = permitted(proxy, item) {
+                candidate.billing = BillingEligibility::Excluded;
+            }
             candidate.account.workspace = Some(i.to_string());
             snapshot.account = candidate.account.clone();
             (candidate, snapshot)
@@ -364,15 +436,6 @@ fn prepare_target(
             )?;
             let monthly_budget = connection.monthly_budget_usd;
             let (snapshot, reason) = context.usage(&proxy.quota, monthly_budget, now);
-            // Only a current reading shows that a request spends nothing it may not.
-            if snapshot.freshness != Freshness::Fresh {
-                if monthly_budget.is_some() {
-                    return Err("budget_unverified");
-                }
-                if !paid {
-                    return Err("allowance_unverified");
-                }
-            }
             note = reason;
             let transport = Transport::Hosted {
                 context,
@@ -404,12 +467,13 @@ fn prepare_target(
             };
             let transport = Transport::Native {
                 provider,
+                connection: Box::new(native.connection),
                 profile: native.profile,
             };
             (transport, native.snapshot)
         }
     };
-    Ok(OptionTarget {
+    let item = OptionTarget {
         index: 0,
         branch: "named",
         spec: spec.clone(),
@@ -426,16 +490,22 @@ fn prepare_target(
         },
         snapshot,
         note,
-    })
+    };
+    match permitted(proxy, &item) {
+        Err(Refusal::Unread(reason)) => Err(reason),
+        // A used-up target stays, to say so and when it resets.
+        Ok(()) | Err(Refusal::Spent) => Ok(item),
+    }
 }
 
 struct NativeAccount {
+    connection: Connection,
     profile: Option<String>,
     snapshot: QuotaSnapshot,
     note: Option<&'static str>,
 }
 /// The account that serves a native target. Without a profile that is whichever one
-/// the provider picks, known only by the connection and with unknown usage.
+/// the provider picks, known only by the connection.
 fn native_account(
     proxy: &Proxy,
     connection: &Connection,
@@ -443,81 +513,40 @@ fn native_account(
     mode: RouteMode,
     binding: Option<&Target>,
 ) -> Result<NativeAccount, &'static str> {
-    let unpinned = |note| {
-        let account = QuotaAccountKey {
+    let mut connection = connection.clone();
+    // A session that began without a known profile goes on, and takes the only one.
+    let untied = binding.is_some_and(|target| target.account == spec.connection);
+    if connection.provider == ConnectionProvider::Meridian
+        && connection.profile.is_none()
+        && !untied
+        && let Some(target) = binding
+    {
+        let profile = (proxy.providers).meridian_profile(&target.account, &spec.model)?;
+        connection.profile = Some(profile);
+    }
+    let usage = proxy.providers.native_usage(&connection, &spec.model);
+    let (profile, note) = match &usage {
+        NativeUsage::Known { profile, .. } => (Some(profile.clone()), None),
+        NativeUsage::Unknown(note) => (connection.profile.clone(), Some(*note)),
+        NativeUsage::ProfileRequired { .. } if mode == RouteMode::Default || untied => (
+            None,
+            Some("Meridian has several profiles. Set a profile on the connection."),
+        ),
+        NativeUsage::ProfileRequired { .. } => return Err("profile_required"),
+    };
+    let account = match &profile {
+        Some(profile) => meridian_account(profile),
+        None => QuotaAccountKey {
             provider: format!("{:?}", connection.provider),
             account: spec.connection.clone(),
             workspace: None,
-        };
-        Ok(NativeAccount {
-            profile: None,
-            snapshot: unavailable(account, 0),
-            note: Some(note),
-        })
+        },
     };
-    let mut pinned = connection.clone();
-    if connection.provider == ConnectionProvider::Meridian
-        && connection.profile.is_none()
-        && let Some(target) = binding
-    {
-        if target.account == spec.connection {
-            return unpinned("This session is not tied to a profile.");
-        }
-        pinned.profile = Some(proxy.providers.meridian_profile(&target.account)?);
-    }
-    match (
-        proxy.providers.native_usage(&pinned, &spec.model),
-        pinned.profile,
-    ) {
-        (
-            NativeUsage::Known {
-                profile,
-                mut snapshot,
-                on_credits,
-            },
-            _,
-        ) => {
-            if on_credits {
-                // The plan has nothing left, whatever its windows say.
-                snapshot.buckets.push(QuotaBucket {
-                    id: CREDITS.into(),
-                    scope: Scope::Account,
-                    window: Window::Unknown,
-                    duration: None,
-                    units: Units::Percent,
-                    remaining_percent: Some(0.0),
-                    observed_at: SystemTime::now(),
-                    reset_at: None,
-                    freshness: Freshness::Fresh,
-                });
-            }
-            Ok(NativeAccount {
-                profile: Some(profile),
-                snapshot,
-                note: None,
-            })
-        }
-        (NativeUsage::Unknown(note), Some(profile)) => Ok(NativeAccount {
-            snapshot: unavailable(meridian_account(&profile), 0),
-            profile: Some(profile),
-            note: Some(note),
-        }),
-        (NativeUsage::Unknown(note), None) => unpinned(note),
-        (NativeUsage::ProfileRequired, _) if mode == RouteMode::Default => {
-            unpinned("Meridian has several profiles. Set a profile on the connection.")
-        }
-        (NativeUsage::ProfileRequired, _) => Err("profile_required"),
-    }
-}
-
-/// Whether the target may only spend money that the user did not allow. Its provider
-/// would serve the request, so rproxy has to refuse it.
-fn overspends(item: &OptionTarget) -> bool {
-    item.snapshot.buckets.iter().any(|bucket| {
-        bucket.remaining_percent == Some(0.0)
-            && (bucket.id == crate::openrouter::MONTHLY_BUDGET
-                || (bucket.id == CREDITS
-                    && item.candidate.billing != BillingEligibility::PaidAllowed))
+    Ok(NativeAccount {
+        snapshot: native_reading(&account, usage).0,
+        connection,
+        profile,
+        note,
     })
 }
 
@@ -892,7 +921,10 @@ async fn redispatch(
     payload: Map<String, Value>,
     sent: &[String],
 ) -> Option<(Response, bool)> {
-    if let Transport::Native { provider, profile } = &item.transport {
+    if let Transport::Native {
+        provider, profile, ..
+    } = &item.transport
+    {
         let pinned = profile
             .as_ref()
             .map(|profile| pin(headers, profile).expect("profile names fit a header"));
@@ -1010,6 +1042,15 @@ async fn open_session<'a>(
         entry,
     }))
 }
+/// The answer for a session or a history that has only this target.
+fn refused_by(proxy: &Proxy, item: &OptionTarget, mode: RouteMode, refusal: Refusal) -> Response {
+    match refusal {
+        Refusal::Spent => {
+            exhausted(proxy, std::slice::from_ref(item), mode, 1).unwrap_or_else(no_eligible_route)
+        }
+        Refusal::Unread(_) => target_not_ready(),
+    }
+}
 enum Unfit {
     /// The route no longer has or allows the target, or its credential changed.
     Gone,
@@ -1117,7 +1158,7 @@ pub async fn inference(
         // A bound session stays on its target, which answers for what it cannot
         // carry. One that is only remembered may go to another target.
         let found = match bound_target(proxy, settings, name, binding, requirements) {
-            Ok((_, item)) if !binding.held && overspends(&item) => Err(Unfit::Gone),
+            Ok((_, item)) if !binding.held && permitted(proxy, &item).is_err() => Err(Unfit::Gone),
             Ok(found) => match accepts(&found.1, requirements.protocol, &body) {
                 Err(message) if binding.held => return content_unsupported(message),
                 Err(_) => Err(Unfit::Gone),
@@ -1126,10 +1167,10 @@ pub async fn inference(
             Err(unfit) => Err(unfit),
         };
         match found {
-            Ok((mode, item)) if binding.held && overspends(&item) => {
-                return exhausted(proxy, &[item], mode, 1).unwrap_or_else(no_eligible_route);
-            }
-            Ok(found) => bound_to = Some(found),
+            Ok((mode, item)) => match permitted(proxy, &item) {
+                Err(refusal) if binding.held => return refused_by(proxy, &item, mode, refusal),
+                _ => bound_to = Some((mode, item)),
+            },
             Err(Unfit::Content(message)) => return content_unsupported(message),
             Err(Unfit::Unread) => return target_not_ready(),
             Err(_) if binding.held && identity.state != SessionState::Implicit => {
@@ -1219,9 +1260,8 @@ pub async fn inference(
             && decision.assessments[0].class == Classification::Exhausted
             && !portability::portable(payload, items[0].provider == items[i].provider)
         {
-            if overspends(&items[0]) {
-                return exhausted(proxy, &items[..1], RouteMode::Default, 1)
-                    .unwrap_or_else(no_eligible_route);
+            if let Err(refusal) = permitted(proxy, &items[0]) {
+                return refused_by(proxy, &items[0], RouteMode::Default, refusal);
             }
             i = 0;
         }
@@ -1302,9 +1342,15 @@ pub async fn inference(
                     .iter()
                     .position(|x| old.covers(&target(x, name, mode)));
                 if old.held {
-                    return Some((old.target.clone(), grants(&items[picked?])));
+                    let item = &items[picked?];
+                    let mut target = old.target.clone();
+                    // A session that began without a known account keeps the one it gets.
+                    target
+                        .account
+                        .clone_from(&item.candidate.reservation_account);
+                    return Some((target, grants(item)));
                 }
-                if let Some(i) = picked.filter(|&i| !overspends(&items[i])) {
+                if let Some(i) = picked.filter(|&i| permitted(proxy, &items[i]).is_ok()) {
                     return Some((session_target(&items[i]), grants(&items[i])));
                 }
                 // A request from `default` mode changed the entry just now.

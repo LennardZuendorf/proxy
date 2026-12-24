@@ -154,9 +154,10 @@ def exhausted_first_target(binary):
             assert result['decision']['model'] == 'cloud-second', result
             status, data, _, sent = send(request, 'ordered', protocol='messages')
             assert (status, sent) == (200, ['cloud-second']), (status, data, sent)
-            # `store` marks history that the first provider holds.
+            # `store` marks history that the first provider holds, which may not spend.
+            # `live_usage.py` covers first targets that cannot spend, which do get the request.
             status, data, _, sent = send(request, 'ordered', protocol='messages', extra={'store': True})
-            assert (status, sent) == (429, ['cloud-fixture']), (status, data, sent)
+            assert (status, sent) == (429, []), (status, data, sent)
     finally:
         Fixture.cloud_exhausted = False
 

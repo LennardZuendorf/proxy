@@ -103,8 +103,17 @@ impl Binding {
             && old.model == target.model
             && old.effort == target.effort
             && (old.account == target.account
-                // `default` mode knows a native account only by its connection.
-                || (!self.held && old.account == target.connection))
+                // Without a profile, a native account is known only by its connection.
+                || old.account == target.connection)
+    }
+    /// Whether a held session may go on as this target: the same one, or the same one
+    /// now that its account is known.
+    fn stays(&self, target: &Target) -> bool {
+        let mut old = self.target.clone();
+        if old.account == target.connection {
+            old.account.clone_from(&target.account);
+        }
+        old == *target
     }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -333,7 +342,7 @@ impl SessionRoutes {
             choose(&Self::counts(&next, now, Some(key)), old).ok_or(RouteError::Unavailable)?;
         if target.alias != alias
             || target.mode != mode
-            || old.is_some_and(|b| b.held && b.target != target)
+            || old.is_some_and(|b| b.held && !b.stays(&target))
         {
             return Err(RouteError::ChangedRoute);
         }
@@ -748,6 +757,27 @@ mod tests {
         // From here on a request on a default route leaves the binding alone.
         routes.observe(&key, seen, 3).unwrap();
         assert_eq!(routes.get(&key), Some(binding));
+    }
+    #[test]
+    fn a_held_binding_gains_its_account_once() {
+        let d = tempfile::tempdir().unwrap();
+        let routes = SessionRoutes::open(d.path().join("routes")).unwrap();
+        let key = SessionKey::new("c", "s");
+        let to = |account, model| Target::new("conn", account, model, "", "spread", "alias");
+        let resume = |target: Target| {
+            routes.begin_or_resume(&key, "alias", "spread", false, 1, |_, _| {
+                Some((target, grants()))
+            })
+        };
+        resume(to("conn", "model")).unwrap();
+        assert!(resume(to("account", "other")).is_err());
+        assert_eq!(
+            resume(to("account", "model")).unwrap().target.account,
+            "account"
+        );
+        for account in ["conn", "another"] {
+            assert!(resume(to(account, "model")).is_err(), "{account}");
+        }
     }
     #[test]
     fn another_target_than_the_observed_one_starts_uncommitted() {

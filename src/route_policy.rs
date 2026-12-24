@@ -77,7 +77,7 @@ pub(crate) fn allowance(policy: &PolicyValues, window: Window) -> Option<f64> {
         Window::Unknown => policy.other,
     }
 }
-fn assess(
+pub(crate) fn assess(
     c: &Candidate,
     observation: Option<&QuotaSnapshot>,
     counts: &Counts,
