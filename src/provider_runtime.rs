@@ -1,16 +1,22 @@
 use crate::{
     Proxy,
     hosted::{HostedConnection, HostedError, HostedProvider, ModelCapabilities, Protocol},
-    quota::{Freshness, Observation, QuotaAccountKey, QuotaSnapshot, ReadError},
+    meridian_usage::ProfileUsage,
+    openrouter::NO_BUDGET,
+    quota::{Freshness, Observation, QuotaAccountKey, QuotaCache, QuotaSnapshot, ReadError},
     settings::{Connection, ConnectionProvider, Settings},
 };
 use rig_core::providers::openai::OpenAIConfig;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     fmt::Write,
     hash::{Hash, Hasher},
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicU32, Ordering},
+    },
     time::{Duration, Instant, SystemTime},
 };
 use tokio::{sync::Semaphore, task::JoinSet};
@@ -19,6 +25,8 @@ const CATALOG_INTERVAL: Duration = Duration::from_secs(60);
 const CATALOG_LIFETIME: Duration = Duration::from_secs(300);
 const BOUND_CATALOG_LIFETIME: Duration = Duration::from_secs(900);
 const NATIVE_INTERVAL: Duration = Duration::from_secs(30);
+const MERIDIAN_INTERVAL: Duration = Duration::from_secs(60);
+const USAGE_LIFETIME: Duration = Duration::from_secs(120);
 
 #[derive(Default)]
 struct Catalog {
@@ -31,9 +39,72 @@ pub struct HostedContext {
     pub account: QuotaAccountKey,
     pub generation: u64,
     catalog: RwLock<Catalog>,
+    /// The last readable report on an OpenRouter key. Connections that share a key
+    /// may have different budgets, so each applies its own.
+    key: RwLock<Option<(SystemTime, Value)>>,
 }
 
 impl HostedContext {
+    /// The cached usage of a connection, and why there is none if the provider said so.
+    pub fn usage(
+        &self,
+        cache: &QuotaCache,
+        monthly_budget: Option<f64>,
+        now: SystemTime,
+    ) -> (QuotaSnapshot, Option<&'static str>) {
+        let mut snapshot = cache
+            .snapshot(&self.account, self.generation, now)
+            .unwrap_or_else(|| unavailable(self.account.clone(), self.generation));
+        let mut reason = None;
+        if self.transport.provider() == HostedProvider::Openrouter {
+            snapshot.buckets.clear();
+            snapshot.freshness = Freshness::Unavailable;
+            if let Some((read_at, value)) = &*self.key.read().unwrap() {
+                match self
+                    .transport
+                    .normalize_usage(value, monthly_budget, *read_at)
+                {
+                    Ok(mut seen) => {
+                        seen.age(now);
+                        snapshot.buckets = seen.buckets;
+                        snapshot.freshness = seen.freshness;
+                    }
+                    Err(NO_BUDGET) => reason = Some(NO_BUDGET),
+                    Err(_) => {}
+                }
+            }
+        }
+        (snapshot, reason)
+    }
+
+    async fn read_usage(&self) -> Result<Observation, ReadError> {
+        let failed = |retry_at| ReadError { retry_at };
+        let value = self
+            .transport
+            .read_usage()
+            .await
+            .map_err(|error| match error {
+                HostedError::Throttled { retry_at } | HostedError::Exhausted { retry_at } => {
+                    failed(retry_at)
+                }
+                _ => failed(None),
+            })?;
+        let now = SystemTime::now();
+        let seen = match self.transport.normalize_usage(&value, None, now) {
+            // The report is readable. It only has nothing to measure against.
+            Err(NO_BUDGET) => Observation {
+                buckets: vec![],
+                freshness: Freshness::Unavailable,
+                observed_at: now,
+            },
+            seen => seen.map_err(|_| failed(None))?,
+        };
+        if self.transport.provider() == HostedProvider::Openrouter {
+            *self.key.write().unwrap() = Some((now, value));
+        }
+        Ok(seen)
+    }
+
     pub fn compatible(
         &self,
         model: &str,
@@ -98,9 +169,7 @@ impl HostedSpec {
         };
         let fixture = std::env::var("RPROXY_QUOTA_TEST_BASE_URL").ok();
         // OpenRouter has no included allowance.
-        let included = provider != HostedProvider::Openrouter
-            && connection.included_only_confirmed
-            && fixture.is_some();
+        let included = provider != HostedProvider::Openrouter && connection.included_only_confirmed;
         if !paid && !included {
             return Err("billing_ineligible");
         }
@@ -120,10 +189,7 @@ impl HostedSpec {
         digest.update(endpoint.as_bytes());
         digest.update([0]);
         digest.update(credential.as_bytes());
-        let mut identity = String::from("hosted-v1-");
-        for byte in digest.finalize() {
-            write!(identity, "{byte:02x}").expect("writing to a String cannot fail");
-        }
+        let identity = format!("hosted-v1-{}", hex(&digest.finalize()));
         let account = QuotaAccountKey {
             provider: provider_name,
             account: identity,
@@ -189,10 +255,95 @@ impl NativeSnapshot {
 
 type NativeView = Arc<RwLock<Option<NativeSnapshot>>>;
 
+/// What is known about the usage of a native target.
+pub enum NativeUsage {
+    /// Inference belongs to the same account if it is pinned to this profile.
+    Known {
+        profile: String,
+        snapshot: QuotaSnapshot,
+        /// The seat spends purchased credits.
+        on_credits: bool,
+    },
+    /// Why nothing is known, for the user.
+    Unknown(&'static str),
+    /// Several profiles could serve the model, and the connection names none.
+    ProfileRequired,
+}
+
+/// The last Meridian read, which serves every connection.
+#[derive(Default)]
+struct MeridianUsage {
+    read_at: Option<SystemTime>,
+    profiles: Vec<ProfileUsage>,
+    problem: Option<&'static str>,
+}
+
+impl MeridianUsage {
+    fn current(&self, now: SystemTime) -> bool {
+        self.read_at
+            .is_some_and(|at| now.duration_since(at).unwrap_or_default() <= USAGE_LIFETIME)
+    }
+
+    fn of(&self, connection: &Connection, model: &str, now: SystemTime) -> NativeUsage {
+        if !self.current(now) {
+            return NativeUsage::Unknown(
+                self.problem
+                    .unwrap_or("Usage has not been read from Meridian yet."),
+            );
+        }
+        let gpt = crate::settings::is_gpt(model);
+        let mut candidates = self.profiles.iter().filter(|p| match &connection.profile {
+            Some(name) => p.id == *name,
+            None => p.chatgpt == gpt,
+        });
+        let Some(profile) = candidates.next() else {
+            return NativeUsage::Unknown("Meridian reports no usage for this profile.");
+        };
+        if candidates.next().is_some() {
+            return NativeUsage::ProfileRequired;
+        }
+        let Some(seen) = profile.snapshot(model, now) else {
+            return NativeUsage::Unknown("This profile does not serve the model.");
+        };
+        NativeUsage::Known {
+            profile: profile.id.clone(),
+            snapshot: QuotaSnapshot {
+                account: meridian_account(&profile.id),
+                generation: 0,
+                buckets: seen.buckets,
+                freshness: seen.freshness,
+                blocks: vec![],
+            },
+            on_credits: profile.on_credits,
+        }
+    }
+}
+
+/// An opaque account for a profile, whose ID may be an e-mail address.
+pub fn meridian_account(profile: &str) -> QuotaAccountKey {
+    let mut digest = Sha256::new();
+    digest.update(b"rproxy-meridian-profile-v1\0");
+    digest.update(profile.as_bytes());
+    QuotaAccountKey {
+        provider: "Meridian".into(),
+        account: format!("meridian-v1-{}", hex(&digest.finalize())),
+        workspace: None,
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut text = String::new();
+    for byte in bytes {
+        write!(text, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    text
+}
+
 #[derive(Clone, Default)]
 pub struct ProviderRuntime {
     hosted: Arc<RwLock<HashMap<QuotaAccountKey, Arc<HostedContext>>>>,
     native: Arc<RwLock<HashMap<NativeKey, NativeView>>>,
+    meridian: Arc<RwLock<MeridianUsage>>,
     paid_go: Arc<Mutex<HashSet<QuotaAccountKey>>>,
 }
 
@@ -210,7 +361,6 @@ impl ProviderRuntime {
         {
             return Err("billing_ineligible");
         }
-        check_budget(connection)?;
         self.hosted
             .read()
             .unwrap()
@@ -219,10 +369,38 @@ impl ProviderRuntime {
             .ok_or("catalog_pending")
     }
 
-    pub fn native(&self, connection: &Connection) -> Option<NativeSnapshot> {
+    /// The verified account of a native fixture. `None` outside fixtures.
+    pub fn native_fixture(
+        &self,
+        connection: &Connection,
+    ) -> Option<Result<NativeSnapshot, &'static str>> {
         let key = NativeKey::for_connection(connection)?;
-        let view = self.native.read().unwrap().get(&key).cloned()?;
-        view.read().unwrap().clone()
+        let view = self.native.read().unwrap().get(&key).cloned();
+        let snapshot = view.and_then(|view| view.read().unwrap().clone());
+        Some(snapshot.ok_or("account_unverified"))
+    }
+
+    /// The cached usage of the account that serves a model on a native connection.
+    pub fn native_usage(&self, connection: &Connection, model: &str) -> NativeUsage {
+        if connection.provider != ConnectionProvider::Meridian {
+            return NativeUsage::Unknown("The ChatGPT login does not report usage.");
+        }
+        self.meridian
+            .read()
+            .unwrap()
+            .of(connection, model, SystemTime::now())
+    }
+
+    /// The profile behind an account that `meridian_account` made.
+    pub fn meridian_profile(&self, account: &str) -> Result<String, &'static str> {
+        let usage = self.meridian.read().unwrap();
+        let known = (usage.profiles.iter()).find(|p| meridian_account(&p.id).account == account);
+        match known {
+            Some(profile) => Ok(profile.id.clone()),
+            None if usage.current(SystemTime::now()) => Err("profile_missing"),
+            None if usage.problem.is_some() => Err("usage_unreadable"),
+            None => Err("account_unverified"),
+        }
     }
 
     pub fn record_paid_go(&self, account: QuotaAccountKey) {
@@ -235,6 +413,7 @@ impl ProviderRuntime {
         let mut tasks = JoinSet::new();
         let mut hosted_tasks = HashMap::new();
         let mut native_tasks = HashMap::new();
+        let mut meridian_task: Option<tokio::task::AbortHandle> = None;
         let mut generation = 0;
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -244,7 +423,21 @@ impl ProviderRuntime {
             let Ok(settings) = crate::settings::load() else {
                 continue;
             };
-            let (hosted, native) = desired(&settings);
+            let Desired {
+                hosted,
+                native,
+                meridian,
+            } = desired(&settings);
+
+            if !meridian {
+                if let Some(task) = meridian_task.take() {
+                    task.abort();
+                    *self.meridian.write().unwrap() = MeridianUsage::default();
+                }
+            } else if meridian_task.is_none() {
+                let task = refresh_meridian(self.meridian.clone(), proxy.clone());
+                meridian_task = Some(tasks.spawn(task));
+            }
 
             {
                 let mut entries = self.hosted.write().unwrap();
@@ -280,12 +473,12 @@ impl ProviderRuntime {
                         account: account.clone(),
                         generation,
                         catalog: RwLock::new(Catalog::default()),
+                        key: RwLock::default(),
                     });
                     entries.insert(account.clone(), context.clone());
                     let task = tasks.spawn(refresh_hosted(
                         context,
                         proxy.quota.clone(),
-                        spec.fixture.is_some(),
                         catalogs.clone(),
                         quota.clone(),
                     ));
@@ -320,17 +513,17 @@ impl ProviderRuntime {
     }
 }
 
-/// Nothing reads what a connection spent yet, so a budget cannot be checked.
-fn check_budget(connection: &Connection) -> Result<(), &'static str> {
-    match connection.monthly_budget_usd {
-        Some(_) => Err("budget_unverified"),
-        None => Ok(()),
-    }
+/// What the routes need read.
+struct Desired {
+    hosted: HashMap<QuotaAccountKey, HostedSpec>,
+    native: HashSet<NativeKey>,
+    meridian: bool,
 }
 
-fn desired(settings: &Settings) -> (HashMap<QuotaAccountKey, HostedSpec>, HashSet<NativeKey>) {
+fn desired(settings: &Settings) -> Desired {
     let mut hosted = HashMap::new();
     let mut native = HashSet::new();
+    let mut meridian = false;
     for route in settings.routes.values() {
         for target in route.all_targets() {
             let Some(connection) = settings.connections.get(&target.connection) else {
@@ -338,6 +531,8 @@ fn desired(settings: &Settings) -> (HashMap<QuotaAccountKey, HostedSpec>, HashSe
             };
             if let Some(key) = NativeKey::for_connection(connection) {
                 native.insert(key);
+            } else if connection.provider == ConnectionProvider::Meridian {
+                meridian = true;
             }
             if let Ok(spec) = HostedSpec::new(connection, connection.allow_paid && route.allow_paid)
             {
@@ -345,13 +540,21 @@ fn desired(settings: &Settings) -> (HashMap<QuotaAccountKey, HostedSpec>, HashSe
             }
         }
     }
-    (hosted, native)
+    Desired {
+        hosted,
+        native,
+        meridian,
+    }
+}
+
+/// How long to wait after this many failed reads in a row.
+fn backoff(interval: Duration, failures: u32) -> Duration {
+    (interval * 2_u32.pow(failures.min(8))).min(Duration::from_secs(120).max(interval))
 }
 
 async fn refresh_hosted(
     context: Arc<HostedContext>,
-    quota: crate::quota::QuotaCache,
-    fixture: bool,
+    quota: QuotaCache,
     catalogs: Arc<Semaphore>,
     quota_reads: Arc<Semaphore>,
 ) {
@@ -375,16 +578,15 @@ async fn refresh_hosted(
             }
         },
         async {
-            if !fixture {
-                return;
-            }
             let interval = if context.transport.provider() == HostedProvider::Ollama {
                 Duration::from_secs(60)
             } else {
                 Duration::from_secs(30)
             };
+            let failures = Arc::new(AtomicU32::new(0));
             loop {
-                let transport = context.transport.clone();
+                let reader = context.clone();
+                let failed = failures.clone();
                 let quota_reads = quota_reads.clone();
                 quota
                     .get_or_refresh(
@@ -398,20 +600,51 @@ async fn refresh_hosted(
                                 .acquire()
                                 .await
                                 .expect("runtime owns quota semaphore");
-                            transport.quota().await.map_err(|error| ReadError {
-                                retry_at: match error {
-                                    HostedError::Throttled { retry_at }
-                                    | HostedError::Exhausted { retry_at } => retry_at,
-                                    _ => None,
-                                },
-                            })
+                            let read = reader.read_usage().await;
+                            match read {
+                                Ok(_) => failed.store(0, Ordering::Relaxed),
+                                Err(_) => {
+                                    failed.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            read
                         },
                     )
                     .await;
-                tokio::time::sleep(interval).await;
+                tokio::time::sleep(backoff(interval, failures.load(Ordering::Relaxed))).await;
             }
         }
     );
+}
+
+async fn refresh_meridian(usage: Arc<RwLock<MeridianUsage>>, proxy: Proxy) {
+    let mut failures = 0;
+    loop {
+        let read =
+            crate::meridian::usage(&proxy.client, proxy.meridian, proxy.api_key.as_ref()).await;
+        let delay = match read {
+            Ok(profiles) => {
+                failures = 0;
+                *usage.write().unwrap() = MeridianUsage {
+                    read_at: Some(SystemTime::now()),
+                    profiles,
+                    problem: None,
+                };
+                MERIDIAN_INTERVAL
+            }
+            // The last good reading stays until it is stale.
+            Err(problem) => {
+                failures += 1;
+                let old = usage.write().unwrap().problem.replace(problem);
+                if old != Some(problem) {
+                    eprintln!("{problem}");
+                }
+                // Meridian may only be starting, so the first retries come soon.
+                backoff(Duration::from_secs(4), failures)
+            }
+        };
+        tokio::time::sleep(delay).await;
+    }
 }
 
 async fn refresh_native(
@@ -515,6 +748,7 @@ mod tests {
             },
             generation: 1,
             catalog: RwLock::new(Catalog::default()),
+            key: RwLock::default(),
         };
         let admits = |model, bound, age| {
             context.compatible(model, Protocol::Responses, false, None, bound, now + age)
@@ -566,5 +800,66 @@ mod tests {
             admits("exact-model", true, Duration::ZERO),
             Err("model_not_found")
         );
+    }
+
+    #[test]
+    fn usage_ages_until_a_readable_report_replaces_it() {
+        let now = SystemTime::now();
+        let later = |seconds| now + Duration::from_secs(seconds);
+        let context = HostedContext {
+            transport: HostedConnection::new(
+                HostedProvider::Openrouter,
+                "fixture-api",
+                Some("http://127.0.0.1:8000"),
+            )
+            .unwrap(),
+            account: meridian_account("any"),
+            generation: 1,
+            catalog: RwLock::default(),
+            key: RwLock::default(),
+        };
+        let cache = QuotaCache::default();
+        let freshness = |budget, at| context.usage(&cache, budget, at).0.freshness;
+        assert_eq!(freshness(Some(20.0), now), Freshness::Unavailable);
+        let unlimited = json!({"data": {"limit": null, "usage_monthly": 5}});
+        *context.key.write().unwrap() = Some((now, unlimited));
+        assert_eq!(freshness(Some(20.0), later(120)), Freshness::Fresh);
+        assert_eq!(freshness(Some(20.0), later(121)), Freshness::Stale);
+        // Each connection applies its own budget to the key they share.
+        let left = |budget| context.usage(&cache, budget, now).0.buckets[0].remaining_percent;
+        assert_eq!((left(Some(20.0)), left(Some(5.0))), (Some(75.0), Some(0.0)));
+        assert_eq!(context.usage(&cache, None, now).1, Some(NO_BUDGET));
+
+        let body = json!({"profiles": [{"id": "work", "fetchedAt": 1,
+            "windows": [{"type": "five_hour", "utilization": 0.5}]}]});
+        let mut usage = MeridianUsage {
+            read_at: Some(now),
+            profiles: crate::meridian_usage::parse(&body, now).unwrap(),
+            problem: Some("unreadable"),
+        };
+        let connection = Connection::new(ConnectionProvider::Meridian);
+        let of = |usage: &MeridianUsage, at| usage.of(&connection, "claude-opus-5-6", at);
+        // A failed read leaves the last good one alone until that is stale.
+        assert!(matches!(
+            of(&usage, later(120)),
+            NativeUsage::Known { profile, .. } if profile == "work"
+        ));
+        assert!(matches!(
+            of(&usage, later(121)),
+            NativeUsage::Unknown("unreadable")
+        ));
+        usage.profiles.push(usage.profiles[0].clone());
+        assert!(matches!(of(&usage, now), NativeUsage::ProfileRequired));
+    }
+
+    #[test]
+    fn failing_reads_back_off() {
+        let delays = |interval: u64| {
+            [0, 1, 2, 3, 9, u32::MAX]
+                .map(|failures| backoff(Duration::from_secs(interval), failures).as_secs())
+        };
+        assert_eq!(delays(30), [30, 60, 120, 120, 120, 120]);
+        assert_eq!(delays(60), [60, 120, 120, 120, 120, 120]);
+        assert_eq!(delays(4), [4, 8, 16, 32, 120, 120]);
     }
 }

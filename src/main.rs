@@ -5,10 +5,12 @@ mod hosted;
 mod install;
 mod menu;
 mod meridian;
+mod meridian_usage;
 mod migrate;
 mod named_routes;
 mod ollama_cloud;
 mod opencode_go;
+mod openrouter;
 mod portability;
 mod provider_runtime;
 mod provider_setup;
@@ -89,6 +91,26 @@ fn address(variable: &str, default: &str) -> Result<SocketAddr, Box<dyn Error>> 
     Ok(address)
 }
 
+const MERIDIAN_ADDR: &str = "127.0.0.1:3456";
+
+fn meridian_key() -> Result<Option<HeaderValue>, &'static str> {
+    match env::var("MERIDIAN_API_KEY") {
+        Ok(value) if !value.is_empty() => {
+            let mut key = HeaderValue::from_str(&value).map_err(|_| "Invalid MERIDIAN_API_KEY.")?;
+            key.set_sensitive(true);
+            Ok(Some(key))
+        }
+        Ok(_) | Err(env::VarError::NotPresent) => Ok(None),
+        Err(_) => Err("Invalid MERIDIAN_API_KEY."),
+    }
+}
+
+fn http_client() -> HttpClient {
+    Client::builder(TokioExecutor::new())
+        .retry_canceled_requests(false)
+        .build_http()
+}
+
 // A peer can nominate additional hop-by-hop fields in any Connection header.
 fn strip_hop_headers(headers: &mut HeaderMap) {
     let nominated: Vec<_> = headers
@@ -129,7 +151,7 @@ async fn run(
     control: &service::Control,
 ) -> Result<(), Box<dyn Error>> {
     let listen = address("PROXY_ADDR", "127.0.0.1:8788")?;
-    let meridian = address("MERIDIAN_ADDR", "127.0.0.1:3456")?;
+    let meridian = address("MERIDIAN_ADDR", MERIDIAN_ADDR)?;
     if listen == meridian {
         return Err("PROXY_ADDR and MERIDIAN_ADDR must differ".into());
     }
@@ -144,22 +166,12 @@ async fn run(
         .flat_map(settings::RouteConfig::all_targets)
         .filter_map(|target| settings.connections.get(&target.connection))
         .any(|connection| connection.provider == settings::ConnectionProvider::Meridian);
-    let api_key = match env::var("MERIDIAN_API_KEY") {
-        Ok(value) if !value.is_empty() => {
-            let mut key = HeaderValue::from_str(&value).map_err(|_| "Invalid MERIDIAN_API_KEY.")?;
-            key.set_sensitive(true);
-            Some(key)
-        }
-        Ok(_) | Err(env::VarError::NotPresent) => None,
-        Err(_) => return Err("Invalid MERIDIAN_API_KEY.".into()),
-    };
+    let api_key = meridian_key()?;
     let listener = tokio::net::TcpListener::bind(listen).await?;
     if listener.local_addr()? == meridian {
         return Err("Proxy listener collides with MERIDIAN_ADDR.".into());
     }
-    let client = Client::builder(TokioExecutor::new())
-        .retry_canceled_requests(false)
-        .build_http();
+    let client = http_client();
     let mut verified = false;
     if uses_meridian {
         match meridian::prepare(&client, meridian, api_key.as_ref(), owned).await {

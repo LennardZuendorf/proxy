@@ -337,18 +337,21 @@ fn percentage(value: f64) -> bool {
     (0.0..=100.0).contains(&value)
 }
 
+/// Whether Meridian serves this model from a ChatGPT seat instead of a Claude profile.
+pub fn is_gpt(model: &str) -> bool {
+    ["gpt-", "chatgpt-", "codex"]
+        .iter()
+        .any(|prefix| model.starts_with(prefix))
+        || model
+            .strip_prefix('o')
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+}
+
 /// ChatGPT models speak only the Responses API, whichever connection serves them.
 pub fn responses_only(connection: &Connection, model: &str) -> bool {
     match connection.provider {
         ConnectionProvider::Chatgpt => true,
-        ConnectionProvider::Meridian => {
-            ["gpt-", "chatgpt-", "codex"]
-                .iter()
-                .any(|prefix| model.starts_with(prefix))
-                || model
-                    .strip_prefix('o')
-                    .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
-        }
+        ConnectionProvider::Meridian => is_gpt(model),
         ConnectionProvider::Ollama
         | ConnectionProvider::OpencodeGo
         | ConnectionProvider::Openrouter => false,

@@ -18,6 +18,9 @@ class Provider(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if self.path == "/v1/usage/quota/all":
+            self.send_error(404)
+            return
         assert self.path == "/v1/models"
         self.server.gets += 1
         self.send_response(self.server.catalog_status)

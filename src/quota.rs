@@ -19,13 +19,6 @@ pub enum Scope {
     #[allow(dead_code)] // Reserved for model-scoped provider quotas.
     Models(Vec<String>),
     /// Limits only the models of one family, such as `opus`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "constructed by the live usage reads added in Task 7"
-        )
-    )]
     Family(String),
     #[allow(dead_code)] // Reserved for API-scoped provider quotas.
     Api,
@@ -42,13 +35,6 @@ pub enum Window {
     Weekly,
     Monthly,
     /// A money budget, which has no time allowance.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "constructed by the live usage reads added in Task 7"
-        )
-    )]
     Budget,
     Unknown,
 }

@@ -665,15 +665,12 @@ def observed_targets_never_conflict(binary):
                     assert g.post(route, plain) == (200, None, model), session
             for route in ('native', 'auto'):
                 g.route(route, g.routes[route]['targets'], 'intelligent')
-            # No account of this connection is verified, so this target is not ready.
-            for session, plain, headers in sessions('native'):
-                assert g.lookup('native', plain) == 'bound'
-                assert g.post('native', headers) == (503, None, None), session
-                assert not g.entries(session)[0][1]['held'], session
-            # Only default mode can use `auto`.
-            for session, plain, headers in sessions('auto'):
-                assert g.lookup('auto', plain) == 'bound'
-                assert g.post('auto', headers) == (200, '1', 'cloud-fixture'), session
+            # Unknown usage excludes no native target, and every mode can use `auto`.
+            for route, model in (('native', 'claude-fixture'), ('auto', 'claude-opus-4-8')):
+                for session, plain, headers in sessions(route):
+                    assert g.lookup(route, plain) == 'bound'
+                    assert g.post(route, headers) == (200, '1', model), session
+                    assert g.entries(session)[0][1]['held'], session
 
         # The new order would choose the other target.
         g.route('tier', BOTH[::-1], 'intelligent')

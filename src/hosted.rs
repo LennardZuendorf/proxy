@@ -359,24 +359,33 @@ impl HostedConnection {
         .await
         .map_err(|_| HostedError::Unavailable)?
     }
-    pub async fn quota(&self) -> Result<Observation, HostedError> {
+    /// The provider's own usage report, for `normalize_usage`.
+    pub async fn read_usage(&self) -> Result<Value, HostedError> {
         let path = match self.provider {
             HostedProvider::Ollama => "/api/balance",
             HostedProvider::Go => "/inference/go/v1/usage",
-            // Not read yet, so its usage is unknown.
-            HostedProvider::Openrouter => return Err(HostedError::Unavailable),
+            HostedProvider::Openrouter => "/v1/key",
         };
-        let value = tokio::time::timeout(Duration::from_secs(15), self.get(path, LIMIT))
+        tokio::time::timeout(Duration::from_secs(15), self.get(path, LIMIT))
             .await
-            .map_err(|_| HostedError::Unavailable)??;
-        let now = SystemTime::now();
+            .map_err(|_| HostedError::Unavailable)?
+    }
+    /// Only OpenRouter connections have a monthly budget.
+    pub fn normalize_usage(
+        &self,
+        value: &Value,
+        monthly_budget: Option<f64>,
+        now: SystemTime,
+    ) -> Result<Observation, &'static str> {
         match self.provider {
             HostedProvider::Ollama => {
-                crate::ollama_cloud::normalize_balance(&value, now).map(|x| x.observation)
+                crate::ollama_cloud::normalize_balance(value, now).map(|x| x.observation)
             }
-            _ => crate::opencode_go::normalize_usage(&value, now),
+            HostedProvider::Go => crate::opencode_go::normalize_usage(value, now),
+            HostedProvider::Openrouter => {
+                crate::openrouter::normalize_key(value, monthly_budget, now)
+            }
         }
-        .map_err(|_| HostedError::InvalidResponse)
     }
     /// Whether this provider takes the body, or what is wrong with it. Sends nothing.
     pub fn accepts(&self, protocol: Protocol, body: &Value) -> Result<(), &'static str> {
@@ -550,6 +559,19 @@ async fn limited_json(mut response: reqwest::Response, limit: usize) -> Result<V
         bytes.extend_from_slice(&chunk);
     }
     serde_json::from_slice(&bytes).map_err(|_| HostedError::InvalidResponse)
+}
+/// The year, month and day of a day count since 1970.
+pub(crate) fn civil(days: u64) -> (u64, u64, u64) {
+    // In 400-year eras that start on 1 March.
+    let z = days + 719_468;
+    let (era, doe) = (z / 146_097, z % 146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    (year, month, day)
 }
 /// Parse the UTC RFC3339 timestamps supplied by the quota endpoints.
 pub fn timestamp(value: &Value) -> Option<SystemTime> {

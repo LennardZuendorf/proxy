@@ -172,9 +172,10 @@ def run(binary):
                     settings['routes']['smart']['preferred'][0]['model'] = 'new-cloud-model'
                     config.write_text(json.dumps(settings))
                     _, explain = request('GET', '/internal/routes/explain?alias=smart')
-                    assert explain['decision']['model'] == 'new-cloud-model', explain
+                    # The catalog has the model. Without `allow_paid` it also needs a reading.
+                    assert explain['decision'] is None, explain
                     assert explain['candidates'][0]['quota_freshness'] == 'unavailable', explain
-                    assert explain['candidates'][0]['reason'] == 'unknown_quota', explain
+                    assert explain['candidates'][0]['reason'] == 'allowance_unverified', explain
                 finally:
                     proc.terminate()
                     proc.wait(timeout=5)

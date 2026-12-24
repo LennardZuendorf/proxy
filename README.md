@@ -134,11 +134,17 @@ Named routes can use `ollama-cloud` and `opencode-go` connections in the same se
 }
 ```
 
-An `openrouter` connection uses `OPENROUTER_API_KEY` by default. OpenRouter bills every call, so it always needs `"allow_paid": true` on both the connection and the route. A connection with `monthly_budget_usd` is not used yet, because rproxy cannot read its spending. When OpenRouter reports spent credits or a key limit, the request goes to the next target and the connection counts as exhausted for a minute. OpenRouter stores no responses, so `store: true` and `previous_response_id` are refused.
+An `openrouter` connection uses `OPENROUTER_API_KEY` by default. OpenRouter bills every call, so it always needs `"allow_paid": true` on both the connection and the route. `monthly_budget_usd` on the connection stops new requests once the key has spent that much in the calendar month (UTC), and also while the spending cannot be read. Requests already running can overshoot it, so set a limit on the key itself for a hard cap. When OpenRouter reports spent credits or a key limit, the request goes to the next target and the connection counts as exhausted for a minute. OpenRouter stores no responses, so `store: true` and `previous_response_id` are refused.
 
 Targets that cannot carry a request, for example one with an image, are skipped. If no target can carry it, or the session is bound to one that cannot, the request gets a 400 that says why.
 
-Live included-only routing and quota forecasts remain disabled until provider identity and billing are verified. Live hosted dispatch currently requires `"allow_paid": true` on both the connection and the route. This explicitly permits paid usage. Fixture verification is synthetic and does not prove a live account. `quota verify` reads quota. Adding `--inference` tests both inference transports only against the fixture, and live inference verification is blocked.
+The daemon reads the usage of the connections that routes use in the background: Meridian and Ollama Cloud every 60 seconds, OpenCode Go and OpenRouter every 30. A reading older than 120 seconds counts as unknown. Unknown usage does not exclude a Claude or ChatGPT target.
+
+- **Ollama Cloud and OpenCode Go** need `"allow_paid": true` on both the connection and the route, or `"included_only_confirmed": true` on the connection. With the confirmation alone they run only while a current reading shows included allowance left (`allowance_unverified` otherwise).
+- **Claude and ChatGPT usage** comes from Meridian 1.83.0 or newer. If Meridian has several profiles of one provider, set `profile` on the connection. Without it, `default` routes run with unknown usage and the other modes exclude the target (`profile_required`). A ChatGPT seat that spends purchased credits counts as exhausted, unless `allow_paid` is set on both levels.
+- **The built-in ChatGPT login** reports no usage, so it is always unknown.
+
+`quota verify` makes one read-only usage check of a connection, for all five providers, and needs no running server. No provider has been checked against a live account yet. Adding `--inference` tests both inference transports of Ollama Cloud, OpenCode Go or OpenRouter, only against the fixture. Live inference verification is blocked.
 
 ```sh
 rproxy quota verify cloud --json
@@ -162,11 +168,12 @@ python3 tests/quota_routing.py target/debug/rproxy
 python3 tests/smart_quota_routing.py target/debug/rproxy
 python3 tests/corrupt_session_store.py target/debug/rproxy
 python3 tests/native_quota_routing.py target/debug/rproxy
+python3 tests/live_usage.py target/debug/rproxy
 python3 tests/smoke_claude_code.py target/debug/rproxy
 python3 tests/smoke_omp_opencode.py target/debug/rproxy
 ```
 
-The native routing fixtures verify a pinned Claude profile and direct ChatGPT workspace using fixture-only flags. Live native forecasts remain gated. The two smoke tests run installed clients on macOS with temporary configuration and a sandbox closed to external connections. They cover Messages requests and client-owned Read tool loops.
+The native routing fixtures verify a pinned Claude profile and direct ChatGPT workspace using fixture-only flags. `live_usage.py` runs the reads that a real daemon makes, against loopback servers. The two smoke tests run installed clients on macOS with temporary configuration and a sandbox closed to external connections. They cover Messages requests and client-owned Read tool loops.
 
 ## Native local plugin installation
 
