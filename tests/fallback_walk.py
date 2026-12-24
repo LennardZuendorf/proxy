@@ -15,6 +15,8 @@ GPT = ('/responses', 'gpt-fixture')
 GO = ('/inference/go/openai/v1/responses', 'go-fixture')
 A = ('/v1/responses', 'cloud-a')
 B = ('/v1/responses', 'cloud-b')
+CUSTOM_TOOL = [{'type': 'custom_tool_call', 'call_id': 'c', 'name': 'f', 'input': 'x'},
+               {'type': 'custom_tool_call_output', 'call_id': 'c', 'output': 'ok'}]
 REASONING = [{'type': 'reasoning', 'summary': [], 'encrypted_content': 'fixture-opaque'},
              {'role': 'user', 'content': [{'type': 'input_text', 'text': 'go on'}]}]
 
@@ -74,6 +76,26 @@ class Fixture(BaseHTTPRequestHandler):
             pass  # The router gave up on a held request.
 
 
+def broker(home):
+    """Stands in for Codex so session routing can verify the ChatGPT account."""
+    path = home / 'broker'
+    path.write_text(f'''#!{sys.executable}
+import json, sys, time
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get('method')
+    if method == 'initialized':
+        continue
+    result = {{}}
+    if method == 'account/rateLimits/read':
+        window = lambda minutes: {{'usedPercent': 10, 'windowDurationMins': minutes, 'resetsAt': int(time.time()) + minutes * 60}}
+        result = {{'fixtureAccountId': 'fixture', 'rateLimits': {{'primary': window(300), 'secondary': window(10080)}}}}
+    print(json.dumps({{'id': request['id'], 'result': result}}), flush=True)
+''')
+    path.chmod(0o755)
+    return path
+
+
 def run(binary):
     server = ThreadingHTTPServer(('127.0.0.1', 0), Fixture)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -98,6 +120,9 @@ def run(binary):
                     'hosted': {'preferred': [go, a, b]},
                     'session': {'mode': 'intelligent', 'preferred': [go, a, b]},
                     'pinned': {'mode': 'pinned', 'preferred': [go, a]},
+                    'to-gpt': {'preferred': [go, gpt]},
+                    'skip': {'preferred': [go, gpt, a]},
+                    'session-gpt': {'mode': 'intelligent', 'preferred': [go, gpt]},
                     'consent': {'preferred': [go, {'connection': 'unconfirmed', 'model': 'cloud-b'}, a]},
                 },
             }))
@@ -109,7 +134,8 @@ def run(binary):
                    'PROXY_ADDR': f'127.0.0.1:{port}', 'RPROXY_QUOTA_TEST_BASE_URL': base,
                    'CHATGPT_API_BASE': base, 'CHATGPT_ACCOUNT_ID': 'fixture',
                    'CHATGPT_ACCESS_TOKEN': 'fixture-chatgpt-secret',
-                   'OLLAMA_API_KEY': 'fixture-ollama-secret', 'OPENCODE_API_KEY': 'fixture-go-secret'}
+                   'OLLAMA_API_KEY': 'fixture-ollama-secret', 'OPENCODE_API_KEY': 'fixture-go-secret',
+                   'RPROXY_CODEX_FIXTURE': str(broker(Path(home)))}
             with subprocess.Popen([binary], env=env) as proc:
                 try:
                     check(port, proc, config.with_name('session-routes.json'))
@@ -132,25 +158,26 @@ def check(port, proc, bindings):
         finally:
             conn.close()
 
-    def post(route, codes, input='hello', session='fixture-session', state=None):
+    def post(route, codes, input='hello', session='fixture-session', state=None, stream=True):
         Fixture.codes = codes
         Fixture.calls.clear()
         headers = {'Content-Type': 'application/json', 'x-rproxy-session': session}
         if state:
             headers['x-rproxy-session-state'] = state
-        status, _, bound = request('POST', '/v1/responses', {'model': route, 'input': input, 'store': False, 'stream': True}, headers)
+        status, _, bound = request('POST', '/v1/responses', {'model': route, 'input': input, 'store': False, 'stream': stream}, headers)
         return status, list(Fixture.calls), bound
 
-    for _ in range(200):
-        try:
-            rows = json.loads(request('GET', '/internal/routes/explain?alias=session')[1])['candidates']
-            if len(rows) == 3 and all(row['classification'] == 'healthy' for row in rows):
-                break
-        except OSError:
-            assert proc.poll() is None, 'router exited at startup'
-        time.sleep(.025)
-    else:
-        raise AssertionError('fixture catalog and quota did not become ready')
+    for alias, count in (('session', 3), ('session-gpt', 2)):
+        for _ in range(200):
+            try:
+                rows = json.loads(request('GET', f'/internal/routes/explain?alias={alias}')[1])['candidates']
+                if len(rows) == count and all(row['classification'] == 'healthy' for row in rows):
+                    break
+            except OSError:
+                assert proc.poll() is None, 'router exited at startup'
+            time.sleep(.025)
+        else:
+            raise AssertionError(('fixture catalog and quota did not become ready', alias))
 
     def expect(want_status, want_calls, *args, **kwargs):
         status, calls, _ = post(*args, **kwargs)
@@ -169,6 +196,10 @@ def check(port, proc, bindings):
     expect(503, [GPT], 'walk', {'gpt-fixture': 503}, input=REASONING)
     expect(200, [GPT], 'walk', {}, input=REASONING)
     expect(503, [GO], 'pinned', {'go-fixture': 503})
+    # A target that rproxy would reject itself is not a fallback target.
+    expect(429, [GPT], 'walk', {'gpt-fixture': 429}, input=CUSTOM_TOOL)
+    expect(503, [GO], 'to-gpt', {'go-fixture': 503}, stream=False)
+    expect(200, [GO, A], 'skip', {'go-fixture': 503}, stream=False)
     # A target without billing consent is never reached by falling back.
     expect(200, [GO, A], 'consent', {'go-fixture': 503})
 
@@ -183,10 +214,19 @@ def check(port, proc, bindings):
     # A bound session does not move.
     expect(503, [B], 'session', {'cloud-b': 503}, session='walked', state='continue')
 
-    status, calls, bound = post('session', {'go-fixture': 429, 'cloud-a': 429, 'cloud-b': 503}, session='failed', state='new')
-    assert (status, calls, bound) == (503, [GO, A, B], None), (status, calls, bound)
-    failed = binding('failed')
-    assert not failed['committed'] and failed['reservations'] == [] and failed['lease_until'] == 0, failed
+    # A definitive last rejection releases the reservation; an ambiguous one keeps it.
+    for session, last, released in (('rejected', 429, True), ('unknown', 503, False), ('lost', 'drop', False)):
+        status, calls, bound = post('session', {'go-fixture': 503, 'cloud-a': 429, 'cloud-b': last}, session=session, state='new')
+        assert (status, calls, bound) == (502 if last == 'drop' else last, [GO, A, B], None), (status, calls, bound)
+        failed = binding(session)
+        assert not failed['committed'] and failed['target']['model'] == 'cloud-b', failed
+        assert (failed['reservations'] == []) == released and (failed['lease_until'] == 0) == released, failed
+
+    # With no compatible target left, the binding stays on the one that answered.
+    status, calls, bound = post('session-gpt', {'go-fixture': 503}, session='stays', state='new', stream=False)
+    assert (status, calls, bound) == (503, [GO], None), (status, calls, bound)
+    stays = binding('stays')
+    assert stays['target']['model'] == 'go-fixture' and stays['lease_until'] > 0, stays
 
     # A client that goes away ends the walk.
     Fixture.codes = {'gpt-fixture': 'hold'}

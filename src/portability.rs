@@ -3,7 +3,7 @@ use serde_json::{Map, Value};
 
 /// History that points at state the first provider holds.
 pub(crate) fn stored(payload: &Map<String, Value>) -> bool {
-    ["previous_response_id", "conversation", "prompt"]
+    ["previous_response_id", "conversation"]
         .iter()
         .any(|key| payload.get(*key).is_some_and(|v| !v.is_null()))
         || payload.get("store") == Some(&Value::Bool(true))
@@ -36,7 +36,8 @@ fn provider_bound(value: &Value) -> bool {
 /// encrypted reasoning, and every tool result follows its call. Messages history
 /// moves within a provider, and to another one only without tool or thinking blocks.
 pub(crate) fn portable(payload: &Map<String, Value>, same_provider: bool) -> bool {
-    if stored(payload) {
+    // A stored prompt may not exist elsewhere, though it is not stored history.
+    if stored(payload) || payload.get("prompt").is_some_and(|v| !v.is_null()) {
         return false;
     }
     let Some(input) = payload.get("input") else {

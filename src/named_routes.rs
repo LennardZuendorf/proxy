@@ -1,6 +1,6 @@
 use crate::{
     Proxy, api_error,
-    hosted::{HostedConnection, HostedError, HostedProvider, Protocol},
+    hosted::{HostedConnection, HostedError, HostedProvider, Protocol, validate_provider_body},
     portability,
     provider_runtime::{NativeTransport, unavailable},
     quota::{Freshness, QuotaAccountKey, QuotaSnapshot, Scope, Window},
@@ -27,6 +27,7 @@ enum Transport {
 }
 struct OptionTarget {
     spec: NamedTarget,
+    provider: ConnectionProvider,
     transport: Transport,
     candidate: Candidate,
     snapshot: QuotaSnapshot,
@@ -258,6 +259,7 @@ fn prepare_target(
     };
     Ok(OptionTarget {
         spec: spec.clone(),
+        provider: connection.provider,
         transport,
         candidate: Candidate {
             account: snapshot.account.clone(),
@@ -352,17 +354,36 @@ fn bound(mut response: Response) -> Response {
     );
     response
 }
+/// The body this target is sent.
+fn outgoing(item: &OptionTarget, mut payload: Map<String, Value>) -> Map<String, Value> {
+    payload.insert("model".into(), Value::String(item.spec.model.clone()));
+    if let Some(effort) = &item.spec.effort {
+        payload.insert("reasoning".into(), json!({"effort":effort}));
+    }
+    payload
+}
+/// False when rproxy itself would reject the body for this target.
+fn accepts(item: &OptionTarget, protocol: Protocol, payload: &Map<String, Value>) -> bool {
+    let body = outgoing(item, payload.clone());
+    match &item.transport {
+        Transport::Hosted(transport) => {
+            validate_provider_body(transport.provider(), protocol, &Value::Object(body)).is_ok()
+        }
+        Transport::ChatgptFixture(_) | Transport::Native(crate::settings::Provider::Chatgpt) => {
+            crate::chatgpt::accepts(&body)
+        }
+        Transport::Native(crate::settings::Provider::Meridian)
+        | Transport::MeridianFixture { .. } => true,
+    }
+}
 async fn send(
     proxy: &Proxy,
     item: &OptionTarget,
     uri: &Uri,
     headers: &HeaderMap,
-    mut payload: Map<String, Value>,
+    payload: Map<String, Value>,
 ) -> Result<Response, HostedError> {
-    payload.insert("model".into(), Value::String(item.spec.model.clone()));
-    if let Some(effort) = &item.spec.effort {
-        payload.insert("reasoning".into(), json!({"effort":effort}));
-    }
+    let payload = outgoing(item, payload);
     let protocol = if uri.path() == "/v1/messages" {
         Protocol::Messages
     } else {
@@ -524,35 +545,54 @@ async fn send(
     }
     Ok(result)
 }
+/// A rejection after which the upstream is certainly not working on the request.
+fn definitive(err: &HostedError) -> bool {
+    matches!(
+        err,
+        HostedError::InvalidRequest
+            | HostedError::Unauthorized
+            | HostedError::Forbidden
+            | HostedError::Payment
+            | HostedError::Throttled { .. }
+            | HostedError::GoQuota { .. }
+    )
+}
+/// The response for the client, and whether it is a definitive rejection.
 async fn dispatch(
     proxy: &Proxy,
     item: &OptionTarget,
     uri: &Uri,
     headers: &HeaderMap,
     payload: Map<String, Value>,
-) -> Response {
-    send(proxy, item, uri, headers, payload)
-        .await
-        .unwrap_or_else(upstream_error)
+) -> (Response, bool) {
+    match send(proxy, item, uri, headers, payload).await {
+        Ok(response) => (response, false),
+        Err(err) => {
+            let definitive = definitive(&err);
+            (upstream_error(err), definitive)
+        }
+    }
 }
-/// The next untried eligible target in the mode's order, if the history may move to it.
+/// The next untried eligible target in the mode's order that accepts the body,
+/// if the history may move to it.
 fn next_target(
     proxy: &Proxy,
-    settings: &Settings,
     items: &[OptionTarget],
     mode: RouteMode,
     counts: &crate::session_routes::Counts,
     tried: &[usize],
+    protocol: Protocol,
     payload: &Map<String, Value>,
 ) -> Option<usize> {
-    let next = choose(proxy, items, mode, counts, tried)?;
-    let provider = |i: usize| {
-        settings
-            .connections
-            .get(&items[i].spec.connection)
-            .map(|c| c.provider)
+    let mut excluded = tried.to_vec();
+    let next = loop {
+        let next = choose(proxy, items, mode, counts, &excluded)?;
+        if accepts(&items[next], protocol, payload) {
+            break next;
+        }
+        excluded.push(next);
     };
-    let same_provider = provider(*tried.last()?) == provider(next);
+    let same_provider = items[*tried.last()?].provider == items[next].provider;
     portability::portable(payload, same_provider).then_some(next)
 }
 pub async fn inference(
@@ -677,22 +717,22 @@ pub async fn inference(
         // Without session headers a pinned route is dispatched in default order.
         let pinned = settings.effective_mode(name, None) == RouteMode::Pinned;
         let mut tried = vec![i];
-        let mut response = dispatch(proxy, &items[i], uri, headers, payload.clone()).await;
+        let (mut response, _) = dispatch(proxy, &items[i], uri, headers, payload.clone()).await;
         while !pinned && crate::routing::retryable(&response) {
             let Some(next) = next_target(
                 proxy,
-                settings,
                 &items,
                 RouteMode::Default,
                 &Default::default(),
                 &tried,
+                requirements.protocol,
                 &payload,
             ) else {
                 break;
             };
             i = next;
             tried.push(i);
-            response = dispatch(proxy, &items[i], uri, headers, payload.clone()).await;
+            (response, _) = dispatch(proxy, &items[i], uri, headers, payload.clone()).await;
         }
         return response;
     };
@@ -752,13 +792,22 @@ pub async fn inference(
         );
     };
     let mut tried = vec![i];
-    let mut response = dispatch(proxy, &items[i], uri, headers, payload.clone()).await;
+    let (mut response, mut rejected) =
+        dispatch(proxy, &items[i], uri, headers, payload.clone()).await;
     // Only the request that created the binding may move it, and only before
     // any output reaches the client.
     while created && mode != RouteMode::Pinned && crate::routing::retryable(&response) {
         let mut next = None;
         let replaced = sessions.replace_failed_start(&key, now(), |counts| {
-            let n = next_target(proxy, settings, &items, mode, counts, &tried, &payload)?;
+            let n = next_target(
+                proxy,
+                &items,
+                mode,
+                counts,
+                &tried,
+                requirements.protocol,
+                &payload,
+            )?;
             next = Some(n);
             let mut t = target(&items[n], name, mode);
             t.protocol = Some(protocol.clone());
@@ -769,7 +818,7 @@ pub async fn inference(
         };
         i = next;
         tried.push(i);
-        response = dispatch(proxy, &items[i], uri, headers, payload.clone()).await;
+        (response, rejected) = dispatch(proxy, &items[i], uri, headers, payload.clone()).await;
     }
     if response.status().is_success() {
         if sessions.commit(&key, now()).is_err() {
@@ -780,7 +829,8 @@ pub async fn inference(
         }
         return bound(response);
     }
-    if !binding.committed {
+    // An ambiguous failure keeps its reservation: the upstream may still be working.
+    if !binding.committed && rejected {
         let _ = sessions.release_failed_start_reservations(&key);
     }
     response

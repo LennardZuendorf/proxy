@@ -392,7 +392,7 @@ async fn limited_json(mut response: reqwest::Response) -> Result<Value, HostedEr
     }
     serde_json::from_slice(&bytes).map_err(|_| HostedError::InvalidResponse)
 }
-fn validate_provider_body(
+pub(crate) fn validate_provider_body(
     provider: HostedProvider,
     protocol: Protocol,
     body: &Value,

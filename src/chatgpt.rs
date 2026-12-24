@@ -229,6 +229,11 @@ fn validate_payload(payload: &mut serde_json::Map<String, Value>) -> Result<(), 
     Ok(())
 }
 
+/// Whether `responses` would take this body, without sending anything.
+pub(crate) fn accepts(payload: &serde_json::Map<String, Value>) -> bool {
+    validate_payload(&mut payload.clone()).is_ok()
+}
+
 fn native_request(mut payload: serde_json::Map<String, Value>) -> CompletionRequest {
     // Rig's Responses wire reads native input items from the per-provider
     // options before it builds the conversation. Preserve tool IDs and

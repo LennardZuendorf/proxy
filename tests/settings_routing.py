@@ -146,6 +146,10 @@ def run(binary):
                 assert post(store=True)[0] == 400
                 assert post(input=[{"type":"item_reference","id":"msg_private"}])[0] == 400
                 assert len(meridian.calls) == before
+                # A stored prompt is not stored history: the primary still gets it.
+                assert post(prompt={"id": "pmpt_fixture"}, check_route=True)[0] == 429
+                assert len(meridian.calls) == before + 1 and len(chatgpt.calls) == 1
+                before += 1
                 assert post(input=[{"type":"function_call_output","call_id":"orphan","output":"ok"}])[0] == 429
                 assert post("/v1/messages")[0] == 400
                 assert len(chatgpt.calls) == 1
