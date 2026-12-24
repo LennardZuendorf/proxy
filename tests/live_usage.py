@@ -79,8 +79,9 @@ class Upstream(BaseHTTPRequestHandler):
         state = self.server.state
         with state['lock']:
             state['posts'].append((body['model'], self.headers.get('x-meridian-profile')))
-        # A slow target answers at the time in `hold`.
-        time.sleep(max(0, state['hold'].get(body['model'], 0) - time.time()))
+        # A slow target answers at the time in `hold`, or when that is taken out.
+        while time.time() < state['hold'].get(body['model'], 0):
+            time.sleep(.02)
         status = state['status'].get(body['model'], 200)
         if status != 200:
             self.reply({'error': {'message': 'fixture'}}, status)
@@ -179,7 +180,7 @@ class Router:
             self.process.wait(timeout=8)
 
     def request(self, method, path, body=None, headers=None):
-        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=30)
         try:
             conn.request(method, path, body and json.dumps(body), headers or {})
             response = conn.getresponse()
@@ -525,6 +526,43 @@ def slow_first_target(binary):
             assert [model for model, _ in posts] == [GPT] + ['cloud'] * allowed, (args, posts)
 
 
+def slow_first_seat(binary):
+    """A fallback is judged by the seat that its request is pinned to."""
+    settings = consent('gpt')
+    routes = settings['routes']
+    for name in ('free', 'paid'):
+        routes[name]['targets'].insert(0, *targets('cloud'))
+        routes[f'{name}-default'] = {**routes[name], 'mode': 'default'}
+    answers = usage()
+    with router(binary, settings, answers) as daemon, ThreadPoolExecutor(4) as pool:
+        for route in routes:
+            daemon.ready(route, ['preferred', 'preferred'])
+        daemon.state['status']['cloud'] = 503
+        daemon.state['hold']['cloud'] = time.time() + 25
+        sending = {args: pool.submit(daemon.send, *args)
+                   for args in (('free-default',), ('free', 'new'), ('paid-default',), ('paid', 'new-paid'))}
+        try:
+            while len(daemon.state['posts']) < len(sending):
+                time.sleep(.02)
+            # The sole seat is used up now and a second one is there. Without a route that
+            # needs it the reading ends, so the next one comes at once.
+            answers[MERIDIAN] = {'profiles': [profile('grace', 1, 'chatgpt', planSpent=True, creditsPolicy='reserve'),
+                                              profile('hopper', kind='chatgpt', creditsPolicy='reserve')]}
+            reads = daemon.state['gets'].count(MERIDIAN)
+            while daemon.state['gets'].count(MERIDIAN) == reads:
+                daemon.configure({**settings, 'routes': {'cloud': {'targets': targets('cloud')}}})
+                time.sleep(2.5)
+                daemon.configure(settings)
+                time.sleep(2.5)
+            daemon.ready('free', ['preferred', 'profile_required'])
+        finally:
+            daemon.state['hold'].clear()
+        statuses = {args[0]: sent.result()[0] for args, sent in sending.items()}
+        assert statuses == {'free-default': 503, 'free': 503, 'paid-default': 200, 'paid': 200}, statuses
+        posts = [post for post in daemon.state['posts'] if post[0] == GPT]
+        assert posts == [(GPT, 'grace')] * 2, posts
+
+
 def slow_first_budget(binary):
     """The same for a monthly budget, whose reading only ends by its age of two minutes."""
     connections = {**CONNECTIONS, 'router': {**CONNECTIONS['router'], 'monthly_budget_usd': 20},
@@ -749,8 +787,8 @@ def verify(binary):
 if __name__ == '__main__':
     program = os.path.abspath(sys.argv[1])
     scenarios = (nearly_empty, profiles, sessions, old_meridian, malformed, slow_reads, budgets, credits,
-                 spent_allowance, slow_first_target, untied_sessions, spent_seat_stays_first, spent_plan, unread_claude,
-                 passed_reset, reads_only_what_routes_use, verify)
+                 spent_allowance, slow_first_target, slow_first_seat, untied_sessions, spent_seat_stays_first,
+                 spent_plan, unread_claude, passed_reset, reads_only_what_routes_use, verify)
     chosen = sys.argv[2:]
     with ThreadPoolExecutor(1) as pool:
         # This one mostly waits, so it runs beside the others.

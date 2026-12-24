@@ -36,10 +36,9 @@ enum Transport {
     },
     Native {
         provider: crate::settings::Provider,
-        /// The connection, with the profile of the session.
+        /// The connection, with the Meridian profile that must serve the request. Usage
+        /// is judged by the same profile.
         connection: Box<Connection>,
-        /// The Meridian profile that must serve the request.
-        profile: Option<String>,
     },
     MeridianFixture {
         profile: String,
@@ -185,11 +184,19 @@ enum Refusal {
 /// Whether a request may go to the target now, by the latest cached usage. Every path
 /// that sends asks this, as the provider would serve a request that costs money.
 fn permitted(proxy: &Proxy, item: &OptionTarget) -> Result<(), Refusal> {
-    let (snapshot, spends) = current(proxy, item);
+    let usage = current(proxy, item);
+    permits(item, &usage, SystemTime::now())
+}
+/// The same by a reading from `current`, made before `now`.
+fn permits(
+    item: &OptionTarget,
+    (snapshot, spends): &(QuotaSnapshot, bool),
+    now: SystemTime,
+) -> Result<(), Refusal> {
     let paid = item.candidate.billing == BillingEligibility::PaidAllowed;
     let budget = match &item.transport {
         Transport::Hosted { monthly_budget, .. } => monthly_budget.is_some(),
-        _ if spends && !paid => return Err(Refusal::Spent),
+        _ if *spends && !paid => return Err(Refusal::Spent),
         // Otherwise the provider has its own limits, and unknown usage is no reason.
         _ => return Ok(()),
     };
@@ -204,9 +211,8 @@ fn permitted(proxy: &Proxy, item: &OptionTarget) -> Result<(), Refusal> {
     }
     if !paid {
         let mode = RouteMode::Default;
-        let now = SystemTime::now();
         let counts = Default::default();
-        let state = route_policy::assess(&item.candidate, Some(&snapshot), &counts, mode, now);
+        let state = route_policy::assess(&item.candidate, Some(snapshot), &counts, mode, now);
         if state.class == Classification::Exhausted {
             return Err(Refusal::Spent);
         }
@@ -219,22 +225,31 @@ fn permitted(proxy: &Proxy, item: &OptionTarget) -> Result<(), Refusal> {
     }
 }
 /// The targets with their latest cached usage, paired by position. Two connections may
-/// share an account and still differ, by their budgets.
-fn assessable(proxy: &Proxy, items: &[OptionTarget]) -> (Vec<Candidate>, Vec<QuotaSnapshot>) {
-    items
+/// share an account and still differ, by their budgets. The policy has to assess them at
+/// the returned time: then a target that `permits` calls spent is exhausted there too.
+fn assessable(
+    proxy: &Proxy,
+    items: &[OptionTarget],
+) -> (Vec<Candidate>, Vec<QuotaSnapshot>, SystemTime) {
+    let usage: Vec<_> = items.iter().map(|item| current(proxy, item)).collect();
+    let now = SystemTime::now();
+    let (candidates, snapshots) = items
         .iter()
+        .zip(usage)
         .enumerate()
-        .map(|(i, item)| {
+        .map(|(i, (item, usage))| {
             let mut candidate = item.candidate.clone();
-            let mut snapshot = current(proxy, item).0;
-            if let Err(Refusal::Unread(_)) = permitted(proxy, item) {
+            let refusal = permits(item, &usage, now);
+            let mut snapshot = usage.0;
+            if let Err(Refusal::Unread(_)) = refusal {
                 candidate.billing = BillingEligibility::Excluded;
             }
             candidate.account.workspace = Some(i.to_string());
             snapshot.account = candidate.account.clone();
             (candidate, snapshot)
         })
-        .unzip()
+        .unzip();
+    (candidates, snapshots, now)
 }
 /// Assess the targets against the latest cached usage, leaving out those tried.
 fn decide(
@@ -244,7 +259,7 @@ fn decide(
     counts: &crate::session_routes::Counts,
     tried: &[usize],
 ) -> RouteDecision {
-    let (mut candidates, snapshots) = assessable(proxy, items);
+    let (mut candidates, snapshots, at) = assessable(proxy, items);
     for c in &mut candidates {
         if tried.iter().any(|&s| {
             items[s].candidate.reservation_account == c.reservation_account
@@ -253,7 +268,7 @@ fn decide(
             c.billing = BillingEligibility::Excluded;
         }
     }
-    route_policy::select_route(mode, &candidates, &snapshots, counts, SystemTime::now())
+    route_policy::select_route(mode, &candidates, &snapshots, counts, at)
 }
 fn choose(
     proxy: &Proxy,
@@ -317,7 +332,7 @@ fn exhausted(
     let mut message = "Every target that can take this request is exhausted.".to_owned();
     // Without a profile, Meridian may pick a seat that spends although another need not.
     if items.iter().any(|item| {
-        matches!(item.transport, Transport::Native { profile: None, .. })
+        matches!(&item.transport, Transport::Native { connection, .. } if connection.profile.is_none())
             && permitted(proxy, item).is_err()
     }) {
         message = "Every target that can take this request is exhausted or would spend purchased credits. Set a `profile` with usage left on the connection, or allow paid use on the connection and the route.".to_owned();
@@ -475,7 +490,6 @@ fn prepare_target(
             let transport = Transport::Native {
                 provider,
                 connection: Box::new(native.connection),
-                profile: native.profile,
             };
             (transport, native.snapshot)
         }
@@ -507,7 +521,6 @@ fn prepare_target(
 
 struct NativeAccount {
     connection: Connection,
-    profile: Option<String>,
     snapshot: QuotaSnapshot,
     note: Option<&'static str>,
 }
@@ -532,16 +545,18 @@ fn native_account(
         connection.profile = Some(profile);
     }
     let usage = proxy.providers.native_usage(&connection, &spec.model);
-    let (profile, note) = match &usage {
-        NativeUsage::Known { profile, .. } => (Some(profile.clone()), None),
-        NativeUsage::Unknown(note) => (connection.profile.clone(), Some(*note)),
-        NativeUsage::ProfileRequired { .. } if mode == RouteMode::Default || untied => (
-            None,
-            Some("Meridian has several profiles. Set a profile on the connection."),
-        ),
+    let note = match &usage {
+        NativeUsage::Known { profile, .. } => {
+            connection.profile = Some(profile.clone());
+            None
+        }
+        NativeUsage::Unknown(note) => Some(*note),
+        NativeUsage::ProfileRequired { .. } if mode == RouteMode::Default || untied => {
+            Some("Meridian has several profiles. Set a profile on the connection.")
+        }
         NativeUsage::ProfileRequired { .. } => return Err("profile_required"),
     };
-    let account = match &profile {
+    let account = match &connection.profile {
         Some(profile) => meridian_account(profile),
         None => QuotaAccountKey {
             provider: format!("{:?}", connection.provider),
@@ -552,7 +567,6 @@ fn native_account(
     Ok(NativeAccount {
         snapshot: native_reading(&account, usage).0,
         connection,
-        profile,
         note,
     })
 }
@@ -929,10 +943,12 @@ async fn redispatch(
     sent: &[String],
 ) -> Option<(Response, bool)> {
     if let Transport::Native {
-        provider, profile, ..
+        provider,
+        connection,
     } = &item.transport
     {
-        let pinned = profile
+        let pinned = connection
+            .profile
             .as_ref()
             .map(|profile| pin(headers, profile).expect("profile names fit a header"));
         let target = crate::settings::Target {
@@ -1556,9 +1572,9 @@ pub async fn explain(State(proxy): State<Proxy>, uri: Uri) -> impl IntoResponse 
     let Prepared {
         items, excluded, ..
     } = prepare(&proxy, &settings, alias, mode, requirements);
-    let (candidates, snapshots) = assessable(&proxy, &items);
+    let (candidates, snapshots, at) = assessable(&proxy, &items);
     let decide = |counts: &crate::session_routes::Counts| {
-        route_policy::select_route(mode, &candidates, &snapshots, counts, SystemTime::now())
+        route_policy::select_route(mode, &candidates, &snapshots, counts, at)
     };
     let decision = if let Some(sessions) = &proxy.sessions {
         sessions.preview(now(), decide)
