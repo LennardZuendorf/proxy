@@ -120,9 +120,13 @@ pub(crate) async fn command(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     let settings = crate::settings::load()?;
     let configured = settings.connections.get(name);
     let (provider, key_var, model_var) = if let Some(connection) = configured {
-        let provider = match connection.provider {
-            crate::settings::ConnectionProvider::Ollama => HostedProvider::Ollama,
-            crate::settings::ConnectionProvider::OpencodeGo => HostedProvider::Go,
+        let (provider, model_var) = match connection.provider {
+            crate::settings::ConnectionProvider::Ollama => {
+                (HostedProvider::Ollama, "OLLAMA_QUOTA_PROBE_MODEL")
+            }
+            crate::settings::ConnectionProvider::OpencodeGo => {
+                (HostedProvider::Go, "OPENCODE_GO_QUOTA_PROBE_MODEL")
+            }
             _ => {
                 output(
                     name,
@@ -134,10 +138,6 @@ pub(crate) async fn command(args: Vec<String>) -> Result<(), Box<dyn Error>> {
                 );
                 return Ok(());
             }
-        };
-        let model_var = match provider {
-            HostedProvider::Ollama => "OLLAMA_QUOTA_PROBE_MODEL",
-            HostedProvider::Go => "OPENCODE_GO_QUOTA_PROBE_MODEL",
         };
         (provider, connection.key_env().unwrap_or(""), model_var)
     } else {

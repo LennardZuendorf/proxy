@@ -1,8 +1,8 @@
 use crate::{
     Proxy, api_error,
-    hosted::{HostedConnection, HostedError, HostedProvider, Protocol, validate_provider_body},
+    hosted::{HostedError, HostedProvider, Protocol},
     portability,
-    provider_runtime::{NativeTransport, unavailable},
+    provider_runtime::{HostedContext, NativeTransport, unavailable},
     quota::{Freshness, QuotaAccountKey, QuotaSnapshot},
     route_policy::{self, BillingEligibility, Candidate, Classification, RouteDecision},
     routing::SentModel,
@@ -22,10 +22,11 @@ use axum::{
 use futures_util::StreamExt;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 enum Transport {
-    Hosted(HostedConnection),
+    Hosted(Arc<HostedContext>),
     Native(crate::settings::Provider),
     MeridianFixture { profile: String, generation: String },
     ChatgptFixture(Box<rig_core::providers::openai::OpenAIConfig>),
@@ -202,16 +203,16 @@ fn utc(seconds: u64) -> String {
         rest % 60
     )
 }
-/// The limit error for a route on which every target is exhausted. `None` when a
-/// target is usable, or is out for another reason.
+/// The limit error for a route on which all `able` targets, those that can carry the
+/// request, are exhausted. `None` when one is usable, or is out for another reason.
 fn exhausted(
     proxy: &Proxy,
     items: &[OptionTarget],
     mode: RouteMode,
-    configured: usize,
+    able: usize,
 ) -> Option<Response> {
     let assessments = decide(proxy, items, mode, &Default::default(), &[]).assessments;
-    if items.len() != configured
+    if items.len() != able
         || assessments
             .iter()
             .any(|a| a.class != Classification::Exhausted)
@@ -224,7 +225,7 @@ fn exhausted(
         .filter_map(|a| a.reset_at)
         .filter(|&at| at > now)
         .min();
-    let mut message = "Every target on this route is exhausted.".to_owned();
+    let mut message = "Every target that can take this request is exhausted.".to_owned();
     if let Some(at) = reset.and_then(|at| at.duration_since(UNIX_EPOCH).ok()) {
         message = format!("{message} The earliest reset is {}.", utc(at.as_secs()));
     }
@@ -240,11 +241,15 @@ struct Requirements<'a> {
     protocol: Protocol,
     tools: bool,
     binding: Option<&'a Target>,
+    /// The request, if there is one, to leave out targets that cannot carry it.
+    body: Option<&'a Value>,
 }
 
 struct Prepared<'a> {
     items: Vec<OptionTarget>,
     excluded: Vec<(usize, &'a RouteTarget, &'static str)>,
+    /// Why each target that cannot carry the request refuses it, for the client.
+    refused: Vec<&'static str>,
 }
 
 fn prepare<'a>(
@@ -257,6 +262,7 @@ fn prepare<'a>(
     let mut prepared = Prepared {
         items: vec![],
         excluded: vec![],
+        refused: vec![],
     };
     let Some(route) = settings.routes.get(name) else {
         return prepared;
@@ -280,6 +286,16 @@ fn prepare<'a>(
                 }
             })
         };
+        let eligible = eligible.and_then(|item| {
+            let Some(body) = requirements.body else {
+                return Ok(item);
+            };
+            accepts(&item, requirements.protocol, body).map_err(|message| {
+                prepared.refused.push(message);
+                "content_unsupported"
+            })?;
+            Ok(item)
+        });
         match eligible {
             Ok(item) => prepared.items.push(item),
             Err(reason) => prepared.excluded.push((index, spec, reason)),
@@ -302,7 +318,9 @@ fn prepare_target(
         .ok_or("connection_missing")?;
     let now = SystemTime::now();
     let (transport, snapshot, identity, billing) = match connection.provider {
-        ConnectionProvider::Ollama | ConnectionProvider::OpencodeGo => {
+        ConnectionProvider::Ollama
+        | ConnectionProvider::OpencodeGo
+        | ConnectionProvider::Openrouter => {
             let paid = connection.allow_paid && route.allow_paid;
             let context = proxy.providers.hosted(connection, paid)?;
             let identity = context.account.account.clone();
@@ -314,6 +332,7 @@ fn prepare_target(
             });
             context.compatible(
                 &spec.model,
+                requirements.protocol,
                 requirements.tools,
                 spec.effort.as_deref(),
                 bound,
@@ -328,14 +347,8 @@ fn prepare_target(
             } else {
                 BillingEligibility::Included
             };
-            (
-                Transport::Hosted(context.transport.clone()),
-                snapshot,
-                identity,
-                billing,
-            )
+            (Transport::Hosted(context), snapshot, identity, billing)
         }
-        ConnectionProvider::Openrouter => return Err("provider_unavailable"),
         provider if mode != RouteMode::Default => {
             if provider == ConnectionProvider::Meridian && spec.model == "auto" {
                 return Err("model_unverified");
@@ -419,7 +432,7 @@ fn upstream_error(err: HostedError) -> Response {
             StatusCode::PAYMENT_REQUIRED,
             "Upstream payment is required.",
         ),
-        HostedError::Throttled { .. } | HostedError::GoQuota { .. } => (
+        HostedError::Throttled { .. } | HostedError::Exhausted { .. } => (
             StatusCode::TOO_MANY_REQUESTS,
             "Upstream quota is exhausted.",
         ),
@@ -524,27 +537,59 @@ fn bound(mut response: Response) -> Response {
     );
     response
 }
+/// Ask for this effort where the API reads it, and leave the other fields alone.
+pub(crate) fn set_effort(protocol: Protocol, payload: &mut Map<String, Value>, effort: &str) {
+    let name = match protocol {
+        Protocol::Responses => "reasoning",
+        Protocol::Messages => "output_config",
+    };
+    let field = payload.entry(name).or_insert(Value::Null);
+    if !field.is_object() {
+        *field = json!({});
+    }
+    field["effort"] = effort.into();
+}
+fn protocol(uri: &Uri) -> Protocol {
+    if uri.path() == "/v1/messages" {
+        Protocol::Messages
+    } else {
+        Protocol::Responses
+    }
+}
 /// The body this target is sent.
-fn outgoing(item: &OptionTarget, mut payload: Map<String, Value>) -> Map<String, Value> {
+fn outgoing(
+    item: &OptionTarget,
+    protocol: Protocol,
+    mut payload: Map<String, Value>,
+) -> Map<String, Value> {
     payload.insert("model".into(), Value::String(item.spec.model.clone()));
     if let Some(effort) = &item.spec.effort {
-        payload.insert("reasoning".into(), json!({"effort":effort}));
+        set_effort(protocol, &mut payload, effort);
     }
     payload
 }
-/// False when rproxy itself would reject the body for this target.
-fn accepts(item: &OptionTarget, protocol: Protocol, payload: &Map<String, Value>) -> bool {
-    let body = outgoing(item, payload.clone());
+/// Whether this target can carry the body, or what is wrong with it for the client.
+fn accepts(item: &OptionTarget, protocol: Protocol, body: &Value) -> Result<(), &'static str> {
     match &item.transport {
-        Transport::Hosted(transport) => {
-            validate_provider_body(transport.provider(), protocol, &Value::Object(body)).is_ok()
-        }
+        Transport::Hosted(context) => context.accepts(&item.spec.model, protocol, body),
         Transport::ChatgptFixture(_) | Transport::Native(crate::settings::Provider::Chatgpt) => {
-            crate::chatgpt::accepts(&body)
+            crate::chatgpt::accepts(body)
         }
         Transport::Native(crate::settings::Provider::Meridian)
-        | Transport::MeridianFixture { .. } => true,
+        | Transport::MeridianFixture { .. } => Ok(()),
     }
+}
+fn content_unsupported(message: &str) -> Response {
+    api_error(StatusCode::BAD_REQUEST, "invalid_request_error", message)
+}
+/// The answer when no target can carry the request, whose `refused` reasons may differ.
+fn none_carries(refused: &[&'static str]) -> Response {
+    content_unsupported(match refused {
+        [first, rest @ ..] if rest.iter().all(|reason| reason == first) => first,
+        _ => {
+            "No target on this route can carry this request. Check its images, reasoning items, custom tools, stored responses and stream setting."
+        }
+    })
 }
 async fn send(
     proxy: &Proxy,
@@ -553,12 +598,8 @@ async fn send(
     headers: &HeaderMap,
     payload: Map<String, Value>,
 ) -> Result<Response, HostedError> {
-    let payload = outgoing(item, payload);
-    let protocol = if uri.path() == "/v1/messages" {
-        Protocol::Messages
-    } else {
-        Protocol::Responses
-    };
+    let protocol = protocol(uri);
+    let payload = outgoing(item, protocol, payload);
     let fixture_response = match &item.transport {
         Transport::MeridianFixture {
             profile,
@@ -642,9 +683,10 @@ async fn send(
             _ => Err(HostedError::InvalidResponse),
         };
     }
-    let Transport::Hosted(transport) = &item.transport else {
+    let Transport::Hosted(context) = &item.transport else {
         unreachable!()
     };
+    let transport = &context.transport;
     let session = headers
         .get("x-opencode-session")
         .or_else(|| headers.get("session-id"))
@@ -659,7 +701,7 @@ async fn send(
     {
         Ok(response) => response,
         Err(err) => {
-            if let HostedError::GoQuota { retry_at } = &err {
+            if let HostedError::Exhausted { retry_at } = &err {
                 proxy.quota.block(
                     &item.candidate.account,
                     item.snapshot.generation,
@@ -694,6 +736,7 @@ async fn send(
         axum::http::HeaderValue::from_static(match transport.provider() {
             HostedProvider::Go => "opencode-go",
             HostedProvider::Ollama => "ollama-cloud",
+            HostedProvider::Openrouter => "openrouter",
         }),
     );
     if let Ok(model) = axum::http::HeaderValue::from_str(&item.spec.model) {
@@ -713,7 +756,7 @@ fn definitive(err: &HostedError) -> bool {
             | HostedError::Forbidden
             | HostedError::Payment
             | HostedError::Throttled { .. }
-            | HostedError::GoQuota { .. }
+            | HostedError::Exhausted { .. }
     )
 }
 /// Whether a native target certainly is not working on the request: it rejected the
@@ -741,7 +784,7 @@ async fn redispatch(
             provider: *provider,
             model: item.spec.model.clone(),
         };
-        let payload = outgoing(item, payload);
+        let payload = outgoing(item, protocol(uri), payload);
         let response =
             crate::routing::attempt(proxy, &target, item.branch, uri, headers, payload, sent)
                 .await?;
@@ -767,25 +810,16 @@ async fn dispatch(
         .await
         .expect("nothing was sent before")
 }
-/// The next untried eligible target in the mode's order that accepts the body,
-/// if the history may move to it.
+/// The next untried eligible target in the mode's order, if the history may move to it.
 fn next_target(
     proxy: &Proxy,
     items: &[OptionTarget],
     mode: RouteMode,
     counts: &crate::session_routes::Counts,
     tried: &[usize],
-    protocol: Protocol,
     payload: &Map<String, Value>,
 ) -> Option<usize> {
-    let mut excluded = tried.to_vec();
-    let next = loop {
-        let next = choose(proxy, items, mode, counts, &excluded)?;
-        if accepts(&items[next], protocol, payload) {
-            break next;
-        }
-        excluded.push(next);
-    };
+    let next = choose(proxy, items, mode, counts, tried)?;
     let same_provider = items[*tried.last()?].provider == items[next].provider;
     portability::portable(payload, same_provider).then_some(next)
 }
@@ -884,6 +918,7 @@ fn bound_target(
                 "catalog_pending"
                 | "catalog_stale"
                 | "catalog_unavailable"
+                | "budget_unverified"
                 | "account_unverified" => Unfit::NotReady,
                 _ => Unfit::Gone,
             }
@@ -902,6 +937,8 @@ pub async fn inference(
     headers: &HeaderMap,
     payload: Map<String, Value>,
 ) -> Response {
+    let body = Value::Object(payload);
+    let payload = body.as_object().expect("built from an object");
     // In 0.3.0 session headers meant nothing on an alias.
     let v0_alias = settings.is_v0_alias(name);
     let configured_mode = settings.effective_mode(name, None);
@@ -927,16 +964,13 @@ pub async fn inference(
         );
     }
     let requirements = Requirements {
-        protocol: if uri.path() == "/v1/messages" {
-            Protocol::Messages
-        } else {
-            Protocol::Responses
-        },
+        protocol: self::protocol(uri),
         tools: payload
             .get("tools")
             .and_then(Value::as_array)
             .is_some_and(|a| !a.is_empty()),
         binding: None,
+        body: Some(&body),
     };
     let mut bound_to = None;
     if let Some(Session {
@@ -946,7 +980,17 @@ pub async fn inference(
         ..
     }) = &session
     {
-        match bound_target(proxy, settings, name, binding, requirements) {
+        // A bound session stays on its target, which answers for what it cannot
+        // carry. One that is only remembered may go to another target.
+        let found = match bound_target(proxy, settings, name, binding, requirements) {
+            Ok(found) => match accepts(&found.1, requirements.protocol, &body) {
+                Err(message) if binding.held => return content_unsupported(message),
+                Err(_) => Err(Unfit::Gone),
+                Ok(()) => Ok(found),
+            },
+            Err(unfit) => Err(unfit),
+        };
+        match found {
             Ok(found) => bound_to = Some(found),
             Err(_) if binding.held && identity.state != SessionState::Implicit => {
                 return lost_binding();
@@ -969,6 +1013,7 @@ pub async fn inference(
         .is_some_and(|binding| binding.held);
     // Items that only a session observed on them may use, not a new choice.
     let mut unlisted = vec![];
+    let mut refused = vec![];
     let (mode, mut items) = match bound_to {
         Some((mode, item)) if holds => (mode, vec![item]),
         observed => {
@@ -977,7 +1022,9 @@ pub async fn inference(
             } else {
                 RouteMode::Default
             };
-            let mut items = prepare(proxy, settings, name, mode, requirements).items;
+            let prepared = prepare(proxy, settings, name, mode, requirements);
+            let mut items = prepared.items;
+            refused = prepared.refused;
             if let Some((_, item)) = observed {
                 let observed = target(&item, name, mode);
                 if !items.iter().any(|x| target(x, name, mode) == observed) {
@@ -992,6 +1039,7 @@ pub async fn inference(
         .routes
         .get(name)
         .map_or(0, |route| route.for_mode(mode).len());
+    let able = configured - refused.len();
     let coding_id = [
         "x-opencode-session",
         "session-id",
@@ -1009,29 +1057,29 @@ pub async fn inference(
     });
     if !coding_id {
         items.retain(
-            |i| !matches!(&i.transport, Transport::Hosted(t) if t.provider() == HostedProvider::Go),
+            |i| !matches!(&i.transport, Transport::Hosted(t) if t.transport.provider() == HostedProvider::Go),
         );
     }
     if items.is_empty() {
+        if able == 0 && !refused.is_empty() {
+            return none_carries(&refused);
+        }
         return no_eligible_route();
     }
     let Some(session) = session else {
         let decision = decide(proxy, &items, RouteMode::Default, &Default::default(), &[]);
         let Some(mut i) = decision.selected else {
-            return exhausted(proxy, &items, RouteMode::Default, configured)
+            return exhausted(proxy, &items, RouteMode::Default, able)
                 .unwrap_or_else(no_eligible_route);
         };
         // Skipping an exhausted first target is a move. History that cannot move
-        // goes to that target, which answers with its own limit error. A target
-        // that cannot carry the request at all is never the first one.
-        if let Some(first) = items
-            .iter()
-            .position(|x| accepts(x, requirements.protocol, &payload))
-            && first < i
-            && decision.assessments[first].class == Classification::Exhausted
-            && !portability::portable(&payload, items[first].provider == items[i].provider)
+        // goes to that target, which answers with its own limit error. Targets that
+        // cannot carry the request at all are not among the items.
+        if i > 0
+            && decision.assessments[0].class == Classification::Exhausted
+            && !portability::portable(payload, items[0].provider == items[i].provider)
         {
-            i = first;
+            i = 0;
         }
         // Without session headers a pinned route is dispatched in default order.
         let pinned = settings.effective_mode(name, None) == RouteMode::Pinned;
@@ -1045,8 +1093,7 @@ pub async fn inference(
                 RouteMode::Default,
                 &Default::default(),
                 &tried,
-                requirements.protocol,
-                &payload,
+                payload,
             ) else {
                 break;
             };
@@ -1129,7 +1176,7 @@ pub async fn inference(
     let (binding, mut i) = match (binding, picked) {
         (Ok(binding), Some(i)) => (binding, i),
         _ if none_usable => {
-            return exhausted(proxy, &items, mode, configured).unwrap_or_else(no_eligible_route);
+            return exhausted(proxy, &items, mode, able).unwrap_or_else(no_eligible_route);
         }
         // An implicit session never sees a conflict, which it could not act on.
         (Err(RouteError::Persistence(_)), _) if implicit => return not_saved(),
@@ -1148,15 +1195,7 @@ pub async fn inference(
     while created && mode != RouteMode::Pinned && crate::routing::retryable(&response) {
         let mut next = None;
         let replaced = sessions.replace_failed_start(&key, now(), |counts| {
-            let n = next_target(
-                proxy,
-                &items,
-                mode,
-                counts,
-                &tried,
-                requirements.protocol,
-                &payload,
-            )?;
+            let n = next_target(proxy, &items, mode, counts, &tried, payload)?;
             next = Some(n);
             Some((session_target(&items[n]), grants(&items[n])))
         });
@@ -1315,8 +1354,11 @@ pub async fn explain(State(proxy): State<Proxy>, uri: Uri) -> impl IntoResponse 
             .iter()
             .any(|(key, value)| key == "tools" && value == "true"),
         binding: None,
+        body: None,
     };
-    let Prepared { items, excluded } = prepare(&proxy, &settings, alias, mode, requirements);
+    let Prepared {
+        items, excluded, ..
+    } = prepare(&proxy, &settings, alias, mode, requirements);
     let candidates: Vec<_> = items.iter().map(|x| x.candidate.clone()).collect();
     let snapshots: Vec<_> = items.iter().map(|x| x.snapshot.clone()).collect();
     let decide = |counts: &crate::session_routes::Counts| {

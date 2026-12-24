@@ -1,6 +1,6 @@
 use crate::{
     Proxy,
-    hosted::{HostedConnection, HostedError, HostedProvider, ModelCapabilities},
+    hosted::{HostedConnection, HostedError, HostedProvider, ModelCapabilities, Protocol},
     quota::{Freshness, Observation, QuotaAccountKey, QuotaSnapshot, ReadError},
     settings::{Connection, ConnectionProvider, Settings},
 };
@@ -37,6 +37,7 @@ impl HostedContext {
     pub fn compatible(
         &self,
         model: &str,
+        protocol: Protocol,
         tools: bool,
         effort: Option<&str>,
         bound: bool,
@@ -61,7 +62,22 @@ impl HostedContext {
         let Some(caps) = models.get(model) else {
             return Err("model_not_found");
         };
-        caps.compatible(self.transport.provider(), tools, effort)
+        caps.compatible(self.transport.provider(), protocol, tools, effort)
+    }
+
+    /// Whether the provider and the model take the body, or what is wrong with it.
+    pub fn accepts(
+        &self,
+        model: &str,
+        protocol: Protocol,
+        body: &serde_json::Value,
+    ) -> Result<(), &'static str> {
+        self.transport.accepts(protocol, body)?;
+        let catalog = self.catalog.read().unwrap();
+        let models = catalog.data.as_ref().map(|(_, models)| models);
+        models
+            .and_then(|models| models.get(model))
+            .map_or(Ok(()), |caps| caps.accepts(body))
     }
 }
 
@@ -77,10 +93,15 @@ impl HostedSpec {
         let provider = match connection.provider {
             ConnectionProvider::Ollama => HostedProvider::Ollama,
             ConnectionProvider::OpencodeGo => HostedProvider::Go,
+            ConnectionProvider::Openrouter => HostedProvider::Openrouter,
             _ => return Err("provider_unsupported"),
         };
         let fixture = std::env::var("RPROXY_QUOTA_TEST_BASE_URL").ok();
-        if !paid && !(connection.included_only_confirmed && fixture.is_some()) {
+        // OpenRouter has no included allowance.
+        let included = provider != HostedProvider::Openrouter
+            && connection.included_only_confirmed
+            && fixture.is_some();
+        if !paid && !included {
             return Err("billing_ineligible");
         }
         let credential = connection
@@ -189,6 +210,7 @@ impl ProviderRuntime {
         {
             return Err("billing_ineligible");
         }
+        check_budget(connection)?;
         self.hosted
             .read()
             .unwrap()
@@ -298,6 +320,14 @@ impl ProviderRuntime {
     }
 }
 
+/// Nothing reads what a connection spent yet, so a budget cannot be checked.
+fn check_budget(connection: &Connection) -> Result<(), &'static str> {
+    match connection.monthly_budget_usd {
+        Some(_) => Err("budget_unverified"),
+        None => Ok(()),
+    }
+}
+
 fn desired(settings: &Settings) -> (HashMap<QuotaAccountKey, HostedSpec>, HashSet<NativeKey>) {
     let mut hosted = HashMap::new();
     let mut native = HashSet::new();
@@ -371,7 +401,7 @@ async fn refresh_hosted(
                             transport.quota().await.map_err(|error| ReadError {
                                 retry_at: match error {
                                     HostedError::Throttled { retry_at }
-                                    | HostedError::GoQuota { retry_at } => retry_at,
+                                    | HostedError::Exhausted { retry_at } => retry_at,
                                     _ => None,
                                 },
                             })
@@ -486,7 +516,9 @@ mod tests {
             generation: 1,
             catalog: RwLock::new(Catalog::default()),
         };
-        let admits = |model, bound, age| context.compatible(model, false, None, bound, now + age);
+        let admits = |model, bound, age| {
+            context.compatible(model, Protocol::Responses, false, None, bound, now + age)
+        };
         assert_eq!(
             admits("exact-model", false, Duration::ZERO),
             Err("catalog_pending")

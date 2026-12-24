@@ -215,23 +215,28 @@ pub(crate) fn fixture_config() -> Option<OpenAIConfig> {
     valid_fixture_config(&config).then_some(config)
 }
 
-fn validate_payload(payload: &mut serde_json::Map<String, Value>) -> Result<(), &'static str> {
-    if payload.get("stream") != Some(&Value::Bool(true)) {
-        return Err("The ChatGPT subscription route requires stream: true.");
-    }
-    match payload.get_mut("input") {
-        Some(value @ Value::String(_)) => *value = json!([{"role":"user","content":value.take()}]),
-        Some(Value::Array(items)) if !items.is_empty() => {}
-        _ => {
-            return Err("Supply nonempty Responses input.");
-        }
-    }
-    Ok(())
+/// Whether ChatGPT takes this body, or what is wrong with it. Sends nothing.
+pub(crate) fn accepts(body: &Value) -> Result<(), &'static str> {
+    check(body.get("stream"), body.get("input"))
 }
 
-/// Whether `responses` would take this body, without sending anything.
-pub(crate) fn accepts(payload: &serde_json::Map<String, Value>) -> bool {
-    validate_payload(&mut payload.clone()).is_ok()
+fn check(stream: Option<&Value>, input: Option<&Value>) -> Result<(), &'static str> {
+    if stream != Some(&Value::Bool(true)) {
+        return Err("The ChatGPT subscription route requires stream: true.");
+    }
+    match input {
+        Some(Value::String(_)) => Ok(()),
+        Some(Value::Array(items)) if !items.is_empty() => Ok(()),
+        _ => Err("Supply nonempty Responses input."),
+    }
+}
+
+fn validate_payload(payload: &mut serde_json::Map<String, Value>) -> Result<(), &'static str> {
+    check(payload.get("stream"), payload.get("input"))?;
+    if let Some(value @ Value::String(_)) = payload.get_mut("input") {
+        *value = json!([{"role":"user","content":value.take()}]);
+    }
+    Ok(())
 }
 
 fn native_request(mut payload: serde_json::Map<String, Value>) -> CompletionRequest {

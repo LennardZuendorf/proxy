@@ -134,6 +134,10 @@ Named routes can use `ollama-cloud` and `opencode-go` connections in the same se
 }
 ```
 
+An `openrouter` connection uses `OPENROUTER_API_KEY` by default. OpenRouter bills every call, so it always needs `"allow_paid": true` on both the connection and the route. A connection with `monthly_budget_usd` is not used yet, because rproxy cannot read its spending. When OpenRouter reports spent credits or a key limit, the request goes to the next target and the connection counts as exhausted for a minute. OpenRouter stores no responses, so `store: true` and `previous_response_id` are refused.
+
+Targets that cannot carry a request, for example one with an image, are skipped. If no target can carry it, or the session is bound to one that cannot, the request gets a 400 that says why.
+
 Live included-only routing and quota forecasts remain disabled until provider identity and billing are verified. Live hosted dispatch currently requires `"allow_paid": true` on both the connection and the route. This explicitly permits paid usage. Fixture verification is synthetic and does not prove a live account. `quota verify` reads quota. Adding `--inference` tests both inference transports only against the fixture, and live inference verification is blocked.
 
 ```sh

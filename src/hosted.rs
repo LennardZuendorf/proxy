@@ -1,10 +1,11 @@
 //! Shared immutable transport for a single hosted-provider credential.
-use crate::quota::Observation;
+use crate::{quota::Observation, rig_hosted};
+use rig_core::wire::Secret;
 use rig_reqwest::reqwest::{
     self,
     header::{AUTHORIZATION, HeaderValue, USER_AGENT},
 };
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::{
     collections::{HashMap, HashSet},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -14,6 +15,7 @@ use std::{
 pub enum HostedProvider {
     Ollama,
     Go,
+    Openrouter,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Protocol {
@@ -29,7 +31,8 @@ pub enum HostedError {
     Throttled {
         retry_at: Option<SystemTime>,
     },
-    GoQuota {
+    /// The account can serve nothing until `retry_at`, or for an unknown time.
+    Exhausted {
         retry_at: Option<SystemTime>,
     },
     Unavailable,
@@ -40,28 +43,108 @@ pub enum HostedError {
 pub struct ModelCapabilities {
     text: bool,
     tools: bool,
-    efforts: Vec<String>,
+    /// `None` if the catalog does not say.
+    efforts: Option<Vec<String>>,
+    responses: bool,
+    messages: bool,
+    images: bool,
+    reasoning: bool,
 }
 
 impl ModelCapabilities {
     pub fn compatible(
         &self,
         provider: HostedProvider,
+        protocol: Protocol,
         tools: bool,
         effort: Option<&str>,
     ) -> Result<(), &'static str> {
+        let spoken = match protocol {
+            Protocol::Responses => self.responses,
+            Protocol::Messages => self.messages,
+        };
+        if !spoken {
+            return Err("protocol_unsupported");
+        }
         if !self.text {
             return Err("text_unsupported");
         }
         if tools && !self.tools {
             return Err("tools_unverified");
         }
-        if provider == HostedProvider::Go
-            && effort.is_some_and(|effort| !self.efforts.iter().any(|value| value == effort))
-        {
+        let listed = |effort| match &self.efforts {
+            Some(efforts) => efforts.iter().any(|value| value == effort),
+            None => provider != HostedProvider::Go,
+        };
+        if effort.is_some_and(|effort| !listed(effort)) {
             return Err("effort_unverified");
         }
         Ok(())
+    }
+
+    /// Whether the model takes the kinds of content in the body's history.
+    pub fn accepts(&self, body: &Value) -> Result<(), &'static str> {
+        let history = &body[if body.get("input").is_some() {
+            "input"
+        } else {
+            "messages"
+        }];
+        if !self.images && holds(history, &["input_image", "image"]) {
+            return Err("This model takes no images.");
+        }
+        if !self.reasoning && holds(history, &["reasoning", "thinking", "redacted_thinking"]) {
+            return Err("This model takes no reasoning items.");
+        }
+        if !self.tools && holds(history, &["custom_tool_call", "custom_tool_call_output"]) {
+            return Err("This model takes no custom tool calls.");
+        }
+        Ok(())
+    }
+}
+
+/// Whether a history has a part of one of these types. Tool arguments are not parts.
+fn holds(value: &Value, kinds: &[&str]) -> bool {
+    match value {
+        Value::Array(values) => values.iter().any(|value| holds(value, kinds)),
+        Value::Object(object) => {
+            object
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kinds.contains(&kind))
+                || ["content", "output"]
+                    .iter()
+                    .filter_map(|key| object.get(*key))
+                    .any(|value| holds(value, kinds))
+        }
+        _ => false,
+    }
+}
+
+/// OpenRouter leaves out what it does not know, which rules nothing out.
+fn openrouter_capabilities(row: &Value) -> ModelCapabilities {
+    let list = |side: &str| -> Option<Vec<String>> {
+        row.pointer(side)?
+            .as_array()?
+            .iter()
+            .map(|value| value.as_str().map(str::to_owned))
+            .collect()
+    };
+    let allows = |side: &str, names: &[&str]| {
+        list(side).is_none_or(|values| values.iter().any(|value| names.contains(&value.as_str())))
+    };
+    const INPUT: &str = "/architecture/input_modalities";
+    const PARAMETERS: &str = "/supported_parameters";
+    ModelCapabilities {
+        text: allows(INPUT, &["text"]) && allows("/architecture/output_modalities", &["text"]),
+        tools: allows(PARAMETERS, &["tools"]),
+        efforts: list("/reasoning/supported_efforts"),
+        responses: allows("/endpoints", &["/api/v1/responses"]),
+        messages: allows("/endpoints", &["/api/v1/messages"]),
+        images: allows(INPUT, &["image"]),
+        reasoning: allows(
+            PARAMETERS,
+            &["reasoning", "reasoning_effort", "include_reasoning"],
+        ),
     }
 }
 
@@ -71,7 +154,7 @@ pub(crate) fn models(
 ) -> Result<HashMap<String, ModelCapabilities>, HostedError> {
     let (list_key, id_key) = match provider {
         HostedProvider::Ollama => ("models", "name"),
-        HostedProvider::Go => ("data", "id"),
+        HostedProvider::Go | HostedProvider::Openrouter => ("data", "id"),
     };
     let rows = catalog[list_key]
         .as_array()
@@ -84,6 +167,10 @@ pub(crate) fn models(
         };
         if !seen.insert(id) {
             models.remove(id);
+            continue;
+        }
+        if provider == HostedProvider::Openrouter {
+            models.insert(id.to_owned(), openrouter_capabilities(row));
             continue;
         }
         let text = |side| {
@@ -105,11 +192,15 @@ pub(crate) fn models(
                 .pointer("/capabilities/reasoning/effort")
                 .or_else(|| row.pointer("/capabilities/reasoning/efforts"))
                 .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect(),
+                .map(|values| {
+                    let names = values.iter().filter_map(Value::as_str);
+                    names.map(str::to_owned).collect()
+                }),
+            responses: true,
+            messages: true,
+            // `HostedConnection::accepts` decides for every model of these providers.
+            images: true,
+            reasoning: true,
         };
         models.insert(id.to_owned(), caps);
     }
@@ -120,6 +211,7 @@ pub(crate) fn models(
 pub struct HostedConnection {
     provider: HostedProvider,
     base: String,
+    key: Secret,
     authorization: HeaderValue,
     client: reqwest::Client,
 }
@@ -156,6 +248,7 @@ impl HostedConnection {
             match provider {
                 HostedProvider::Ollama => "https://ollama.com",
                 HostedProvider::Go => "https://opencode.ai",
+                HostedProvider::Openrouter => "https://openrouter.ai/api",
             }
             .into()
         };
@@ -171,6 +264,7 @@ impl HostedConnection {
         Ok(Self {
             provider,
             base,
+            key: key.into(),
             authorization,
             client,
         })
@@ -178,30 +272,29 @@ impl HostedConnection {
     pub fn provider(&self) -> HostedProvider {
         self.provider
     }
-    async fn request(
+    async fn get(&self, path: &str, limit: usize) -> Result<Value, HostedError> {
+        let request = self
+            .client
+            .get(format!("{}{path}", self.base))
+            .header(AUTHORIZATION, self.authorization.clone())
+            .build()
+            .map_err(|_| HostedError::Unavailable)?;
+        limited_json(self.execute(request).await?, limit).await
+    }
+    async fn execute(
         &self,
-        path: &str,
-        body: Option<Value>,
-        protocol: Option<Protocol>,
-        session: Option<&str>,
+        mut request: reqwest::Request,
     ) -> Result<reqwest::Response, HostedError> {
-        let url = format!("{}{path}", self.base);
-        let mut request = if let Some(body) = body {
-            self.client.post(url).json(&body)
-        } else {
-            self.client.get(url)
-        };
-        request = request.header(AUTHORIZATION, self.authorization.clone());
         if self.provider == HostedProvider::Go {
-            request = request.header(USER_AGENT, concat!("rproxy/", env!("CARGO_PKG_VERSION")));
+            const AGENT: &str = concat!("rproxy/", env!("CARGO_PKG_VERSION"));
+            let agent = HeaderValue::from_static(AGENT);
+            request.headers_mut().insert(USER_AGENT, agent);
         }
-        if protocol == Some(Protocol::Messages) {
-            request = request.header("anthropic-version", "2023-06-01");
-        }
-        if let Some(s) = session {
-            request = request.header("x-opencode-session", s);
-        }
-        let response = request.send().await.map_err(|_| HostedError::Unavailable)?;
+        let response = self
+            .client
+            .execute(request)
+            .await
+            .map_err(|_| HostedError::Unavailable)?;
         if response.status().is_success() {
             return Ok(response);
         }
@@ -210,27 +303,38 @@ impl HostedConnection {
             .headers()
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|v| retry_after(v, SystemTime::now()));
-        // Explicit Go quota errors are distinguishable only if the provider supplies a code.
-        if self.provider == HostedProvider::Go && status == 429 {
-            let body = tokio::time::timeout(Duration::from_secs(15), limited_json(response))
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or(Value::Null);
-            let code = body
-                .pointer("/error/code")
-                .and_then(Value::as_str)
-                .or_else(|| body.get("code").and_then(Value::as_str));
-            return Err(
-                if matches!(code, Some("go_usage_limit") | Some("usage_limit_exceeded"))
+        // These statuses mean different things, which only the body tells apart.
+        match (self.provider, status) {
+            (HostedProvider::Go, 429) => {
+                let body = error_body(response).await;
+                let code = body
+                    .pointer("/error/code")
+                    .and_then(Value::as_str)
+                    .or_else(|| body.get("code").and_then(Value::as_str));
+                let exhausted = matches!(code, Some("go_usage_limit" | "usage_limit_exceeded"))
                     || body.pointer("/error/type").and_then(Value::as_str)
-                        == Some("GoUsageLimitError")
-                {
-                    HostedError::GoQuota { retry_at }
+                        == Some("GoUsageLimitError");
+                return Err(if exhausted {
+                    HostedError::Exhausted { retry_at }
                 } else {
                     HostedError::Throttled { retry_at }
-                },
-            );
+                });
+            }
+            (HostedProvider::Openrouter, 402) => {
+                let body = error_body(response).await;
+                // Requests in flight hold part of the budget. It is free again
+                // after Retry-After. Any other source needs the user to act.
+                let in_flight = body.pointer("/error/metadata/limit_source")
+                    == Some(&Value::from("openrouter_in_flight_budget"));
+                return Err(if in_flight && retry_at.is_none() {
+                    HostedError::Throttled { retry_at }
+                } else {
+                    HostedError::Exhausted {
+                        retry_at: retry_at.filter(|_| in_flight),
+                    }
+                });
+            }
+            _ => {}
         }
         Err(match status {
             401 => HostedError::Unauthorized,
@@ -243,13 +347,14 @@ impl HostedConnection {
         })
     }
     pub async fn catalog(&self) -> Result<HashMap<String, ModelCapabilities>, HostedError> {
-        let path = match self.provider {
-            HostedProvider::Ollama => "/api/tags",
-            HostedProvider::Go => "/inference/go/v1/models",
+        let (path, limit) = match self.provider {
+            HostedProvider::Ollama => ("/api/tags", LIMIT),
+            HostedProvider::Go => ("/inference/go/v1/models", LIMIT),
+            // Hundreds of models, each with a description and prices.
+            HostedProvider::Openrouter => ("/v1/models", 16 * LIMIT),
         };
         tokio::time::timeout(Duration::from_secs(15), async {
-            let response = limited_json(self.request(path, None, None, None).await?).await?;
-            models(self.provider, &response)
+            models(self.provider, &self.get(path, limit).await?)
         })
         .await
         .map_err(|_| HostedError::Unavailable)?
@@ -258,20 +363,24 @@ impl HostedConnection {
         let path = match self.provider {
             HostedProvider::Ollama => "/api/balance",
             HostedProvider::Go => "/inference/go/v1/usage",
+            // Not read yet, so its usage is unknown.
+            HostedProvider::Openrouter => return Err(HostedError::Unavailable),
         };
-        let value = tokio::time::timeout(Duration::from_secs(15), async {
-            limited_json(self.request(path, None, None, None).await?).await
-        })
-        .await
-        .map_err(|_| HostedError::Unavailable)??;
+        let value = tokio::time::timeout(Duration::from_secs(15), self.get(path, LIMIT))
+            .await
+            .map_err(|_| HostedError::Unavailable)??;
+        let now = SystemTime::now();
         match self.provider {
             HostedProvider::Ollama => {
-                crate::ollama_cloud::normalize_balance(&value, SystemTime::now())
-                    .map(|x| x.observation)
+                crate::ollama_cloud::normalize_balance(&value, now).map(|x| x.observation)
             }
-            HostedProvider::Go => crate::opencode_go::normalize_usage(&value, SystemTime::now()),
+            _ => crate::opencode_go::normalize_usage(&value, now),
         }
         .map_err(|_| HostedError::InvalidResponse)
+    }
+    /// Whether this provider takes the body, or what is wrong with it. Sends nothing.
+    pub fn accepts(&self, protocol: Protocol, body: &Value) -> Result<(), &'static str> {
+        validate(self.provider, protocol, body)
     }
     pub async fn inference(
         &self,
@@ -279,103 +388,153 @@ impl HostedConnection {
         body: Value,
         session: Option<&str>,
     ) -> Result<reqwest::Response, HostedError> {
-        validate_provider_body(self.provider, protocol, &body)?;
-        if self.provider == HostedProvider::Go
-            && session
-                .is_none_or(|s| s.is_empty() || s.len() > 256 || HeaderValue::from_str(s).is_err())
-        {
+        self.accepts(protocol, &body)
+            .map_err(|_| HostedError::InvalidRequest)?;
+        let Value::Object(body) = body else {
             return Err(HostedError::InvalidRequest);
-        }
-        let path = match (self.provider, protocol) {
-            (HostedProvider::Ollama, Protocol::Responses) => "/v1/responses",
-            (HostedProvider::Ollama, Protocol::Messages) => "/v1/messages",
-            (HostedProvider::Go, Protocol::Responses) => "/inference/go/openai/v1/responses",
-            (HostedProvider::Go, Protocol::Messages) => "/inference/go/anthropic/v1/messages",
         };
-        self.request(
-            path,
-            Some(body),
-            Some(protocol),
-            if self.provider == HostedProvider::Go {
-                session
-            } else {
-                None
-            },
-        )
-        .await
+        let mut request =
+            rig_hosted::encode(self.provider, protocol, self.key.expose(), &self.base, body)?;
+        if self.provider == HostedProvider::Go {
+            let session = session
+                .filter(|s| !s.is_empty() && s.len() <= 256)
+                .and_then(|s| HeaderValue::from_str(s).ok())
+                .ok_or(HostedError::InvalidRequest)?;
+            request.headers_mut().insert("x-opencode-session", session);
+        }
+        let request =
+            reqwest::Request::try_from(request).map_err(|_| HostedError::InvalidRequest)?;
+        self.execute(request).await
     }
 }
-fn validate_body(protocol: Protocol, body: &Value) -> Result<(), HostedError> {
-    let o = body.as_object().ok_or(HostedError::InvalidRequest)?;
-    if o.get("model")
+fn validate(
+    provider: HostedProvider,
+    protocol: Protocol,
+    body: &Value,
+) -> Result<(), &'static str> {
+    let object = body.as_object().ok_or("Expected a JSON object.")?;
+    if object
+        .get("model")
         .and_then(Value::as_str)
         .is_none_or(str::is_empty)
     {
-        return Err(HostedError::InvalidRequest);
+        return Err("Expected a model.");
     }
-    if protocol == Protocol::Responses {
-        if o.get("store").is_some_and(|v| v != false)
-            || o.get("previous_response_id").is_some_and(|v| !v.is_null())
-            || o.get("conversation").is_some_and(|v| !v.is_null())
-            || o.get("prompt").is_some_and(|v| !v.is_null())
-        {
-            return Err(HostedError::InvalidRequest);
-        }
-        if let Some(tools) = o.get("tools")
-            && !tools.as_array().is_some_and(|ts| {
-                ts.iter()
-                    .all(|t| t.get("type").and_then(Value::as_str) == Some("function"))
-            })
-        {
-            return Err(HostedError::InvalidRequest);
-        }
-        if let Some(input) = o.get("input").and_then(Value::as_array) {
-            let mut calls = std::collections::HashSet::new();
-            for item in input {
-                match item.get("type").and_then(Value::as_str) {
-                    Some("function_call") => {
-                        let id = item
-                            .get("call_id")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .ok_or(HostedError::InvalidRequest)?;
-                        calls.insert(id);
-                    }
-                    Some("function_call_output") => {
-                        let id = item
-                            .get("call_id")
-                            .and_then(Value::as_str)
-                            .ok_or(HostedError::InvalidRequest)?;
-                        if !calls.contains(id) {
-                            return Err(HostedError::InvalidRequest);
-                        }
-                    }
-                    None | Some("message") => {
-                        if let Some(content) = item.get("content").and_then(Value::as_array)
-                            && content.iter().any(|c| {
-                                !matches!(
-                                    c.get("type").and_then(Value::as_str),
-                                    Some("input_text" | "output_text")
-                                )
-                            })
-                        {
-                            return Err(HostedError::InvalidRequest);
-                        }
-                    }
-                    _ => return Err(HostedError::InvalidRequest),
-                }
+    match (provider, protocol) {
+        (HostedProvider::Openrouter, Protocol::Responses) => {
+            // Its catalog decides about the content.
+            if crate::portability::stored(object) {
+                return Err(STATELESS);
             }
-        } else if !o.get("input").is_some_and(Value::is_string) {
-            return Err(HostedError::InvalidRequest);
+            Ok(())
         }
+        (_, Protocol::Responses) => validate_responses(object),
+        (HostedProvider::Ollama, Protocol::Messages) => validate_ollama_messages(object),
+        (_, Protocol::Messages) => Ok(()),
+    }
+}
+const STATELESS: &str =
+    "This provider stores no responses. Send the whole history and leave store off.";
+fn validate_responses(o: &Map<String, Value>) -> Result<(), &'static str> {
+    if o.get("store").is_some_and(|v| v != false)
+        || o.get("previous_response_id").is_some_and(|v| !v.is_null())
+        || o.get("conversation").is_some_and(|v| !v.is_null())
+        || o.get("prompt").is_some_and(|v| !v.is_null())
+    {
+        return Err(STATELESS);
+    }
+    if let Some(tools) = o.get("tools")
+        && !tools.as_array().is_some_and(|ts| {
+            ts.iter()
+                .all(|t| t.get("type").and_then(Value::as_str) == Some("function"))
+        })
+    {
+        return Err("This provider takes only function tools.");
+    }
+    if let Some(input) = o.get("input").and_then(Value::as_array) {
+        const UNLINKED: &str = "A function call output needs its function call.";
+        let mut calls = HashSet::new();
+        for item in input {
+            let call_id = item.get("call_id").and_then(Value::as_str);
+            match item.get("type").and_then(Value::as_str) {
+                Some("function_call") => {
+                    let id = call_id
+                        .filter(|s| !s.is_empty())
+                        .ok_or("A function call needs a call_id.")?;
+                    calls.insert(id);
+                }
+                Some("function_call_output") => {
+                    if !calls.contains(call_id.ok_or(UNLINKED)?) {
+                        return Err(UNLINKED);
+                    }
+                }
+                None | Some("message") => {
+                    if let Some(content) = item.get("content").and_then(Value::as_array)
+                        && content.iter().any(|c| {
+                            !matches!(
+                                c.get("type").and_then(Value::as_str),
+                                Some("input_text" | "output_text")
+                            )
+                        })
+                    {
+                        return Err("This provider takes only text in messages.");
+                    }
+                }
+                _ => return Err("This provider takes only messages and function calls."),
+            }
+        }
+    } else if !o.get("input").is_some_and(Value::is_string) {
+        return Err("Expected input as a string or a list.");
     }
     Ok(())
 }
-async fn limited_json(mut response: reqwest::Response) -> Result<Value, HostedError> {
-    const LIMIT: usize = 1024 * 1024;
+fn validate_ollama_messages(o: &Map<String, Value>) -> Result<(), &'static str> {
+    if o.get("tool_choice")
+        .and_then(|v| v.get("type"))
+        .and_then(Value::as_str)
+        .is_some_and(|t| t != "auto")
+    {
+        return Err("This provider takes only the automatic tool choice.");
+    }
+    fn unsupported(v: &Value) -> bool {
+        match v {
+            Value::Array(values) => values.iter().any(unsupported),
+            Value::Object(object) => {
+                let kind = object.get("type").and_then(Value::as_str);
+                if kind == Some("document")
+                    || kind == Some("pdf")
+                    || (kind == Some("image")
+                        && object
+                            .get("source")
+                            .and_then(|s| s.get("type"))
+                            .and_then(Value::as_str)
+                            != Some("base64"))
+                {
+                    return true;
+                }
+                object.values().any(unsupported)
+            }
+            _ => false,
+        }
+    }
+    if o.get("messages").is_some_and(unsupported) {
+        return Err("This provider takes no documents and only inline images.");
+    }
+    Ok(())
+}
+const LIMIT: usize = 1024 * 1024;
+/// The body of an error response, or null if it cannot be read.
+async fn error_body(response: reqwest::Response) -> Value {
+    tokio::time::timeout(Duration::from_secs(15), limited_json(response, LIMIT))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(Value::Null)
+}
+async fn limited_json(mut response: reqwest::Response, limit: usize) -> Result<Value, HostedError> {
     if response
         .content_length()
-        .is_some_and(|length| length > LIMIT as u64)
+        .is_some_and(|length| length > limit as u64)
     {
         return Err(HostedError::InvalidResponse);
     }
@@ -385,54 +544,12 @@ async fn limited_json(mut response: reqwest::Response) -> Result<Value, HostedEr
         .await
         .map_err(|_| HostedError::Unavailable)?
     {
-        if bytes.len().saturating_add(chunk.len()) > LIMIT {
+        if bytes.len().saturating_add(chunk.len()) > limit {
             return Err(HostedError::InvalidResponse);
         }
         bytes.extend_from_slice(&chunk);
     }
     serde_json::from_slice(&bytes).map_err(|_| HostedError::InvalidResponse)
-}
-pub(crate) fn validate_provider_body(
-    provider: HostedProvider,
-    protocol: Protocol,
-    body: &Value,
-) -> Result<(), HostedError> {
-    validate_body(protocol, body)?;
-    if provider == HostedProvider::Ollama && protocol == Protocol::Messages {
-        if body
-            .get("tool_choice")
-            .and_then(|v| v.get("type"))
-            .and_then(Value::as_str)
-            .is_some_and(|t| t != "auto")
-        {
-            return Err(HostedError::InvalidRequest);
-        }
-        fn unsupported(v: &Value) -> bool {
-            match v {
-                Value::Array(values) => values.iter().any(unsupported),
-                Value::Object(object) => {
-                    let kind = object.get("type").and_then(Value::as_str);
-                    if kind == Some("document")
-                        || kind == Some("pdf")
-                        || (kind == Some("image")
-                            && object
-                                .get("source")
-                                .and_then(|s| s.get("type"))
-                                .and_then(Value::as_str)
-                                != Some("base64"))
-                    {
-                        return true;
-                    }
-                    object.values().any(unsupported)
-                }
-                _ => false,
-            }
-        }
-        if body.get("messages").is_some_and(unsupported) {
-            return Err(HostedError::InvalidRequest);
-        }
-    }
-    Ok(())
 }
 /// Parse the UTC RFC3339 timestamps supplied by the quota endpoints.
 pub fn timestamp(value: &Value) -> Option<SystemTime> {
@@ -523,6 +640,7 @@ mod tests {
         for (provider, list, id) in [
             (HostedProvider::Ollama, "models", "name"),
             (HostedProvider::Go, "data", "id"),
+            (HostedProvider::Openrouter, "data", "id"),
         ] {
             let catalog = json!({ (list): [
                 { (id): "good-a" }, { (id): "duplicate" }, {}, { (id): "" },
@@ -541,6 +659,97 @@ mod tests {
     }
 
     #[test]
+    fn openrouter_rows_rule_out_only_what_they_name() {
+        use serde_json::json;
+        let row = |row: Value| {
+            let catalog = json!({"data": [{"id": "m", "endpoints": row["endpoints"],
+                "supported_parameters": row["supported_parameters"],
+                "architecture": row["architecture"], "reasoning": row["reasoning"]}]});
+            let mut parsed = models(HostedProvider::Openrouter, &catalog).unwrap();
+            parsed.remove("m").unwrap()
+        };
+        let fits = |row: &ModelCapabilities, protocol, tools, effort| {
+            row.compatible(HostedProvider::Openrouter, protocol, tools, effort)
+        };
+        let image = json!({"input": [{"role": "user", "content": [{"type": "input_image"}]}]});
+        let nested = json!({"messages": [{"role": "user", "content": [
+            {"type": "tool_result", "content": [{"type": "image"}]}]}]});
+        let reasoning = json!({"input": [{"type": "reasoning", "encrypted_content": "x"}]});
+        let thinking =
+            json!({"messages": [{"role": "assistant", "content": [{"type": "thinking"}]}]});
+        let custom = json!({"input": [{"type": "custom_tool_call", "call_id": "c"}]});
+        // A tool argument that looks like an image is not one.
+        let argument = json!({"messages": [{"role": "assistant", "content": [
+            {"type": "tool_use", "input": {"content": {"type": "image"}}}]}]});
+
+        for silent in [
+            json!({}),
+            json!({"endpoints": "x", "supported_parameters": [1], "architecture": 1}),
+        ] {
+            let silent = row(silent);
+            for protocol in [Protocol::Responses, Protocol::Messages] {
+                assert_eq!(fits(&silent, protocol, true, Some("high")), Ok(()));
+            }
+            for body in [&image, &nested, &reasoning, &thinking, &custom, &argument] {
+                assert_eq!(silent.accepts(body), Ok(()), "{body}");
+            }
+        }
+
+        let plain = row(json!({
+            "endpoints": ["/api/v1/chat/completions", "/api/v1/messages"],
+            "supported_parameters": ["temperature"],
+            "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]},
+            "reasoning": {"supported_efforts": ["low"]},
+        }));
+        let messages = Protocol::Messages;
+        assert_eq!(
+            fits(&plain, Protocol::Responses, false, None),
+            Err("protocol_unsupported")
+        );
+        assert_eq!(fits(&plain, messages, false, Some("low")), Ok(()));
+        assert_eq!(fits(&plain, messages, true, None), Err("tools_unverified"));
+        assert_eq!(
+            fits(&plain, messages, false, Some("high")),
+            Err("effort_unverified")
+        );
+        for body in [&image, &nested, &reasoning, &thinking, &custom] {
+            assert!(plain.accepts(body).is_err(), "{body}");
+        }
+        assert_eq!(plain.accepts(&argument), Ok(()));
+
+        let drawing = row(json!({"architecture": {"output_modalities": ["image"]}}));
+        assert_eq!(
+            fits(&drawing, messages, false, None),
+            Err("text_unsupported")
+        );
+
+        let full = row(json!({
+            "supported_parameters": ["tools", "reasoning_effort"],
+            "architecture": {"input_modalities": ["text", "image"]},
+        }));
+        for body in [&image, &nested, &reasoning, &thinking, &custom] {
+            assert_eq!(full.accepts(body), Ok(()), "{body}");
+        }
+    }
+    #[test]
+    fn openrouter_takes_what_the_others_refuse_but_nothing_stored() {
+        use serde_json::json;
+        let check = |body: Value| validate(HostedProvider::Openrouter, Protocol::Responses, &body);
+        assert_eq!(
+            check(
+                json!({"model": "m", "store": false, "previous_response_id": null,
+                "tools": [{"type": "custom"}], "input": [{"type": "reasoning"}, {"type": "custom_tool_call"}]})
+            ),
+            Ok(())
+        );
+        for stored in [
+            json!({"model": "m", "input": "x", "store": true}),
+            json!({"model": "m", "input": "x", "previous_response_id": "r"}),
+        ] {
+            assert_eq!(check(stored), Err(STATELESS));
+        }
+    }
+    #[test]
     fn detects_paid_final_event_across_chunk_boundaries() {
         let mut observer = PaidObserver::default();
         assert!(!observer.observe(
@@ -557,34 +766,37 @@ mod tests {
     fn rejects_unlinked_function_output_and_hosted_tools() {
         let unlinked = serde_json::json!({"model":"m","input":[{"type":"function_call_output","call_id":"missing","output":"x"}]});
         assert_eq!(
-            validate_body(Protocol::Responses, &unlinked),
-            Err(HostedError::InvalidRequest)
+            validate(HostedProvider::Go, Protocol::Responses, &unlinked),
+            Err("A function call output needs its function call.")
         );
         let hosted = serde_json::json!({"model":"m","input":"x","tools":[{"type":"web_search"}]});
         assert_eq!(
-            validate_body(Protocol::Responses, &hosted),
-            Err(HostedError::InvalidRequest)
+            validate(HostedProvider::Go, Protocol::Responses, &hosted),
+            Err("This provider takes only function tools.")
         );
     }
     #[test]
     fn accepts_linked_stateless_function_history() {
         let linked = serde_json::json!({"model":"m","store":false,"input":[{"type":"function_call","call_id":"call-1","name":"f","arguments":"{}"},{"type":"function_call_output","call_id":"call-1","output":"ok"}]});
-        assert_eq!(validate_body(Protocol::Responses, &linked), Ok(()));
+        assert_eq!(
+            validate(HostedProvider::Go, Protocol::Responses, &linked),
+            Ok(())
+        );
     }
     #[test]
     fn ollama_rejects_forced_none_and_url_images() {
         let none = serde_json::json!({"model":"m","messages":[],"tool_choice":{"type":"none"}});
         assert_eq!(
-            validate_provider_body(HostedProvider::Ollama, Protocol::Messages, &none),
-            Err(HostedError::InvalidRequest)
+            validate(HostedProvider::Ollama, Protocol::Messages, &none),
+            Err("This provider takes only the automatic tool choice.")
         );
         let image = serde_json::json!({"model":"m","messages":[{"role":"user","content":[{"type":"image","source":{"type":"url","url":"https://example.com/image"}}]}]});
         assert_eq!(
-            validate_provider_body(HostedProvider::Ollama, Protocol::Messages, &image),
-            Err(HostedError::InvalidRequest)
+            validate(HostedProvider::Ollama, Protocol::Messages, &image),
+            Err("This provider takes no documents and only inline images.")
         );
         assert_eq!(
-            validate_provider_body(HostedProvider::Go, Protocol::Messages, &image),
+            validate(HostedProvider::Go, Protocol::Messages, &image),
             Ok(())
         );
     }

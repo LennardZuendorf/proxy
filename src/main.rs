@@ -14,6 +14,7 @@ mod provider_runtime;
 mod provider_setup;
 mod quota;
 mod quota_identity;
+mod rig_hosted;
 mod rig_meridian;
 mod route_cli;
 mod route_policy;

@@ -68,7 +68,7 @@ def proxy(binary, settings):
             with socket.socket() as sock:
                 sock.bind(('127.0.0.1', 0))
                 port = sock.getsockname()[1]
-            env = dict(os.environ, XDG_CONFIG_HOME=home, PROXY_ADDR=f'127.0.0.1:{port}', RPROXY_QUOTA_TEST_BASE_URL=f'http://127.0.0.1:{server.server_port}', OLLAMA_API_KEY='fixture-ollama-secret', OPENCODE_API_KEY='fixture-go-secret')
+            env = dict(os.environ, XDG_CONFIG_HOME=home, PROXY_ADDR=f'127.0.0.1:{port}', RPROXY_QUOTA_TEST_BASE_URL=f'http://127.0.0.1:{server.server_port}', OLLAMA_API_KEY='fixture-ollama-secret', OPENCODE_API_KEY='fixture-go-secret', OPENROUTER_API_KEY='')
 
             def request(method, path, body=None, headers=None):
                 conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
@@ -201,7 +201,7 @@ def version_1_targets(binary):
         result = ready(request, 'reserved', ['tight', 'healthy'])
         assert result['decision']['model'] == 'cloud-second', result
         result = ready(request, 'router', ['excluded', 'healthy'])
-        assert result['candidates'][0]['reason'] == 'provider_unavailable', result
+        assert result['candidates'][0]['reason'] == 'credential_unavailable', result
         check_sent(send(request, 'router'), 'cloud-second')
         # Last, because its sessions reserve usage.
         ready(request, 'weighted', ['healthy', 'healthy'])
