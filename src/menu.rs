@@ -251,7 +251,13 @@ pub async fn run() -> Result<()> {
     if let [action, rest @ ..] = args.as_slice()
         && action == "migrate"
     {
-        return migrate::command(rest).await;
+        if let Err(error) = migrate::command(rest).await {
+            // Not returned to main, which prints with Debug: that would escape
+            // the command some of these errors tell the user to run.
+            let _ = writeln!(io::stderr(), "Error: {error}");
+            std::process::exit(1);
+        }
+        return Ok(());
     }
     let path = settings::path()?;
     let initial = Snapshot::read(path.clone())?;

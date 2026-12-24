@@ -471,43 +471,86 @@ pub async fn command(args: &[String]) -> Result<(), Box<dyn Error>> {
     })?;
 
     snapshot.settings = plan.settings;
-    let mut result = Ok(());
-    if running {
-        result = service::command("stop").await;
-    }
-    if result.is_ok() {
-        result = snapshot.save().map_err(Into::into);
-    }
-    if let Err(error) = result {
-        let mut message = format!(
-            "The settings were not migrated: {} A backup of the previewed file is at {}.",
-            sentence(error),
-            backup.display()
-        );
-        if running {
-            message += &match service::command("start").await {
-                Ok(()) => " The server runs again on the settings file as it is now.".into(),
-                Err(e) => format!(" The server did not start again: {}", sentence(e)),
-            };
-        }
-        return Err(message.into());
-    }
-    println!(
+    replace(&snapshot, running, &backup).await?;
+    // The work is done, whether or not someone still reads this.
+    let _ = writeln!(
+        io::stdout(),
         "Migrated {}. The old file is at {}.",
         path.display(),
         backup.display()
     );
-    if running && let Err(error) = service::command("start").await {
-        return Err(format!(
-            "The settings were migrated, but the server did not start again: {} The old file is at {}. To go back, run: cp -p {} {} && rproxy start",
-            sentence(error),
-            backup.display(),
-            quoted(&backup),
-            quoted(&path)
-        )
-        .into());
-    }
     Ok(())
+}
+
+/// Save with the server stopped, and start it again whatever happens. Between the
+/// two nothing may end this process: not a signal, and not output nobody reads.
+async fn replace(snapshot: &Snapshot, running: bool, backup: &Path) -> Result<(), String> {
+    let stopped = if running {
+        match service::hold_signals() {
+            Ok(()) => service::command("stop").await,
+            Err(error) => Err(error.into()),
+        }
+    } else {
+        Ok(())
+    };
+    let saved = match stopped {
+        Ok(()) => snapshot
+            .save()
+            .map_err(|error| failed_save(snapshot, error)),
+        Err(error) => Err(format!(
+            "The settings were not migrated: {}",
+            sentence(error)
+        )),
+    };
+    let started = if running {
+        service::command("start").await.map_err(sentence)
+    } else {
+        Ok(())
+    };
+    match (saved, started) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Err(error)) => Err(format!(
+            "The settings were migrated, but the server did not start again: {error} The old file is at {}. To go back, run: cp -p {} {} && rproxy start",
+            backup.display(),
+            quoted(backup),
+            quoted(snapshot.path())
+        )),
+        (Err(problem), started) => {
+            let server = match started {
+                Ok(()) if running => {
+                    " The server runs again on the settings file as it is now.".into()
+                }
+                Ok(()) => String::new(),
+                Err(error) => format!(" The server did not start again: {error}"),
+            };
+            Err(format!(
+                "{problem} A backup of the previewed file is at {}.{server}",
+                backup.display()
+            ))
+        }
+    }
+}
+
+/// A save can fail after the new file is in place, so only the file can tell.
+fn failed_save(snapshot: &Snapshot, error: io::Error) -> String {
+    let error = sentence(error);
+    let migrated = Snapshot::read(snapshot.path().to_owned())
+        .is_ok_and(|now| now.legacy.is_none() && now.settings == snapshot.settings);
+    if migrated {
+        return format!(
+            "The settings were migrated, but the new file may not be safely on disk yet: {error}"
+        );
+    }
+    match snapshot.unchanged() {
+        Ok(true) => format!("The settings were not migrated: {error}"),
+        Ok(false) => format!(
+            "The settings were not migrated: {error} The file now holds something else than the preview was made from."
+        ),
+        Err(unread) => format!(
+            "The settings were not migrated: {error} The file cannot be read now: {}",
+            sentence(unread)
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -776,5 +819,34 @@ Restart client sessions that run on ultra or genius.
         let error = back_up(&snapshot, 7).unwrap_err().to_string();
         assert!(error.contains("settings.v0.7.json"), "{error}");
         assert_eq!(fs::read(&backup).unwrap(), b"older");
+    }
+
+    #[test]
+    fn a_failed_save_is_described_by_what_the_file_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let old = r#"{"aliases":{"ultra":{"primary":{"provider":"meridian","model":"a"}}}}"#;
+        fs::write(&path, old).unwrap();
+        let mut snapshot = Snapshot::read(path.clone()).unwrap();
+        snapshot.settings = plan(&snapshot.legacy.take().unwrap()).unwrap().settings;
+        let explain = || failed_save(&snapshot, io::Error::other("fixture reason"));
+
+        let text = explain();
+        assert!(
+            text.contains("were not migrated: fixture reason."),
+            "{text}"
+        );
+        // The error came after the new file was in place.
+        fs::write(&path, serde_json::to_vec(&snapshot.settings).unwrap()).unwrap();
+        let text = explain();
+        assert!(text.contains("The settings were migrated, but"), "{text}");
+        assert!(text.contains("fixture reason."), "{text}");
+        // Someone else's file is neither.
+        for other in [r#"{"version":1}"#, "{}", "broken"] {
+            fs::write(&path, other).unwrap();
+            let text = explain();
+            assert!(text.contains("were not migrated"), "{text}");
+            assert!(text.contains("holds something else"), "{text}");
+        }
     }
 }

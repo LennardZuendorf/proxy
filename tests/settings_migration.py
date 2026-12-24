@@ -4,6 +4,7 @@ import json
 import os
 import pty
 import shlex
+import signal
 import socket
 import subprocess
 import sys
@@ -14,6 +15,7 @@ from contextlib import contextmanager
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
+from meridian_lifecycle import alive, unused_ports
 from settings_v0_compat import Upstream
 
 TOP, MID = 'claude-top', 'claude-mid'
@@ -36,7 +38,7 @@ class Setup:
 
     def __init__(self, binary, home, upstream, settings):
         self.binary = binary
-        self.path = Path(home) / 'my config/rproxy/settings.json'
+        self.path = Path(home) / "user's config/rproxy/settings.json"
         self.path.parent.mkdir(parents=True)
         self.path.write_text(json.dumps(settings))
         self.path.chmod(0o640)
@@ -46,7 +48,7 @@ class Setup:
             self.port = sock.getsockname()[1]
         base = f'http://127.0.0.1:{upstream.server_port}'
         self.env = {
-            'PATH': os.environ['PATH'], 'HOME': home, 'XDG_CONFIG_HOME': str(Path(home) / 'my config'),
+            'PATH': os.environ['PATH'], 'HOME': home, 'XDG_CONFIG_HOME': str(Path(home) / "user's config"),
             'PROXY_ADDR': f'127.0.0.1:{self.port}', 'MERIDIAN_ADDR': f'127.0.0.1:{upstream.server_port}',
             'RPROXY_QUOTA_TEST_BASE_URL': base, 'OLLAMA_API_KEY': 'fixture-ollama-secret',
         }
@@ -99,7 +101,7 @@ class Setup:
         # `ultra` stays as a hidden name.
         assert [self.model(n) for n in ('genius', 'smart', 'ultra')] == [TOP, MID, TOP]
 
-    def confirm(self, answer, before=lambda: None):
+    def confirm(self, answer, before=lambda proc: None):
         """Run in a terminal, act once the preview waits, then answer."""
         master, slave = pty.openpty()
         try:
@@ -110,7 +112,7 @@ class Setup:
                 shown = b''
                 while b'[y/N]' not in shown:
                     shown += os.read(master, 4096)
-                before()
+                before(proc)
                 os.write(master, answer.encode() + b'\n')
                 stderr = proc.communicate(timeout=60)[1]
             finally:
@@ -204,12 +206,19 @@ def running_server(s):
 
         # What was confirmed is what was shown.
         edited = json.dumps({**OLD, 'mode': 'saving'}).encode()
-        code, shown, stderr = s.confirm('y', lambda: s.path.write_bytes(edited))
+        code, shown, stderr = s.confirm('y', lambda proc: s.path.write_bytes(edited))
         assert code != 0 and 'changed after the preview' in stderr, (shown, stderr)
         assert s.path.read_bytes() == edited and s.files() == {'settings.json'}
         assert proc.poll() is None
         s.serves_old()
         s.path.write_bytes(s.original)
+
+        # Until the server stops, an interrupt ends the command and nothing else.
+        code, _, _ = s.confirm('', lambda proc: proc.send_signal(signal.SIGINT))
+        assert code == -signal.SIGINT, code
+        s.untouched()
+        assert proc.poll() is None
+        s.serves_old()
 
         code, shown, stderr = s.confirm('y')
         assert code == 0, (shown, stderr)
@@ -218,6 +227,84 @@ def running_server(s):
     s.backup()
     assert 'is running' in s.status()
     s.serves_new()
+
+
+def closed_stdout(s):
+    """Nobody reads the output any more, but the server must come back."""
+    for last in ('The old file is kept', 'rproxy is stopped'):
+        with s.foreground() as proc:
+            command = subprocess.Popen([s.binary, 'settings', 'migrate', '--yes'], env=s.env, text=True,
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            while last not in (line := command.stdout.readline()):
+                assert line, 'output ended early'
+            command.stdout.close()
+            stderr = command.stderr.read()
+            command.stderr.close()
+            assert command.wait(60) == 0 and stderr == '', (last, stderr)
+            assert proc.wait(5) == 0
+        assert 'is running' in s.status()
+        s.serves_new()
+        assert 'stopped' in s.cli('stop').stdout
+        s.backup().unlink()
+        s.path.write_bytes(s.original)
+
+
+# A Meridian that rproxy starts itself, and that takes a while to stop.
+SLOW_MERIDIAN = """#!{python}
+import os, signal, sys, time
+sys.path.insert(0, {tests!r})
+from pathlib import Path
+from meridian_lifecycle import fake_meridian
+state = Path(os.environ['TEST_STATE'])
+def stop(*_):
+    (state / 'stopping').touch()
+    time.sleep(1.5)
+    os._exit(0)
+signal.signal(signal.SIGTERM, stop)
+(state / 'server').write_text(str(os.getppid()))
+fake_meridian()
+"""
+
+
+def interrupted(s):
+    """Once the server is told to stop, the migration finishes whatever happens."""
+    state = Path(s.env['HOME'])
+    fixture = state / 'meridian'
+    fixture.write_text(SLOW_MERIDIAN.format(python=sys.executable, tests=str(Path(__file__).resolve().parent)))
+    fixture.chmod(0o755)
+    s.env.update(PATH=f"{state}:{s.env['PATH']}", TEST_STATE=str(state),
+                 MERIDIAN_ADDR=f'127.0.0.1:{unused_ports()[0]}')
+    with s.foreground() as proc:
+        s.serves_old()
+        with subprocess.Popen([s.binary, 'settings', 'migrate', '--yes'], env=s.env, text=True,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as command:
+            deadline = time.monotonic() + 10
+            while not (state / 'stopping').exists():
+                assert command.poll() is None and time.monotonic() < deadline, 'the server was not stopped'
+                time.sleep(.01)
+            for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                command.send_signal(number)
+            stdout, stderr = command.communicate(timeout=60)
+        assert command.returncode == 0, (command.returncode, stdout, stderr)
+        assert proc.wait(5) == 0
+    s.backup()
+    s.serves_new()
+
+    # The new server does not inherit the deaf ears.
+    server = int((state / 'server').read_text())
+    assert server != proc.pid
+    status = Path(f'/proc/{server}/status')
+    if status.exists():
+        fields = dict(line.split(':\t', 1) for line in status.read_text().splitlines())
+        held = sum(1 << (n - 1) for n in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP))
+        assert not int(fields['SigBlk'], 16) & held and not int(fields['SigIgn'], 16) & held, fields
+    os.kill(server, signal.SIGINT)
+    deadline = time.monotonic() + 10
+    while 'stopped' not in s.status():
+        assert time.monotonic() < deadline, 'the new server ignores SIGINT'
+        time.sleep(.05)
+    # Its Meridian went with it.
+    assert not any(alive(int(pid)) for pid in (state / 'pids').read_text().split())
 
 
 def failed_save(s):
@@ -265,7 +352,7 @@ def failed_start(s):
 
 
 def main(binary):
-    cases = [without_server, refusals, running_server, failed_save, failed_start]
+    cases = [without_server, refusals, running_server, closed_stdout, interrupted, failed_save, failed_start]
     if os.geteuid() != 0:
         cases.append(read_only_directory)
     with ThreadingHTTPServer(('127.0.0.1', 0), Upstream) as upstream:

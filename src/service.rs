@@ -176,13 +176,18 @@ mod unix {
         Ok(Some(reply[0]))
     }
 
+    /// A closed stdout must not end a command that still has a server to start.
+    fn say(line: &str) {
+        let _ = writeln!(io::stdout(), "{line}");
+    }
+
     fn start(paths: &Paths) -> io::Result<()> {
         let mut child: Option<Child> = None;
         let deadline = Instant::now() + START_WAIT;
         loop {
             let state = query(paths, b'?')?;
             if state == Some(b'R') {
-                println!("rproxy is running");
+                say("rproxy is running");
                 // CLI exits after reaping is handed to init. In the persistent
                 // settings UI, also reap the child when it eventually exits.
                 if let Some(mut launched) = child {
@@ -246,7 +251,7 @@ mod unix {
             }
             thread::sleep(POLL);
         }
-        println!("rproxy is stopped");
+        say("rproxy is stopped");
         Ok(())
     }
 
@@ -260,7 +265,7 @@ mod unix {
                 None => "starting or stopping",
                 _ => return Err(io::Error::other("Invalid rproxy control reply")),
             };
-            println!("rproxy is {state}");
+            say(&format!("rproxy is {state}"));
             return Ok(());
         }
         let operations = lock_file(&paths.operations)?;
@@ -291,6 +296,22 @@ mod unix {
         Ok(!try_lock(&lock_file(&Paths::new()?.owner)?)?)
     }
 
+    /// From now on this process ignores the signals that would end it. Tokio keeps
+    /// its handlers for the life of the process, so there is nothing to release.
+    /// They are handlers, not ignored signals, so a started server begins with
+    /// the default actions.
+    pub fn hold_signals() -> io::Result<()> {
+        use tokio::signal::unix::{SignalKind, signal};
+        for kind in [
+            SignalKind::interrupt(),
+            SignalKind::terminate(),
+            SignalKind::hangup(),
+        ] {
+            let _ = signal(kind)?;
+        }
+        Ok(())
+    }
+
     pub async fn command(action: &str) -> Result<(), Box<dyn std::error::Error>> {
         let action = action.to_owned();
         Ok(tokio::task::spawn_blocking(move || dispatch(&action)).await??)
@@ -298,7 +319,7 @@ mod unix {
 }
 
 #[cfg(unix)]
-pub use unix::{Control, command, running};
+pub use unix::{Control, command, hold_signals, running};
 
 #[cfg(not(unix))]
 pub struct Control;
@@ -326,6 +347,11 @@ pub fn running() -> std::io::Result<bool> {
         )));
     }
     Ok(false)
+}
+
+#[cfg(not(unix))]
+pub fn hold_signals() -> std::io::Result<()> {
+    Ok(())
 }
 
 #[cfg(not(unix))]
