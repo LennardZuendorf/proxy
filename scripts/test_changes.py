@@ -44,6 +44,7 @@ class ChangesTest(unittest.TestCase):
             ('docs/spec/plan.md', 'spec'),
             ('docs/superpowers/specs/x.md', 'spec'),
             ('README.md', ''),
+            ('AGENTS.md', ''),
             ('docs/verification.md', ''),
             ('src/new.rs', 'lint test macos e2e'),
             ('plugins/omp/skills/rproxy/SKILL.md', 'lint test e2e'),

@@ -1,6 +1,6 @@
 ---
 type: hub
-updated: 2026-12-23
+updated: 2026-12-24
 ---
 
 # Tech
@@ -31,5 +31,6 @@ One Rust daemon on loopback serves Anthropic Messages and OpenAI Responses. It r
 - [Provider routing](tech/provider-routing.md): runtime catalogs, quota diagnostics and session bindings.
 - [Model aliases and client integration](areas/model-aliases.md): settings, model pins, provider lifecycle and transports.
 - [Release](areas/release.md): three artifacts and one human gate.
+- [CI](tech/ci.md): checks, change rules and where tests go.
 
 The gaps between these decisions and the code are listed in the [plan](plan.md).
