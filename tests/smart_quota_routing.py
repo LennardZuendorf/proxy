@@ -33,8 +33,9 @@ class Fixture(BaseHTTPRequestHandler):
         self.calls.append(('GET', self.path))
         reset = '2030-01-01T00:00:00Z'
         if self.path == '/api/balance':
-            window = {'remaining_percent': 0, 'resets_at': '2029-01-01T00:00:00Z'} if self.cloud_exhausted else {'remaining_percent': 90, 'resets_at': reset}
-            self.reply({'included': {'session': window, 'weekly': window}})
+            def window(spent_until):
+                return {'remaining_percent': 0, 'resets_at': spent_until} if self.cloud_exhausted else {'remaining_percent': 90, 'resets_at': reset}
+            self.reply({'included': {'session': window('2028-01-01T00:00:00Z'), 'weekly': window('2029-01-01T00:00:00Z')}})
         elif self.path == '/inference/go/v1/usage':
             self.reply({'usage': {name: {'percent': 100 if name == 'monthly' and self.go_exhausted else 10, 'status': 'rate-limited' if name == 'monthly' and self.go_exhausted else 'ok', 'resetsAt': reset} for name in ('rolling', 'weekly', 'monthly')}})
         elif self.path == '/api/tags':
@@ -179,7 +180,8 @@ def all_exhausted(binary):
                 assert (status, sent) == (429, []), (status, data, sent)
                 assert data['type'] == 'error' and data['error']['type'] == 'rate_limit_error', data
                 assert '2029-01-01T00:00:00Z' in data['error']['message'], data
-                # 1861920000 is 2029-01-01T00:00:00Z, the earlier of the two resets.
+                # 1861920000 is 2029-01-01T00:00:00Z: the cloud target's later window, and
+                # earlier than the Go target's reset.
                 assert abs(int(retry_after) - (1861920000 - time.time())) < 5, retry_after
             status, data, retry_after, sent = send(request, 'mixed')
             assert (status, retry_after, sent) == (503, None, []), (status, data, sent)

@@ -42,14 +42,14 @@ pub struct Assessment {
     pub class: Classification,
     pub reason: &'static str,
     pub limiting_buckets: Vec<String>,
-    /// The earliest known reset among the limits that exhaust the target.
+    /// When the last of the limits that exhaust the target resets. `None` if any
+    /// of them has no known reset.
     pub reset_at: Option<SystemTime>,
 }
 impl Assessment {
-    fn exhaust(&mut self, reset_at: Option<SystemTime>) {
+    fn exhaust(&mut self) {
         self.class = Classification::Exhausted;
         self.reason = "exhausted";
-        self.reset_at = self.reset_at.into_iter().chain(reset_at).min();
     }
 }
 #[derive(Clone, Debug)]
@@ -100,6 +100,8 @@ fn assess(
         result.reason = "unknown_quota";
         return result;
     };
+    // One entry for each block and used-up window that exhausts the target.
+    let mut resets: Vec<Option<SystemTime>> = vec![];
     let mut unknown = !matches!(s.freshness, Freshness::Fresh | Freshness::Inapplicable);
     let mut seen = false;
     for bucket in &s.buckets {
@@ -107,40 +109,41 @@ fn assess(
             continue;
         }
         seen = true;
-        let blocked = s
-            .blocks
-            .iter()
-            .filter(|b| b.until > now && b.bucket_id.as_ref().is_none_or(|id| id == &bucket.id))
-            .map(|b| b.until)
-            .min();
-        if let Some(until) = blocked {
-            result.exhaust(Some(until));
+        let percent = bucket.remaining_percent.filter(|p| {
+            bucket.freshness == Freshness::Fresh
+                && bucket.reset_at.is_none_or(|t| t > now)
+                && now.duration_since(bucket.observed_at).unwrap_or_default()
+                    <= Duration::from_secs(120)
+                && bucket.observed_at <= now
+                && bucket.units == Units::Percent
+                && p.is_finite()
+                && (0.0..=100.0).contains(p)
+        });
+        // A spent budget stays spent, whatever the connection may pay for.
+        let spent = percent == Some(0.0)
+            && (c.billing != BillingEligibility::PaidAllowed
+                || matches!(bucket.window, Window::Budget));
+        if spent {
+            resets.push(bucket.reset_at);
+        }
+        let held = resets.len();
+        resets.extend(
+            s.blocks
+                .iter()
+                .filter(|b| b.until > now && b.bucket_id.as_ref().is_none_or(|id| id == &bucket.id))
+                .map(|b| Some(b.until)),
+        );
+        if spent || resets.len() > held {
+            result.exhaust();
             result.limiting_buckets.push(bucket.id.clone());
             continue;
         }
-        if bucket.freshness != Freshness::Fresh
-            || bucket.reset_at.is_some_and(|t| t <= now)
-            || now.duration_since(bucket.observed_at).unwrap_or_default() > Duration::from_secs(120)
-            || bucket.observed_at > now
-            || bucket.units != Units::Percent
-        {
-            unknown = true;
-            continue;
-        }
-        let Some(p) = bucket
-            .remaining_percent
-            .filter(|p| p.is_finite() && (0.0..=100.0).contains(p))
-        else {
+        let Some(p) = percent else {
             unknown = true;
             continue;
         };
         if p == 0.0 {
-            // A spent budget stays spent, whatever the connection may pay for.
-            if c.billing != BillingEligibility::PaidAllowed
-                || matches!(bucket.window, Window::Budget)
-            {
-                result.exhaust(bucket.reset_at);
-            } else if result.class != Classification::Exhausted {
+            if result.class != Classification::Exhausted {
                 result.class = Classification::Paid;
                 result.reason = "included_allowance_used";
             }
@@ -181,15 +184,16 @@ fn assess(
             result.limiting_buckets.push(bucket.id.clone());
         }
     }
-    if let Some(until) = s
-        .blocks
-        .iter()
-        .filter(|b| b.until > now && b.bucket_id.is_none())
-        .map(|b| b.until)
-        .min()
-    {
-        result.exhaust(Some(until));
+    for block in &s.blocks {
+        if block.until > now && block.bucket_id.is_none() {
+            result.exhaust();
+            resets.push(Some(block.until));
+        }
     }
+    result.reset_at = resets
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .and_then(|resets| resets.into_iter().max());
     if !seen && s.freshness != Freshness::Inapplicable {
         unknown = true;
     }
@@ -230,7 +234,7 @@ pub fn select_route(
         RouteMode::Intelligent => [Healthy, Tight, Unknown, Paid]
             .into_iter()
             .find_map(|class| first(&[class])),
-        RouteMode::Saving => first(&[Healthy]).or_else(|| first(&[Paid])),
+        RouteMode::Saving => first(&[Healthy]),
         RouteMode::Spread => {
             let groups: [&[Classification]; 3] = [&[Healthy, Unknown], &[Tight], &[Paid]];
             if let Some(group) = groups.into_iter().find(|group| first(group).is_some()) {
@@ -511,28 +515,58 @@ mod tests {
         c[0].billing = BillingEligibility::PaidAllowed;
         let s = [snapshot("a", 0.0), snapshot("b", 90.0)];
         assert_eq!(decide(RouteMode::Default, &c, &s).selected, Some(0));
-        for mode in [RouteMode::Intelligent, RouteMode::Saving, RouteMode::Spread] {
+        for mode in [RouteMode::Intelligent, RouteMode::Spread] {
             assert_eq!(decide(mode, &c, &s).selected, Some(1), "{mode:?}");
             assert_eq!(decide(mode, &c[..1], &s).selected, Some(0), "{mode:?}");
         }
+        // `saving` never spends, at the first choice or once the healthy target was tried.
+        assert_eq!(decide(RouteMode::Saving, &c, &s).selected, Some(1));
+        assert_eq!(decide(RouteMode::Saving, &c[..1], &s).selected, None);
+        c[1].billing = BillingEligibility::Excluded;
+        assert_eq!(decide(RouteMode::Saving, &c, &s).selected, None);
     }
     #[test]
-    fn exhaustion_reports_the_earliest_known_reset() {
-        let mut s = snapshot("a", 0.0);
-        let mut later = s.buckets[0].clone();
-        later.id = "later".into();
-        later.reset_at = Some(UNIX_EPOCH + Duration::from_secs(2000));
-        s.buckets.insert(0, later);
+    fn exhaustion_reports_when_the_last_limit_resets() {
+        let at = |seconds| UNIX_EPOCH + Duration::from_secs(seconds);
         let c = [candidate("a")];
-        let d = decide(RouteMode::Default, &c, std::slice::from_ref(&s));
-        assert_eq!(
-            d.assessments[0].reset_at,
-            Some(UNIX_EPOCH + Duration::from_secs(1000))
-        );
-        s.buckets.iter_mut().for_each(|b| b.reset_at = None);
-        let d = decide(RouteMode::Default, &c, &[s]);
-        assert_eq!(d.assessments[0].class, Classification::Exhausted);
-        assert_eq!(d.assessments[0].reset_at, None);
+        let reset = |s: &QuotaSnapshot| {
+            let d = decide(RouteMode::Default, &c, std::slice::from_ref(s));
+            assert_eq!(d.assessments[0].class, Classification::Exhausted);
+            d.assessments[0].reset_at
+        };
+        let block = |bucket_id: Option<&str>, until| crate::quota::HardBlock {
+            bucket_id: bucket_id.map(str::to_owned),
+            until: at(until),
+            recorded_at: UNIX_EPOCH,
+        };
+        let mut two = snapshot("a", 0.0);
+        let mut later = two.buckets[0].clone();
+        later.id = "later".into();
+        later.reset_at = Some(at(2000));
+        two.buckets.push(later);
+        assert_eq!(reset(&two), Some(at(2000)));
+        two.buckets.reverse();
+        assert_eq!(reset(&two), Some(at(2000)));
+
+        // A short block hides neither the blocked window nor another one.
+        for bucket_id in [None, Some("week")] {
+            let mut s = snapshot("a", 0.0);
+            s.blocks.push(block(bucket_id, 60));
+            assert_eq!(reset(&s), Some(at(1000)), "{bucket_id:?}");
+            s.blocks.push(block(bucket_id, 5000));
+            assert_eq!(reset(&s), Some(at(5000)), "{bucket_id:?}");
+        }
+        let mut s = two.clone();
+        s.blocks.push(block(Some("week"), 60));
+        assert_eq!(reset(&s), Some(at(2000)));
+
+        // One unknown reset makes the target's reset unknown.
+        two.buckets[0].reset_at = None;
+        assert_eq!(reset(&two), None);
+        two.blocks.push(block(None, 60));
+        assert_eq!(reset(&two), None);
+        two.buckets.reverse();
+        assert_eq!(reset(&two), None);
     }
     #[test]
     fn target_reserve_overrides_mode() {
