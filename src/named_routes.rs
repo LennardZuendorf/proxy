@@ -1,7 +1,7 @@
 use crate::{
     Proxy, api_error,
     hosted::{HostedError, HostedProvider, Protocol},
-    meridian_usage::credits,
+    meridian_usage::{credits, spent},
     openrouter::{MONTHLY_BUDGET, NO_BUDGET},
     portability,
     provider_runtime::{
@@ -140,41 +140,54 @@ fn target(item: &OptionTarget, alias: &str, mode: RouteMode) -> Target {
         alias,
     )
 }
-/// The latest cached usage of a target, and whether a request may cost credits.
-fn current(proxy: &Proxy, item: &OptionTarget) -> (QuotaSnapshot, bool) {
-    let native = |connection| {
-        let usage = proxy.providers.native_usage(connection, &item.spec.model);
-        native_reading(&item.candidate.account, usage)
-    };
-    match &item.transport {
+/// The latest cached usage of a target at this time, and whether a request may cost
+/// credits.
+fn current(proxy: &Proxy, item: &OptionTarget, now: SystemTime) -> (QuotaSnapshot, bool) {
+    let mut usage = match &item.transport {
         Transport::Hosted {
             context,
             monthly_budget,
         } => {
-            let usage = context.usage(&proxy.quota, *monthly_budget, SystemTime::now());
+            let usage = context.usage(&proxy.quota, *monthly_budget, now);
             (usage.0, false)
         }
-        Transport::Native { connection, .. } => native(connection),
+        Transport::Native { connection, .. } => {
+            let usage = (proxy.providers).native_usage(connection, &item.spec.model, now);
+            native_reading(&item.candidate.account, usage, now)
+        }
         Transport::MeridianFixture { .. } | Transport::ChatgptFixture(_) => {
             (item.snapshot.clone(), false)
         }
+    };
+    settle(&mut usage.0, now);
+    usage
+}
+/// Count a reading that came in after `now` was taken as one made at that time.
+/// Otherwise the policy would not see that it leaves nothing.
+fn settle(snapshot: &mut QuotaSnapshot, now: SystemTime) {
+    for bucket in &mut snapshot.buckets {
+        bucket.observed_at = bucket.observed_at.min(now);
     }
 }
 /// The usage of a native account, and whether a request may cost credits.
-fn native_reading(account: &QuotaAccountKey, usage: NativeUsage) -> (QuotaSnapshot, bool) {
-    match usage {
+fn native_reading(
+    account: &QuotaAccountKey,
+    usage: NativeUsage,
+    now: SystemTime,
+) -> (QuotaSnapshot, bool) {
+    let (mut snapshot, spends) = match usage {
         NativeUsage::Known {
             snapshot, spends, ..
         } => (snapshot, spends),
-        NativeUsage::Unknown(_) => (unavailable(account.clone(), 0), false),
-        NativeUsage::ProfileRequired { spends } => {
-            let mut snapshot = unavailable(account.clone(), 0);
-            if spends {
-                snapshot.buckets.push(credits(SystemTime::now()));
-            }
-            (snapshot, spends)
+        NativeUsage::Unknown { spends, .. } | NativeUsage::ProfileRequired { spends } => {
+            (unavailable(account.clone(), 0), spends)
         }
+    };
+    // What the plan has used up may be known although no window shows it now.
+    if spends && !spent(&snapshot.buckets) {
+        snapshot.buckets.push(credits(now));
     }
+    (snapshot, spends)
 }
 enum Refusal {
     /// Nothing is left that the user allowed to use.
@@ -185,10 +198,10 @@ enum Refusal {
 /// Whether a request may go to the target now, by the latest cached usage. Every path
 /// that sends asks this, as the provider would serve a request that costs money.
 fn permitted(proxy: &Proxy, item: &OptionTarget) -> Result<(), Refusal> {
-    let usage = current(proxy, item);
-    permits(item, &usage, SystemTime::now())
+    let now = SystemTime::now();
+    permits(item, &current(proxy, item, now), now)
 }
-/// The same by a reading from `current`, made before `now`.
+/// The same by a reading that `current` made for this time.
 fn permits(
     item: &OptionTarget,
     (snapshot, spends): &(QuotaSnapshot, bool),
@@ -232,13 +245,12 @@ fn assessable(
     proxy: &Proxy,
     items: &[OptionTarget],
 ) -> (Vec<Candidate>, Vec<QuotaSnapshot>, SystemTime) {
-    let usage: Vec<_> = items.iter().map(|item| current(proxy, item)).collect();
     let now = SystemTime::now();
     let (candidates, snapshots) = items
         .iter()
-        .zip(usage)
         .enumerate()
-        .map(|(i, (item, usage))| {
+        .map(|(i, item)| {
+            let usage = current(proxy, item, now);
             let mut candidate = item.candidate.clone();
             let refusal = permits(item, &usage, now);
             let mut snapshot = usage.0;
@@ -560,13 +572,14 @@ fn native_account(
         let profile = (proxy.providers).meridian_profile(&target.account, &spec.model)?;
         connection.profile = Some(profile);
     }
-    let usage = proxy.providers.native_usage(&connection, &spec.model);
+    let now = SystemTime::now();
+    let usage = (proxy.providers).native_usage(&connection, &spec.model, now);
     let note = match &usage {
         NativeUsage::Known { profile, .. } => {
             connection.profile = Some(profile.clone());
             None
         }
-        NativeUsage::Unknown(note) => Some(*note),
+        NativeUsage::Unknown { note, .. } => Some(*note),
         NativeUsage::ProfileRequired { .. } if mode == RouteMode::Default || untied => {
             Some(SEVERAL_PROFILES)
         }
@@ -581,7 +594,7 @@ fn native_account(
         },
     };
     Ok(NativeAccount {
-        snapshot: native_reading(&account, usage).0,
+        snapshot: native_reading(&account, usage, now).0,
         connection,
         note,
     })
@@ -1871,6 +1884,67 @@ mod tests {
             .extensions_mut()
             .insert(crate::routing::NoFallback);
         assert!(native_rejection(&no_credential));
+    }
+    #[test]
+    fn a_spent_target_is_exhausted_at_the_same_time() {
+        let now = SystemTime::now();
+        let account = meridian_account("fixture");
+        let item = OptionTarget {
+            index: 0,
+            branch: "named",
+            spec: serde_json::from_value(json!({"connection": "gpt", "model": "gpt-6"})).unwrap(),
+            provider: ConnectionProvider::Meridian,
+            transport: Transport::Native {
+                provider: crate::settings::Provider::Meridian,
+                connection: Box::new(Connection::new(ConnectionProvider::Meridian)),
+            },
+            candidate: Candidate {
+                account: account.clone(),
+                reservation_account: account.account.clone(),
+                model: "gpt-6".into(),
+                billing: BillingEligibility::Included,
+                policy: Default::default(),
+                weight: 1,
+                reserve: None,
+            },
+            snapshot: unavailable(account.clone(), 0),
+            note: None,
+        };
+        let window = |observed_at, freshness| QuotaSnapshot {
+            buckets: vec![QuotaBucket {
+                observed_at,
+                freshness,
+                ..credits(now)
+            }],
+            freshness,
+            ..unavailable(account.clone(), 0)
+        };
+        let known = |snapshot| NativeUsage::Known {
+            profile: "fixture".into(),
+            snapshot,
+            spends: true,
+        };
+        let second = std::time::Duration::from_secs(1);
+        for usage in [
+            NativeUsage::ProfileRequired { spends: true },
+            NativeUsage::Unknown {
+                note: "fixture",
+                spends: true,
+            },
+            known(unavailable(account.clone(), 0)),
+            known(window(now - 120 * second, Freshness::Fresh)),
+            known(window(now - 121 * second, Freshness::Stale)),
+            // A read that ended after `now` was taken.
+            known(window(now + second, Freshness::Fresh)),
+        ] {
+            let mut usage = native_reading(&account, usage, now);
+            settle(&mut usage.0, now);
+            assert!(matches!(permits(&item, &usage, now), Err(Refusal::Spent)));
+            let counts = Default::default();
+            let mode = RouteMode::Default;
+            let state = route_policy::assess(&item.candidate, Some(&usage.0), &counts, mode, now);
+            assert_eq!(state.class, Classification::Exhausted, "{usage:?}");
+        }
     }
     #[test]
     fn only_claude_code_and_pi_are_implicit() {

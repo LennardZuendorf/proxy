@@ -150,6 +150,9 @@ async fn meridian_windows(
                 "Meridian has several profiles. Set a profile on the connection.",
             ));
         }
+        if let Some(problem) = candidates.iter().find_map(|p| p.problem) {
+            return Ok(Err(problem));
+        }
         for bucket in candidates.iter().flat_map(|p| &p.observation.buckets) {
             if !windows.contains(&bucket.id) {
                 windows.push(bucket.id.clone());

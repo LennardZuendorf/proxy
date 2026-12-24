@@ -842,6 +842,90 @@ def spent_plan(binary):
         assert daemon.sent('claude', content=REASONING) == (CLAUDE, 'ada@example.test')
 
 
+def reread(daemon, settings, answers, seats):
+    """Have the running server read Meridian again, which it does at once for a new route."""
+    answers[MERIDIAN] = seats
+    reads = daemon.state['gets'].count(MERIDIAN)
+    daemon.configure({**settings, 'routes': {'cloud': {'targets': targets('cloud')}}})
+    time.sleep(2.5)
+    daemon.configure(settings)
+    for _ in range(300):
+        if daemon.state['gets'].count(MERIDIAN) > reads:
+            break
+        time.sleep(.025)
+    else:
+        raise AssertionError('Meridian was not read again')
+    time.sleep(.2)
+
+
+def spent_plan_stays_spent(binary):
+    """A read that shows nothing does not make a used-up plan usable again."""
+    settings = consent('gpt', plain={'targets': targets('gpt')})
+    seat = lambda used=.1, **fields: {'profiles': [profile('grace', used, 'chatgpt', **fields)]}
+    several = lambda used, **fields: {'profiles': [
+        profile(name, used, 'chatgpt', creditsPolicy='reserve', **fields) for name in ('grace', 'hopper')]}
+    refused = (('plain',), ('free', 'held-free', 'continue'))
+    paid = ('paid', 'held-paid', 'continue')
+    answers = usage()
+    with router(binary, settings, answers) as daemon:
+        for route in ('free', 'paid'):
+            daemon.ready(route, ['preferred'])
+            daemon.sent(route, f'held-{route}')
+        for used_up, unread in ((seat(1), seat(stale=True)), (seat(servingOnCredits=True), seat(error='fixture')),
+                                (seat(planSpent=True), {}), (several(1), several(.1, stale=True))):
+            one = len(used_up['profiles']) == 1
+            reread(daemon, settings, answers, used_up)
+            daemon.ready('plain', ['exhausted'])
+            for args in refused:
+                daemon.refused(429, *args)
+            reread(daemon, settings, answers, unread)
+            daemon.ready('plain', ['exhausted'])
+            daemon.refused(429, 'plain')
+            # Without any read since the restart of the reads, a session waits for its profile.
+            daemon.refused(429 if unread else 503, 'free', 'held-free', 'continue')
+            if unread:
+                assert daemon.sent(*paid)[0] == GPT
+            # What the user sees is that nothing is known.
+            [row] = [row for row in daemon.request('GET', '/internal/quota')[1]['connections'] if row['connection'] == 'gpt']
+            assert row['state'] == 'unknown', row
+            reread(daemon, settings, answers, seat() if one else several(.1))
+            daemon.ready('plain', ['preferred' if one else 'unknown_quota'])
+            for args in (*refused, paid):
+                assert daemon.sent(*args)[0] == GPT
+        # A seat that never uses credits is only limited by Meridian.
+        reread(daemon, settings, answers, seat(1, creditsPolicy='never'))
+        daemon.ready('plain', ['exhausted'])
+        reread(daemon, settings, answers, seat(error='fixture'))
+        daemon.ready('plain', ['unknown_quota'])
+        assert daemon.sent('plain')[0] == GPT
+
+
+def odd_profiles(binary):
+    """A profile with an unusable ID counts, and leaves the readings of the others alone."""
+    routes = {'gpt': {'mode': 'intelligent', 'targets': targets('gpt')},
+              'claude': {'mode': 'intelligent', 'targets': targets('claude')}}
+    work = {**CONNECTIONS, 'gpt': {**CONNECTIONS['gpt'], 'profile': 'grace'}}
+    odd = profile('gra\nce', kind='chatgpt', creditsPolicy='never')
+    grace = profile('grace', kind='chatgpt', creditsPolicy='never')
+    for seats, reason, sent, pinned in (([odd], 'unknown_quota', (GPT, None), 'unknown_quota'),
+                                        ([odd, grace], 'profile_required', None, 'preferred'),
+                                        ([grace, grace], 'unknown_quota', (GPT, 'grace'), 'unknown_quota')):
+        answers = usage()
+        answers[MERIDIAN]['profiles'] = [*seats, profile('ada@example.test')]
+        with router(binary, {'routes': routes}, answers) as daemon:
+            daemon.ready('claude', ['preferred'])
+            daemon.ready('gpt', [reason])
+            if sent:
+                assert daemon.sent('gpt', 'one') == sent
+            else:
+                daemon.refused(503, 'gpt', 'one')
+            daemon.configure({'connections': work, 'routes': routes})
+            daemon.ready('gpt', [pinned])
+            assert daemon.sent('gpt', 'two') == (GPT, 'grace')
+            result, output = daemon.verify('gpt')
+            assert 'gra' not in output and bool(result['windows']) == (pinned == 'preferred'), output
+
+
 def unread_claude(binary):
     """Meridian lists no Claude entry while its default profile has no reading."""
     routes = {'smart': {'mode': 'intelligent', 'targets': targets('claude')}, 'gpt': {'targets': targets('gpt')}}
@@ -923,7 +1007,7 @@ if __name__ == '__main__':
     scenarios = (nearly_empty, profiles, sessions, old_meridian, malformed, slow_reads, budgets, immovable_history,
                  remembered_target, credits,
                  spent_allowance, slow_first_target, slow_first_seat, untied_sessions, spent_seat_stays_first,
-                 spent_plan, unread_claude, passed_reset, reads_only_what_routes_use, verify)
+                 spent_plan, spent_plan_stays_spent, odd_profiles, unread_claude, passed_reset, reads_only_what_routes_use, verify)
     chosen = sys.argv[2:]
     with ThreadPoolExecutor(1) as pool:
         # This one mostly waits, so it runs beside the others.
