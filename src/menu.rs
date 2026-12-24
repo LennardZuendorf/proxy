@@ -137,13 +137,15 @@ async fn edit(mut snapshot: Snapshot, existing: bool) -> Result<()> {
     let primary = if keep {
         None
     } else {
-        Some(Some(target("Primary", current.as_ref()).await?))
+        Some(Some(target("Primary", current.as_ref()).await?.into()))
     };
     let action = prompt("Fallback: [s]et, [n]one, or Enter to keep:")?;
     let fallback = match action.to_lowercase().as_str() {
         "" => None,
         "n" | "none" => Some(None),
-        "s" | "set" => Some(Some(target("Fallback", short(&fallback).as_ref()).await?)),
+        "s" | "set" => Some(Some(
+            target("Fallback", short(&fallback).as_ref()).await?.into(),
+        )),
         _ => return Err("Unknown fallback action".into()),
     };
     snapshot.settings.edit_pair(&name, [primary, fallback])?;
@@ -258,8 +260,8 @@ pub async fn run() -> Result<()> {
             [action, name] if action == "test" => test(&snapshot.settings, name).await,
             [action, name, primary, rest @ ..] if action == "set" && rest.len() <= 1 => {
                 snapshot.check_writable()?;
-                let primary = Target::parse(primary)?;
-                let fallback = rest.first().map(|s| Target::parse(s)).transpose()?;
+                let primary = snapshot.settings.parse_target(primary)?;
+                let fallback = rest.first().map(|s| snapshot.settings.parse_target(s)).transpose()?;
                 snapshot.settings.edit_pair(name, [Some(Some(primary)), Some(fallback)])?;
                 snapshot.save()?;
                 println!("Saved {name}.");

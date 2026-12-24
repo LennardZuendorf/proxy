@@ -580,6 +580,7 @@ async fn send(
         .or_else(|| headers.get("session_id"))
         .or_else(|| headers.get("x-session-affinity"))
         .or_else(|| headers.get("x-rproxy-session"))
+        .or_else(|| headers.get("x-claude-code-session-id"))
         .and_then(|v| v.to_str().ok());
     let response = match transport
         .inference(protocol, Value::Object(payload), session)
@@ -784,6 +785,7 @@ pub async fn inference(
         "session_id",
         "x-session-affinity",
         "x-rproxy-session",
+        "x-claude-code-session-id",
     ]
     .iter()
     .any(|name| {

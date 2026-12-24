@@ -136,6 +136,45 @@ with tempfile.TemporaryDirectory() as home:
     assert targets() == ['meridian/opus', 'chatgpt/gpt']
     run('settings', 'set', 'genius', 'meridian/sonnet')
     assert targets() == ['meridian/sonnet']
+    edited = path.read_bytes()
+    # An edit never moves a route to another account of the same provider.
+    def account(connections, target):
+        path.write_text(json.dumps({'version': 1, 'connections': connections,
+                                    'routes': {'genius': {'targets': [target]}}}))
+        return path.read_text()
+    def route():
+        file = json.loads(path.read_text())
+        return file['connections'], file['routes']['genius']['targets']
+    work = {'provider': 'meridian', 'profile': 'work'}
+    plain = {'provider': 'meridian'}
+    # The displayed text keeps the target as it is.
+    kept = on('meridian', weight=3, effort='high')
+    account({'meridian': work}, kept)
+    assert 'meridian/opus' in run('aliases')
+    run('alias', 'set', 'genius', '--primary', 'meridian/opus')
+    assert route() == ({'meridian': work}, [kept])
+    # Another model stays on the connection, whatever its name is.
+    for name in ('meridian', 'office'):
+        for command in (('alias', 'set', 'genius', '--primary'), ('settings', 'set', 'genius')):
+            account({name: work}, on(name))
+            run(*command, 'meridian/sonnet')
+            assert route() == ({name: work}, [on(name, 'sonnet')])
+    # A connection name selects that connection.
+    both = {'meridian': plain, 'work': work, 'cloud': {'provider': 'ollama-cloud'}}
+    for old, new in (('meridian', 'work'), ('work', 'meridian'), ('meridian', 'cloud')):
+        account(both, on(old))
+        run('alias', 'set', 'genius', '--primary', f'{new}/sonnet')
+        assert route() == (both, [on(new, 'sonnet')])
+    text = account(both, on('work'))
+    assert 'connection' in run('alias', 'set', 'genius', '--primary', 'wrok/opus', ok=False)
+    # A pinned route has one target.
+    pinned = json.loads(text)
+    pinned['routes']['genius']['mode'] = 'pinned'
+    path.write_text(json.dumps(pinned))
+    text = path.read_text()
+    assert 'routes.genius.mode: ' in run('alias', 'set', 'genius', '--fallback', 'chatgpt/gpt', ok=False)
+    assert path.read_text() == text
+    path.write_bytes(edited)
     settings = json.loads(path.read_text())
     del settings['routes']['smart']
     path.write_text(json.dumps(settings))

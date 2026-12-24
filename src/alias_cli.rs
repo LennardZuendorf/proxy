@@ -160,8 +160,8 @@ pub fn run(command: &str, args: &[String]) -> Result<()> {
             let mut i = 0;
             while i < flags.len() {
                 match flags[i].as_str() {
-                    "--primary" if primary.is_none() => { i += 1; primary = Some(Some(Target::parse(flags.get(i).ok_or("Missing primary target")?)?)); }
-                    "--fallback" if fallback.is_none() => { i += 1; fallback = Some(Some(Target::parse(flags.get(i).ok_or("Missing fallback target")?)?)); }
+                    "--primary" if primary.is_none() => { i += 1; primary = Some(Some(snapshot.settings.parse_target(flags.get(i).ok_or("Missing primary target")?)?)); }
+                    "--fallback" if fallback.is_none() => { i += 1; fallback = Some(Some(snapshot.settings.parse_target(flags.get(i).ok_or("Missing fallback target")?)?)); }
                     "--no-fallback" if fallback.is_none() => fallback = Some(None),
                     "--dry-run" if !dry_run => dry_run = true,
                     _ => return Err("Invalid or conflicting alias flags".into()),

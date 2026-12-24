@@ -1,6 +1,6 @@
 use crate::{
     address, chatgpt, meridian,
-    settings::{self, Provider, Snapshot, Target},
+    settings::{self, Provider, Settings, Snapshot, Target, TargetEdit},
 };
 use axum::http::{HeaderValue, StatusCode};
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
@@ -227,7 +227,12 @@ pub async fn models(json: bool) -> Result<()> {
     }
     Ok(())
 }
-fn resolve_target(input: &str, models: &[String], default: Provider) -> Result<Target> {
+fn resolve_target(
+    settings: &Settings,
+    input: &str,
+    models: &[String],
+    default: Provider,
+) -> Result<TargetEdit> {
     let model = if let Ok(index) = input.parse::<usize>() {
         Some(
             models
@@ -245,24 +250,34 @@ fn resolve_target(input: &str, models: &[String], default: Provider) -> Result<T
             provider: default,
             model,
         }
+        .into()
     } else if input.contains('/') {
-        Target::parse(input)?
+        settings.parse_target(input)?
     } else {
         Target {
             provider: default,
             model: input.to_owned(),
         }
+        .into()
     };
-    if target.model.is_empty()
-        || target.model.len() > 256
-        || !target.model.bytes().all(|b| b.is_ascii_graphic())
-        || (target.model == "auto" && target.provider != Provider::Meridian)
+    let model = target.model();
+    // Saving checks the model of a named connection.
+    let bad_auto = matches!(&target, TargetEdit::Provider(t)
+        if t.model == "auto" && t.provider != Provider::Meridian);
+    if model.is_empty()
+        || model.len() > 256
+        || !model.bytes().all(|b| b.is_ascii_graphic())
+        || bad_auto
     {
         return Err("Invalid model ID".into());
     }
     Ok(target)
 }
-fn select_target(rows: &[ProviderDiscovery], default: Provider) -> Result<Target> {
+fn select_target(
+    settings: &Settings,
+    rows: &[ProviderDiscovery],
+    default: Provider,
+) -> Result<TargetEdit> {
     let models = rows
         .iter()
         .find(|r| r.id == default)
@@ -275,7 +290,7 @@ fn select_target(rows: &[ProviderDiscovery], default: Provider) -> Result<Target
         let input = prompt(&format!(
             "Provider/model, model number or ID (default provider {default}):"
         ))?;
-        match resolve_target(&input, models, default) {
+        match resolve_target(settings, &input, models, default) {
             Ok(target) => return Ok(target),
             Err(error) => println!("{error}. Try again."),
         }
@@ -336,7 +351,7 @@ pub fn wizard(mut snapshot: Snapshot, providers: &[ProviderDiscovery]) -> Result
                             };
                             snapshot
                                 .settings
-                                .edit_pair(name, [Some(Some(target)), None])?;
+                                .edit_pair(name, [Some(Some(target.into())), None])?;
                         }
                     }
                 }
@@ -353,7 +368,9 @@ pub fn wizard(mut snapshot: Snapshot, providers: &[ProviderDiscovery]) -> Result
                     }
                     let edit = prompt("Primary: [s]et, [k]eep, [c]lear:")?;
                     let primary = match edit.as_str() {
-                        "s" | "set" => Some(Some(select_target(providers, row.id)?)),
+                        "s" | "set" => {
+                            Some(Some(select_target(&snapshot.settings, providers, row.id)?))
+                        }
                         "c" | "clear" => Some(None),
                         "" | "k" | "keep" => None,
                         _ => {
@@ -362,7 +379,9 @@ pub fn wizard(mut snapshot: Snapshot, providers: &[ProviderDiscovery]) -> Result
                         }
                     };
                     let fallback = match prompt("Fallback: [s]et, [k]eep, [c]lear:")?.as_str() {
-                        "s" | "set" => Some(Some(select_target(providers, row.id)?)),
+                        "s" | "set" => {
+                            Some(Some(select_target(&snapshot.settings, providers, row.id)?))
+                        }
                         "c" | "clear" => Some(None),
                         "" | "k" | "keep" => None,
                         _ => {
@@ -420,13 +439,17 @@ mod tests {
     }
     #[test]
     fn catalog_ids_with_slashes_keep_selected_provider() {
+        let settings = Settings::default();
         let models = vec!["chatgpt/foo".to_owned()];
         for input in ["1", "chatgpt/foo"] {
-            let target = resolve_target(input, &models, Provider::Meridian).unwrap();
-            assert_eq!(target.provider, Provider::Meridian);
-            assert_eq!(target.model, "chatgpt/foo");
+            let target = resolve_target(&settings, input, &models, Provider::Meridian).unwrap();
+            let expected = Target {
+                provider: Provider::Meridian,
+                model: "chatgpt/foo".into(),
+            };
+            assert_eq!(target, TargetEdit::Provider(expected));
         }
-        assert!(resolve_target("2", &models, Provider::Meridian).is_err());
+        assert!(resolve_target(&settings, "2", &models, Provider::Meridian).is_err());
     }
     #[test]
     fn matches_families_and_orders_versions_and_dates() {

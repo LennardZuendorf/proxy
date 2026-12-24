@@ -38,7 +38,11 @@ impl Target {
         let provider = match provider {
             "meridian" => Provider::Meridian,
             "chatgpt" => Provider::Chatgpt,
-            _ => return Err(invalid("Provider must be meridian or chatgpt")),
+            _ => {
+                return Err(invalid(
+                    "Provider must be meridian, chatgpt or the name of a connection",
+                ));
+            }
         };
         Ok(Self {
             provider,
@@ -50,6 +54,30 @@ impl Target {
 impl fmt::Display for Target {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(out, "{}/{}", self.provider, self.model)
+    }
+}
+
+/// A replacement for a target of a route.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TargetEdit {
+    /// The user named the connection.
+    Connection { name: String, model: String },
+    /// Only the provider is known. The route keeps its connection if that fits.
+    Provider(Target),
+}
+
+impl TargetEdit {
+    pub fn model(&self) -> &str {
+        match self {
+            Self::Connection { model, .. } => model,
+            Self::Provider(target) => &target.model,
+        }
+    }
+}
+
+impl From<Target> for TargetEdit {
+    fn from(target: Target) -> Self {
+        Self::Provider(target)
     }
 }
 
@@ -402,21 +430,53 @@ impl Settings {
         }
         Ok([targets.first().cloned(), targets.get(1).cloned()])
     }
-    /// Replace the first two targets, given as PROVIDER/MODEL edits. `None` keeps
-    /// a target and `Some(None)` clears it. Nothing changes on an error.
-    pub fn edit_pair(&mut self, name: &str, edits: [Option<Option<Target>>; 2]) -> io::Result<()> {
+    /// Read PROVIDER/MODEL or CONNECTION/MODEL. The name of a connection wins.
+    pub fn parse_target(&self, input: &str) -> io::Result<TargetEdit> {
+        match input.split_once('/') {
+            Some((name, model)) if self.connections.contains_key(name) => {
+                Ok(TargetEdit::Connection {
+                    name: name.into(),
+                    model: model.into(),
+                })
+            }
+            _ => Target::parse(input).map(TargetEdit::Provider),
+        }
+    }
+    /// Replace the first two targets. `None` keeps a target and `Some(None)`
+    /// clears it. Nothing changes on an error.
+    pub fn edit_pair(
+        &mut self,
+        name: &str,
+        edits: [Option<Option<TargetEdit>>; 2],
+    ) -> io::Result<()> {
         let mut candidate = self.clone();
         let mut pair = self.pair(name)?;
         for (slot, edit) in pair.iter_mut().zip(edits) {
             let Some(edit) = edit else { continue };
-            // Naming the current target again keeps its weight and reserve.
-            if edit.is_some() && slot.as_ref().and_then(|old| self.shorthand(old)) == edit {
+            let new = edit.map(|edit| match edit {
+                TargetEdit::Connection { name, model } => RouteTarget::new(name, model),
+                TargetEdit::Provider(Target { provider, model }) => {
+                    let connections = &mut candidate.connections;
+                    // Another connection can be another account.
+                    let current = slot.as_ref().map(|old| &old.connection).filter(|name| {
+                        connections
+                            .get(*name)
+                            .is_some_and(|c| c.provider == provider.into())
+                    });
+                    let connection = match current {
+                        Some(name) => name.clone(),
+                        None => plain_connection(connections, provider),
+                    };
+                    RouteTarget::new(connection, model)
+                }
+            });
+            // Naming the current target again keeps its other fields.
+            if let (Some(old), Some(new)) = (&*slot, &new)
+                && (&old.connection, &old.model) == (&new.connection, &new.model)
+            {
                 continue;
             }
-            *slot = edit.map(|target| {
-                let connection = plain_connection(&mut candidate.connections, target.provider);
-                RouteTarget::new(connection, target.model)
-            });
+            *slot = new;
         }
         if pair[0].is_none() && pair[1].is_some() {
             return Err(invalid(format!("{name}: fallback requires a primary")));
@@ -475,6 +535,13 @@ impl Settings {
                 return Err(invalid(format!(
                     "{path}.targets: a custom route needs at least one target"
                 )));
+            }
+            if route.targets.len() > 1 && route.mode.unwrap_or(self.mode) == RouteMode::Pinned {
+                return Err(invalid(if route.mode.is_some() {
+                    format!("{path}.mode: pinned needs exactly one target")
+                } else {
+                    format!("{path}.targets: mode pinned needs exactly one target")
+                }));
             }
             if let Some(saving) = &route.saving
                 && (saving.is_empty() || route.targets.is_empty())
@@ -633,6 +700,14 @@ fn misplaced(file: &Value) -> Option<String> {
             .err()
             .map(|error| format!("{path}: {error}"))
     }
+    if let Some(problem) = file.get("mode").and_then(|m| check::<RouteMode>("mode", m)) {
+        return Some(problem);
+    }
+    for key in ["connections", "routes"] {
+        if file.get(key).is_some_and(|value| !value.is_object()) {
+            return Some(format!("{key}: expected an object"));
+        }
+    }
     let entries = |key: &str| {
         file.get(key)
             .and_then(Value::as_object)
@@ -762,6 +837,9 @@ mod tests {
             model: model.into(),
         })
     }
+    fn edit(provider: Provider, model: &str) -> Option<TargetEdit> {
+        target(provider, model).map(Into::into)
+    }
 
     #[test]
     fn fresh_settings_have_four_unmapped_tiers() {
@@ -801,6 +879,7 @@ mod tests {
     #[test]
     fn errors_name_the_json_path() {
         let opus = json!({"connection": "claude", "model": "opus"});
+        let haiku = json!({"connection": "claude", "model": "haiku"});
         let genius = |targets: Value| {
             json!({"version": 1, "connections": {"claude": {"provider": "meridian"}},
                    "routes": {"genius": {"targets": targets}}})
@@ -860,11 +939,35 @@ mod tests {
                 json!({"version": 1, "routes": {"smart": {"targets": [], "policy": {"weekly": 101}}}}),
                 "routes.smart.policy.weekly: must be from 0 to 100",
             ),
+            (
+                json!({"version": 1, "connections": {"claude": {"provider": "meridian"}},
+                       "routes": {"smart": {"mode": "pinned", "targets": [opus, haiku]}}}),
+                "routes.smart.mode: pinned needs exactly one target",
+            ),
+            (
+                json!({"version": 1, "mode": "pinned",
+                       "connections": {"claude": {"provider": "meridian"}},
+                       "routes": {"smart": {"targets": [opus, haiku]}}}),
+                "routes.smart.targets: mode pinned needs exactly one target",
+            ),
         ] {
             assert_eq!(read(file).unwrap_err().to_string(), expected);
         }
         // Misspelled fields and wrong types name the entry they are in.
         for (file, expected) in [
+            (
+                json!({"version": 1, "mode": "fast"}),
+                "mode: unknown variant",
+            ),
+            (json!({"version": 1, "mode": 3}), "mode: "),
+            (
+                json!({"version": 1, "connections": []}),
+                "connections: expected an object",
+            ),
+            (
+                json!({"version": 1, "routes": null}),
+                "routes: expected an object",
+            ),
             (
                 with(json!({"wieght": 2})),
                 "routes.genius.targets[1]: unknown field `wieght`",
@@ -929,16 +1032,80 @@ mod tests {
     fn ultra_is_a_hidden_name_for_genius() {
         let mut settings = Settings::default();
         settings
-            .edit_pair("genius", [Some(target(Provider::Meridian, "opus")), None])
+            .edit_pair("genius", [Some(edit(Provider::Meridian, "opus")), None])
             .unwrap();
         assert_eq!(settings.resolve("ultra").unwrap().0, "genius");
         assert!(settings.speaks_messages("ultra"));
         assert_eq!(settings.mapped().collect::<Vec<_>>(), ["genius"]);
         settings
-            .edit_pair("ultra", [Some(target(Provider::Chatgpt, "gpt")), None])
+            .edit_pair("ultra", [Some(edit(Provider::Chatgpt, "gpt")), None])
             .unwrap();
         assert_eq!(settings.resolve("ultra").unwrap().0, "ultra");
         assert!(settings.resolve("other").is_none());
+    }
+
+    #[test]
+    fn edits_keep_the_account_of_a_route() {
+        let file = json!({"version": 1, "connections": {
+            "meridian": {"provider": "meridian", "profile": "work"},
+            "home": {"provider": "meridian", "profile": "home"},
+            "cloud": {"provider": "ollama-cloud"}},
+        "routes": {
+            "genius": {"targets": [
+                {"connection": "meridian", "model": "opus", "weight": 3, "effort": "high"}]},
+            "smart": {"targets": [
+                {"connection": "home", "model": "opus", "reserve": 9, "effort": "high"}]},
+        }});
+        let provider = |model: &str| target(Provider::Meridian, model).unwrap();
+        // Typed text, and a provider and model from a menu.
+        for (route, typed, connection, model) in [
+            ("genius", "meridian/opus", "meridian", "opus"),
+            ("genius", "meridian/sonnet", "meridian", "sonnet"),
+            ("genius", "home/opus", "home", "opus"),
+            ("genius", "cloud/opus", "cloud", "opus"),
+            ("smart", "home/opus", "home", "opus"),
+            ("smart", "meridian/opus", "meridian", "opus"),
+            ("genius", "", "meridian", "sonnet"),
+            ("smart", "", "home", "opus"),
+            ("smart", "", "home", "sonnet"),
+        ] {
+            let mut settings = read(file.clone()).unwrap();
+            let old = settings.routes[route].targets[0].clone();
+            let before = settings.connections.clone();
+            let edit = if typed.is_empty() {
+                provider(model).into()
+            } else {
+                settings.parse_target(typed).unwrap()
+            };
+            settings.edit_pair(route, [Some(Some(edit)), None]).unwrap();
+            let same = old.connection == connection && old.model == model;
+            let expected = if same {
+                old
+            } else {
+                RouteTarget::new(connection, model)
+            };
+            assert_eq!(
+                settings.routes[route].targets,
+                [expected],
+                "{route} {typed}"
+            );
+            assert_eq!(settings.connections, before);
+        }
+        // Without a connection of that name, the provider keeps the route's one.
+        let mut settings = read(json!({"version": 1,
+            "connections": {"office": {"provider": "meridian", "profile": "work"}},
+            "routes": {"genius": {"targets": [{"connection": "office", "model": "opus"}]}}}))
+        .unwrap();
+        let edit = settings.parse_target("meridian/sonnet").unwrap();
+        settings
+            .edit_pair("genius", [Some(Some(edit)), None])
+            .unwrap();
+        assert_eq!(
+            settings.routes["genius"].targets,
+            [RouteTarget::new("office", "sonnet")]
+        );
+        assert!(settings.parse_target("wrok/opus").is_err());
+        assert!(settings.parse_target("opus").is_err());
     }
 
     #[test]
@@ -956,7 +1123,7 @@ mod tests {
         .unwrap();
         let first = settings.routes["genius"].targets[0].clone();
         settings
-            .edit_pair("genius", [None, Some(target(Provider::Meridian, "opus"))])
+            .edit_pair("genius", [None, Some(edit(Provider::Meridian, "opus"))])
             .unwrap();
         let genius = &settings.routes["genius"];
         assert_eq!(genius.mode, Some(RouteMode::Spread));
@@ -967,18 +1134,18 @@ mod tests {
         );
         settings.routes.get_mut("genius").unwrap().targets[1].weight = 5;
         settings
-            .edit_pair("genius", [None, Some(target(Provider::Meridian, "opus"))])
+            .edit_pair("genius", [None, Some(edit(Provider::Meridian, "opus"))])
             .unwrap();
         assert_eq!(settings.routes["genius"].targets[1].weight, 5);
 
         let before = settings.clone();
         for (name, edits) in [
             ("genius", [Some(None), None]),
-            ("bad name", [Some(target(Provider::Meridian, "opus")), None]),
+            ("bad name", [Some(edit(Provider::Meridian, "opus")), None]),
             ("new", [None, Some(None)]),
-            ("new", [None, Some(target(Provider::Meridian, "opus"))]),
-            ("genius", [Some(target(Provider::Meridian, "opus")), None]),
-            ("genius", [Some(target(Provider::Chatgpt, "auto")), None]),
+            ("new", [None, Some(edit(Provider::Meridian, "opus"))]),
+            ("genius", [Some(edit(Provider::Meridian, "opus")), None]),
+            ("genius", [Some(edit(Provider::Chatgpt, "auto")), None]),
         ] {
             assert!(settings.edit_pair(name, edits).is_err(), "{name}");
         }
