@@ -17,10 +17,11 @@ from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
 from plugin_gateway import ANSWER, MARKER, PROMPT, Upstream, assert_wire, wait_for_gateway
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from loopback import LoopbackServer
 
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 CLIENT = "x-rproxy-client"
 SESSION = "x-rproxy-session"
 STATE = "x-rproxy-session-state"

@@ -1,4 +1,4 @@
-"""Run python3 tests/background_control.py target/debug/rproxy on Unix."""
+"""Run python3 tests/integration/background_control.py target/debug/rproxy on Unix."""
 import os
 import json
 import signal

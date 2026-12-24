@@ -41,14 +41,14 @@ BIN="$target_dir/debug/rproxy"
 run() { # <script> [args...]
   local script=$1; shift
   note "e2e: $script $*"
-  python3 "tests/$script" "$BIN" "$@" </dev/null || bad "e2e failed: $script $*"
+  python3 "tests/e2e/$script" "$BIN" "$@" </dev/null || bad "e2e failed: $script $*"
 }
 run plugin_gateway.py
 run plugin_session_lifecycle.py
 run pi_plugin.py --pi "$(command -v pi)"
 run client_plugins.py --installation native
 run client_plugins.py --installation rproxy
-run smoke_claude_code.py
+run claude_code.py
 
 if [ "$fail" != 0 ]; then
   printf 'xx e2e FAILED\n' >&2

@@ -14,9 +14,10 @@ import threading
 from pathlib import Path
 
 from plugin_gateway import ANSWER, GO_MESSAGES, MARKER, PROMPT, Upstream, assert_wire, wait_for_gateway
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from loopback import LoopbackServer
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def fixture_env(home):

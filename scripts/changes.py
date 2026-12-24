@@ -18,7 +18,8 @@ PROSE = {'README.md', 'LICENSE', 'crates/rproxy-menu-bar/README.md',
          'crates/rproxy-menu-bar/ui/SHADCN-LICENSE.md'}
 RELEASE = ('packaging/', 'scripts/package-release.py', 'scripts/publish-release.py',
            'scripts/third-party-notices', 'scripts/update-homebrew.py', 'scripts/fixtures/',
-           'scripts/test_update_homebrew.py', 'tests/release_')
+           'scripts/test_update_homebrew.py',
+           'scripts/test_package_release.py', 'scripts/test_publish_release.py')
 
 
 def affected(path):
@@ -34,6 +35,10 @@ def affected(path):
         return {'lint', 'test', 'e2e'}
     if path.startswith(RELEASE):
         return {'lint', 'test'}
+    if path.startswith('tests/integration/'):
+        return {'lint', 'test', 'macos'}
+    if path.startswith('tests/e2e/'):
+        return {'lint', 'e2e'}
     return EVERYTHING
 
 

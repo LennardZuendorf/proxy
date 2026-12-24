@@ -42,7 +42,7 @@ else
   bad "actionlint not on PATH (https://github.com/rhysd/actionlint)"
 fi
 
-run ./tests/secret-scan.sh
+run ./scripts/secret-scan.sh
 
 if [ "$fail" != 0 ]; then
   printf 'xx lint FAILED\n' >&2

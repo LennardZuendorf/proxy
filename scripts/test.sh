@@ -23,36 +23,19 @@ target_dir=$(cargo metadata --format-version 1 --no-deps \
   | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
 BIN="$target_dir/debug/rproxy"
 if [ -x "$BIN" ]; then
-  for suite in \
-    meridian_loopback.py \
-    meridian_lifecycle.py \
-    rig_chatgpt.py \
-    settings_routing.py \
-    provider_catalog_cache.py \
-    session_binding_contract.py \
-    background_control.py \
-    aliases_cli.py \
-    provider_setup.py \
-    quota_identity.py \
-    quota_routing.py \
-    smart_quota_routing.py \
-    native_quota_routing.py \
-    corrupt_session_store.py
-  do
-    note "integration: $suite"
-    python3 "tests/$suite" "$BIN" || bad "integration failed: $suite"
-  done
-  note "integration: codex_profile.py"
   codex=()
   if [ -n "${CODEX_BIN:-}" ]; then codex=(--codex "$CODEX_BIN"); fi
-  python3 tests/codex_profile.py "$BIN" "${codex[@]+"${codex[@]}"}" || bad "integration failed: codex_profile.py"
+  for suite in tests/integration/*.py; do
+    args=()
+    if [ "$suite" = tests/integration/codex_profile.py ]; then args=("${codex[@]+"${codex[@]}"}"); fi
+    note "integration: $suite"
+    python3 "$suite" "$BIN" "${args[@]+"${args[@]}"}" || bad "integration failed: $suite"
+  done
 else
   bad "built binary missing: $BIN — integration suites did not run"
 fi
 
 note "release and change detection scripts"
-python3 tests/release_packaging.py || bad "tests/release_packaging.py failed"
-python3 tests/release_publish.py || bad "tests/release_publish.py failed"
 python3 -m unittest discover -s scripts -p 'test_*.py' || bad "script tests failed"
 
 if [ "${MENU:-true}" = true ]; then

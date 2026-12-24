@@ -81,17 +81,15 @@ jobs:
           python-version: '3.12'
       - name: Test release packaging
         run: |
-          python3 tests/release_packaging.py
-          python3 tests/release_publish.py
-          python3 -m unittest scripts/test_update_homebrew.py
+          python3 -m unittest discover -s scripts -p 'test_*.py'
       - name: Build and test
         run: |
           set -euo pipefail
           cargo test --release --locked --target "$TARGET"
           cargo build --release --locked --target "$TARGET"
           binary="target/$TARGET/release/rproxy"
-          for test in meridian_loopback meridian_lifecycle rig_chatgpt settings_routing background_control; do
-            python3 "tests/$test.py" "$binary"
+          for test in meridian_loopback meridian_lifecycle chatgpt_responses settings_routing background_control; do
+            python3 "tests/integration/$test.py" "$binary"
           done
       - name: Check Linux compatibility floor
         if: runner.os == 'Linux'

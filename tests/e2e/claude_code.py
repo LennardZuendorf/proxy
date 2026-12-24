@@ -1,7 +1,8 @@
-"""Run: python3 tests/smoke_claude_code.py /path/to/rproxy, with claude on PATH."""
+"""Run: python3 tests/e2e/claude_code.py /path/to/rproxy, with claude on PATH."""
 import json, os, shutil, socket, subprocess, sys, tempfile, threading, time
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from loopback import LoopbackServer
 
 MARKER = 'CLAUDE_SMOKE_PROMPT_67941'

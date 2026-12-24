@@ -19,9 +19,9 @@ if want spec; then
   if command -v vibe >/dev/null; then run spec vibe spec validate --strict
   else run spec vibe-spec validate --strict; fi
 fi
-if want lint; then run lint ./tests/lint.sh; fi
-if want test || { want macos && [ "$(uname -s)" = Darwin ]; }; then run test ./tests/run.sh; fi
-if want e2e; then run e2e ./tests/gateway.sh; fi
+if want lint; then run lint ./scripts/lint.sh; fi
+if want test || { want macos && [ "$(uname -s)" = Darwin ]; }; then run test ./scripts/test.sh; fi
+if want e2e; then run e2e ./scripts/e2e.sh; fi
 
 if [ ${#failed[@]} != 0 ]; then
   printf '\nxx check FAILED: %s\n' "${failed[*]}" >&2

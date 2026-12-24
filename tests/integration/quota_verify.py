@@ -2,6 +2,7 @@
 import json, os, subprocess, sys, threading, tempfile
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from loopback import LoopbackServer
 
 binary = os.path.abspath(sys.argv[1])
