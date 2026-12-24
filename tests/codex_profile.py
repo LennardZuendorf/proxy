@@ -13,8 +13,9 @@ import tempfile
 import threading
 import time
 import tomllib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from urllib.parse import urlsplit
+from loopback import LoopbackServer
 
 
 MARKER = 'rproxy-fixture-marker-f8731b'
@@ -202,7 +203,7 @@ class Upstream(BaseHTTPRequestHandler):
 
 
 def run_wire(binary, codex):
-    with tempfile.TemporaryDirectory(prefix='rproxy-codex-wire ') as tmp, ThreadingHTTPServer(
+    with tempfile.TemporaryDirectory(prefix='rproxy-codex-wire ') as tmp, LoopbackServer(
             ('127.0.0.1', 0), Upstream) as upstream:
         root = Path(tmp)
         marker = root / 'marker.txt'

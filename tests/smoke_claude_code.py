@@ -1,7 +1,8 @@
-"""Run: python3 tests/smoke_claude_code.py /path/to/rproxy (macOS)."""
-import json, os, socket, subprocess, sys, tempfile, threading, time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+"""Run: python3 tests/smoke_claude_code.py /path/to/rproxy, with claude on PATH."""
+import json, os, shutil, socket, subprocess, sys, tempfile, threading, time
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+from loopback import LoopbackServer
 
 MARKER = 'CLAUDE_SMOKE_PROMPT_67941'
 FILE_MARKER = 'CLAUDE_SMOKE_FILE_91572'
@@ -31,8 +32,16 @@ class Fixture(BaseHTTPRequestHandler):
             reason = 'end_turn'
         self.reply(start + block + event('content_block_stop', index=0) + event('message_delta', delta={'stop_reason':reason,'stop_sequence':None}, usage={'output_tokens':10}) + event('message_stop'), 'text/event-stream')
 
+def sandboxed(port, command):
+    # macOS closes every other connection. Elsewhere the dead proxy variables below do it.
+    if sys.platform != 'darwin': return command
+    profile = f'(version 1)(allow default)(deny network-outbound)(allow network-outbound (remote ip "localhost:{port}"))'
+    return ['/usr/bin/sandbox-exec', '-p', profile, *command]
+
 def main(binary):
-    with tempfile.TemporaryDirectory(prefix='rproxy-claude-') as tmp, ThreadingHTTPServer(('127.0.0.1', 0), Fixture) as server:
+    claude = shutil.which('claude')
+    assert claude, 'claude must be on PATH'
+    with tempfile.TemporaryDirectory(prefix='rproxy-claude-') as tmp, LoopbackServer(('127.0.0.1', 0), Fixture) as server:
         home = Path(tmp); (home/'marker.txt').write_text(FILE_MARKER)
         server.file = home/'marker.txt'; server.requests = []
         worker = threading.Thread(target=server.serve_forever); worker.start()
@@ -44,10 +53,8 @@ def main(binary):
             settings.write_text(json.dumps({'aliases': {'genius': {
                 'primary': {'provider': 'meridian', 'model': MODEL}
             }}}))
-            env = {'PATH':os.environ['PATH'],'HOME':tmp,'CLAUDE_CONFIG_DIR':str(home/'claude'), 'XDG_CONFIG_HOME':str(home/'config'), 'TMPDIR':tmp, 'PROXY_ADDR':f'127.0.0.1:{port}', 'MERIDIAN_ADDR':f'127.0.0.1:{server.server_port}', 'MERIDIAN_API_KEY':'fixture-key', 'ANTHROPIC_API_KEY':'fixture-client-key', 'ANTHROPIC_BASE_URL':f'http://127.0.0.1:{port}', 'DISABLE_TELEMETRY':'1', 'DISABLE_ERROR_REPORTING':'1', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC':'1'}
-            proxy_profile = f'(version 1)(allow default)(deny network-outbound)(allow network-outbound (remote ip "localhost:{server.server_port}"))'
-            client_profile = f'(version 1)(allow default)(deny network-outbound)(allow network-outbound (remote ip "localhost:{port}"))'
-            with tempfile.TemporaryFile(mode='w+') as proxy_log, subprocess.Popen(['/usr/bin/sandbox-exec','-p',proxy_profile,str(Path(binary).resolve())], env=env, cwd=tmp, stdout=proxy_log, stderr=subprocess.STDOUT, text=True) as proxy:
+            env = {'PATH':os.environ['PATH'],'HOME':tmp,'CLAUDE_CONFIG_DIR':str(home/'claude'), 'XDG_CONFIG_HOME':str(home/'config'), 'TMPDIR':tmp, 'PROXY_ADDR':f'127.0.0.1:{port}', 'MERIDIAN_ADDR':f'127.0.0.1:{server.server_port}', 'MERIDIAN_API_KEY':'fixture-key', 'ANTHROPIC_API_KEY':'fixture-client-key', 'ANTHROPIC_BASE_URL':f'http://127.0.0.1:{port}', 'DISABLE_TELEMETRY':'1', 'DISABLE_ERROR_REPORTING':'1', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC':'1', 'HTTP_PROXY':'http://127.0.0.1:1', 'HTTPS_PROXY':'http://127.0.0.1:1', 'NO_PROXY':'127.0.0.1,localhost'}
+            with tempfile.TemporaryFile(mode='w+') as proxy_log, subprocess.Popen(sandboxed(server.server_port, [str(Path(binary).resolve())]), env=env, cwd=tmp, stdout=proxy_log, stderr=subprocess.STDOUT, text=True) as proxy:
                 try:
                     deadline=time.monotonic()+10
                     while True:
@@ -59,8 +66,8 @@ def main(binary):
                         except OSError:
                             if time.monotonic()>deadline: raise
                             time.sleep(.05)
-                    cmd=['/usr/bin/sandbox-exec','-p',client_profile,'/opt/homebrew/bin/claude','--bare','--print','--no-session-persistence','--strict-mcp-config','--model','genius','--tools','Read','--allowedTools','Read','--output-format','json',f'{MARKER}: Read marker.txt and report its contents.']
-                    result=subprocess.run(cmd,cwd=tmp,env=env,capture_output=True,text=True,timeout=60)
+                    cmd=sandboxed(port, [claude,'--bare','--print','--no-session-persistence','--strict-mcp-config','--model','genius','--tools','Read','--allowedTools','Read','--output-format','json',f'{MARKER}: Read marker.txt and report its contents.'])
+                    result=subprocess.run(cmd,cwd=tmp,env=env,stdin=subprocess.DEVNULL,capture_output=True,text=True,timeout=60)
                     assert result.returncode == 0, (result.returncode,result.stdout,result.stderr)
                     posts=server.requests
                     assert len(posts)>=2, posts
@@ -69,7 +76,7 @@ def main(binary):
                     assert FILE_MARKER in json.dumps(posts[-1][1]['messages']), posts[-1]
                     assert FILE_MARKER in result.stdout, result.stdout
                     print('PASS: real Claude Code prompt and Read tool result traversed legacy /v1/messages; fixture response returned to client')
-                    print(f'Observed {len(posts)} Messages requests; outbound connections restricted to loopback proxy/fixture ports.')
+                    print(f'Observed {len(posts)} Messages requests; clients pointed at loopback only.')
                 finally:
                     if proxy.poll() is None:
                         proxy.terminate()

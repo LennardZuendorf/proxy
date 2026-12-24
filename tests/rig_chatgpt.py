@@ -11,9 +11,10 @@ import tempfile
 import threading
 import time
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 
 from meridian_loopback import Meridian
+from loopback import LoopbackServer
 
 
 MODEL = "fixture-responses-model"
@@ -53,7 +54,7 @@ class ChatGPT(BaseHTTPRequestHandler):
 
 @contextmanager
 def serve(handler):
-    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+    with LoopbackServer(("127.0.0.1", 0), handler) as server:
         server.records = []
         server.release = threading.Event()
         thread = threading.Thread(target=server.serve_forever)

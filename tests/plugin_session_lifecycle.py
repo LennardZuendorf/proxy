@@ -11,12 +11,13 @@ import tempfile
 import threading
 import time
 from contextlib import ExitStack, contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
 from plugin_gateway import ANSWER, MARKER, PROMPT, Upstream, assert_wire, wait_for_gateway
+from loopback import LoopbackServer
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -84,7 +85,7 @@ class WireTrace(BaseHTTPRequestHandler):
 
 @contextmanager
 def serve(handler):
-    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+    with LoopbackServer(("127.0.0.1", 0), handler) as server:
         server.calls = []
         worker = threading.Thread(target=server.serve_forever)
         worker.start()

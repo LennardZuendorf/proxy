@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# Static checks: cargo fmt --check, cargo clippy (-D warnings) and the shell arm (sh -n, then
-# linting packaging/homebrew/render and this repo's tracked tests/*.sh with shellcheck). Invoked
-# by `task lint` (Taskfile.yml) and tests/verify.sh (which publishes the result as the
-# `vm/lint` commit status).
+# Static checks, the same in CI and `task lint`: cargo fmt and clippy, the menu bar UI type
+# check and bundle, shell and workflow syntax, and a scan of HEAD for committed credentials.
+# MENU=false leaves out the menu bar crate.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
@@ -10,32 +9,40 @@ cd "$ROOT"
 fail=0
 note() { printf '==> %s\n' "$*"; }
 bad()  { printf 'xx %s\n' "$*" >&2; fail=1; }
+run()  { note "$*"; "$@" || bad "failed: $*"; }
 
-note "cargo fmt --all -- --check"
-cargo fmt --all -- --check || bad "cargo fmt found formatting drift"
+run cargo fmt --all -- --check
+run cargo clippy --locked --all-targets -- -D warnings
 
-note "cargo clippy --locked --all-targets -- -D warnings"
-cargo clippy --locked --all-targets -- -D warnings || bad "cargo clippy failed"
-
-note "sh -n packaging/homebrew/render"
-sh -n packaging/homebrew/render || bad "sh -n failed: packaging/homebrew/render"
-
-if command -v shellcheck >/dev/null 2>&1; then
-  note "shellcheck packaging/homebrew/render and tracked tests/*.sh"
-  shellcheck packaging/homebrew/render || bad "shellcheck failed: packaging/homebrew/render"
-  # Enumerate the git index, never the working tree: a gate that walks the tree judges the box.
-  shfiles=()
-  while IFS= read -r -d '' f; do
-    [ -f "$f" ] && shfiles+=("$f")
-  done < <(git ls-files -z -- tests | while IFS= read -r -d '' f; do
-    case $f in *.sh) printf '%s\0' "$f" ;; esac
-  done)
-  for f in "${shfiles[@]}"; do
-    shellcheck --severity=warning "$f" || bad "shellcheck failed: $f"
-  done
-else
-  bad "shellcheck not on PATH — CI requires it (the Shell scripts step fails without it)"
+if [ "${MENU:-true}" = true ]; then
+  manifest=crates/rproxy-menu-bar/Cargo.toml
+  run cargo fmt --manifest-path "$manifest" -- --check
+  # The UI build type checks first; on macOS clippy also needs the bundle it writes.
+  run npm --prefix crates/rproxy-menu-bar/ui ci --no-audit --no-fund
+  run npm --prefix crates/rproxy-menu-bar/ui run build
+  run cargo clippy --manifest-path "$manifest" --locked --all-targets -- -D warnings
 fi
+
+run sh -n packaging/homebrew/render
+
+# Enumerate the git index, never the working tree.
+shfiles=()
+while IFS= read -r -d '' f; do
+  if [ -f "$f" ]; then shfiles+=("$f"); fi
+done < <(git ls-files -z -- '*.sh')
+if command -v shellcheck >/dev/null; then
+  run shellcheck packaging/homebrew/render
+  run shellcheck --severity=warning "${shfiles[@]}"
+else
+  bad "shellcheck not on PATH"
+fi
+if command -v actionlint >/dev/null; then
+  run actionlint
+else
+  bad "actionlint not on PATH (https://github.com/rhysd/actionlint)"
+fi
+
+run ./tests/secret-scan.sh
 
 if [ "$fail" != 0 ]; then
   printf 'xx lint FAILED\n' >&2

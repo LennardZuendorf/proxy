@@ -18,10 +18,14 @@ parser.add_argument('--installation', choices=['native', 'rproxy'], required=Tru
 args = parser.parse_args()
 binary = Path(args.binary).resolve()
 assert binary.is_file(), f'missing rproxy executable: {binary}'
+# The installed hosts, plus system tools. Nothing else, so no global rproxy leaks in.
+HOST_PATH = os.pathsep.join(dict.fromkeys(
+    [str(Path(path).parent) for path in map(shutil.which, ('omp', 'opencode')) if path]
+    + ['/opt/homebrew/bin', '/usr/bin', '/bin']))
 if args.installation == 'rproxy':
     with tempfile.TemporaryDirectory(prefix='rproxy layered ') as tmp:
         base = Path(tmp)
-        env = {'HOME': tmp, 'PATH': '/opt/homebrew/bin:/usr/bin:/bin',
+        env = {'HOME': tmp, 'PATH': HOST_PATH,
                'XDG_CONFIG_HOME': str(base / 'config'), 'XDG_DATA_HOME': str(base / 'data')}
         directory = base / 'config/opencode'
         directory.mkdir(parents=True)
@@ -67,7 +71,7 @@ if args.installation == 'rproxy':
         standalone = base / 'bin/rproxy'
         standalone.parent.mkdir()
         shutil.copy2(binary, standalone)
-        env = {'HOME': tmp, 'PATH': '/opt/homebrew/bin:/usr/bin:/bin', 'TERM': 'dumb',
+        env = {'HOME': tmp, 'PATH': HOST_PATH, 'TERM': 'dumb',
                'XDG_CONFIG_HOME': str(base / 'config'), 'XDG_DATA_HOME': str(base / 'data')}
         def install(*arguments):
             return subprocess.run([str(standalone), 'install', *arguments],
@@ -142,7 +146,7 @@ if args.installation == 'rproxy':
         assert 'rproxy: Inspect and configure rproxy aliases and providers.' in client('omp', 'render-system', '-p', '--model', 'rproxy/genius', '--no-project')
     with tempfile.TemporaryDirectory(prefix='rproxy conflict ') as tmp:
         base = Path(tmp)
-        env = {'HOME': tmp, 'PATH': '/opt/homebrew/bin:/usr/bin:/bin',
+        env = {'HOME': tmp, 'PATH': HOST_PATH,
                'XDG_CONFIG_HOME': str(base / 'config'), 'XDG_DATA_HOME': str(base / 'data')}
         unowned = base / 'data/rproxy/plugins/omp'
         unowned.mkdir(parents=True)
@@ -237,7 +241,7 @@ for host in ('omp', 'opencode'):
 
 with tempfile.TemporaryDirectory(prefix='rproxy-native-') as tmp:
     base = Path(tmp)
-    env = {'HOME': tmp, 'PATH': f'{binary.parent}:/opt/homebrew/bin:/usr/bin:/bin', 'TERM': 'dumb'}
+    env = {'HOME': tmp, 'PATH': f'{binary.parent}:{HOST_PATH}', 'TERM': 'dumb'}
     for key in ('CONFIG', 'DATA', 'CACHE', 'STATE'):
         folder = base / key.lower()
         folder.mkdir()
@@ -245,7 +249,7 @@ with tempfile.TemporaryDirectory(prefix='rproxy-native-') as tmp:
     work = base / 'work'
     work.mkdir()
     def run(*cmd):
-        p = subprocess.run(cmd, cwd=work, env=env, text=True, capture_output=True, timeout=30)
+        p = subprocess.run(cmd, cwd=work, env=env, stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=30)
         assert p.returncode == 0, (cmd, p.stdout, p.stderr)
         return p.stdout + p.stderr
     def cli(*args):
@@ -333,10 +337,9 @@ with tempfile.TemporaryDirectory(prefix='rproxy-native-') as tmp:
     assert actual == expected and 'other/untouched' in output, (actual, expected)
 # Native installation and generated installation override both work without a
 # globally installed rproxy on PATH. The missing-native case is diagnostic.
-import shutil
 with tempfile.TemporaryDirectory(prefix='rproxy-no-path-') as tmp:
     base = Path(tmp)
-    env = {'HOME':tmp, 'PATH':'/opt/homebrew/bin:/usr/bin:/bin', 'TERM':'dumb'}
+    env = {'HOME':tmp, 'PATH':HOST_PATH, 'TERM':'dumb'}
     for key in ('CONFIG', 'DATA', 'CACHE', 'STATE'):
         folder = base / key.lower()
         folder.mkdir()
@@ -344,7 +347,7 @@ with tempfile.TemporaryDirectory(prefix='rproxy-no-path-') as tmp:
     work = base / 'work'
     work.mkdir()
     def no_path_run(*cmd):
-        p = subprocess.run(cmd, cwd=work, env=env, text=True, capture_output=True, timeout=30)
+        p = subprocess.run(cmd, cwd=work, env=env, stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=30)
         assert p.returncode == 0, (cmd, p.stdout, p.stderr)
         return p.stdout + p.stderr
     no_path_run(str(binary), 'alias', 'set', 'genius', '--primary', 'meridian/opus')
@@ -403,7 +406,8 @@ print('native host discovery passed')
 import select
 import threading
 from urllib.parse import urlsplit
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
+from loopback import LoopbackServer
 
 def assert_messages_tool_link(body):
     blocks = [block for message in body['messages'] for block in (message.get('content') if isinstance(message.get('content'), list) else []) if isinstance(block, dict)]
@@ -476,10 +480,10 @@ class Gateway(BaseHTTPRequestHandler):
         send('message_delta', {'type':'message_delta','delta':{'stop_reason':reason,'stop_sequence':None},'usage':{'output_tokens':1}})
         send('message_stop', {'type':'message_stop'})
 
-with tempfile.TemporaryDirectory(prefix='rproxy-wire-') as tmp, ThreadingHTTPServer(('127.0.0.1', 0), Gateway) as server:
+with tempfile.TemporaryDirectory(prefix='rproxy-wire-') as tmp, LoopbackServer(('127.0.0.1', 0), Gateway) as server:
     server.work = tmp
     Path(tmp, 'marker.txt').write_text('rproxy-wire-marker')
-    env = {'HOME':tmp,'PATH':f'{binary.parent}:/opt/homebrew/bin:/usr/bin:/bin','TERM':'dumb','PROXY_ADDR':f'127.0.0.1:{server.server_port}'}
+    env = {'HOME':tmp,'PATH':f'{binary.parent}:{HOST_PATH}','TERM':'dumb','PROXY_ADDR':f'127.0.0.1:{server.server_port}'}
     for key in ('CONFIG','DATA','CACHE','STATE'):
         folder = Path(tmp, key.lower())
         folder.mkdir()
@@ -488,7 +492,7 @@ with tempfile.TemporaryDirectory(prefix='rproxy-wire-') as tmp, ThreadingHTTPSer
     thread.start()
     try:
         def wire_run(*cmd):
-            p = subprocess.run(cmd, cwd=tmp, env=env, text=True, capture_output=True, timeout=40)
+            p = subprocess.run(cmd, cwd=tmp, env=env, stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=40)
             assert p.returncode == 0, (cmd, p.stdout, p.stderr)
             return p.stdout + p.stderr
         wire_run(str(binary), 'alias', 'set', 'genius', '--primary', 'meridian/opus')

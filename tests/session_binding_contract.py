@@ -9,10 +9,10 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 from quota_routing import Fixture
+from loopback import LoopbackServer
 
 
 BOUND = 'x-rproxy-session-bound'
@@ -67,7 +67,7 @@ class BindingFixture(Fixture):
 
 
 def run(binary):
-    with tempfile.TemporaryDirectory() as home, ThreadingHTTPServer(('127.0.0.1', 0), BindingFixture) as server:
+    with tempfile.TemporaryDirectory() as home, LoopbackServer(('127.0.0.1', 0), BindingFixture) as server:
         server.posts = []
         thread = threading.Thread(target=server.serve_forever)
         thread.start()

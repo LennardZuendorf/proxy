@@ -9,9 +9,10 @@ import tempfile
 import threading
 import time
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import urlsplit
+from loopback import LoopbackServer
 
 PROFILE = 'fixture-profile'
 GENERATION = 'fixture-generation'
@@ -87,7 +88,7 @@ class ChatGPT(BaseHTTPRequestHandler):
 
 @contextmanager
 def serve(handler):
-    with ThreadingHTTPServer(('127.0.0.1', 0), handler) as server:
+    with LoopbackServer(('127.0.0.1', 0), handler) as server:
         server.calls = []
         server.utilization = .1
         server.bad_receipt = False

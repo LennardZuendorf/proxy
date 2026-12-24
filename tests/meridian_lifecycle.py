@@ -12,9 +12,9 @@ import sys
 import tempfile
 import time
 from contextlib import closing, contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from socketserver import TCPServer
+from loopback import LoopbackServer
 
 
 MODEL = "claude-opus-5"
@@ -43,14 +43,6 @@ class Fixture(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.reply({"model": body["model"], "pid": os.getpid()})
-
-
-class LoopbackServer(ThreadingHTTPServer):
-    def server_bind(self):
-        # HTTPServer normally resolves a hostname after bind. The fixture
-        # only needs its numeric loopback address, even when DNS is stalled.
-        TCPServer.server_bind(self)
-        self.server_name, self.server_port = self.server_address
 
 
 def fake_meridian():

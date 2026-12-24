@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# The offline test arms CI runs on its ubuntu leg: cargo test, cargo build, the nine integration
-# suites against the built binary, the packaging tests, and this repo's tracked shell gate tests
-# (tests/unit/*.sh). Invoked by `task test` (Taskfile.yml) and tests/verify.sh (which publishes the
-# result as the `vm/tests` commit status).
+# Unit and integration tests, the same in CI and `task test`: cargo test, the integration suites
+# against the built binary, the release script tests and the menu bar crate (MENU=false leaves it
+# out). CODEX_BIN=/path/to/codex also sends a turn through that real Codex CLI (macOS in CI).
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
@@ -50,22 +49,42 @@ if [ -x "$BIN" ]; then
     provider_catalog_cache.py \
     session_binding_contract.py \
     background_control.py \
-    aliases_cli.py
+    aliases_cli.py \
+    provider_setup.py \
+    quota_identity.py \
+    quota_routing.py \
+    smart_quota_routing.py \
+    native_quota_routing.py \
+    corrupt_session_store.py
   do
     note "integration: $suite"
     python3 "tests/$suite" "$BIN" || bad "integration failed: $suite"
   done
-  note "integration: provider_setup.py --network"
-  python3 tests/provider_setup.py "$BIN" --network || bad "integration failed: provider_setup.py --network"
+  note "integration: codex_profile.py"
+  codex=()
+  if [ -n "${CODEX_BIN:-}" ]; then codex=(--codex "$CODEX_BIN"); fi
+  python3 tests/codex_profile.py "$BIN" "${codex[@]+"${codex[@]}"}" || bad "integration failed: codex_profile.py"
 else
   bad "built binary missing: $BIN — integration suites did not run"
 fi
 
-note "packaging: scripts/test_update_homebrew.py"
-python3 scripts/test_update_homebrew.py || bad "packaging tests failed"
+note "release and change detection scripts"
+python3 tests/release_packaging.py || bad "tests/release_packaging.py failed"
+python3 tests/release_publish.py || bad "tests/release_publish.py failed"
+python3 -m unittest discover -s scripts -p 'test_*.py' || bad "script tests failed"
+
+if [ "${MENU:-true}" = true ]; then
+  # On macOS the crate embeds the UI bundle at compile time.
+  if [ "$(uname -s)" = Darwin ]; then
+    { npm --prefix crates/rproxy-menu-bar/ui ci --no-audit --no-fund &&
+      npm --prefix crates/rproxy-menu-bar/ui run build; } || bad "menu bar UI build failed"
+  fi
+  note "menu bar: cargo test"
+  cargo test --manifest-path crates/rproxy-menu-bar/Cargo.toml --locked || bad "menu bar tests failed"
+fi
 
 if [ "$fail" != 0 ]; then
   printf 'xx tests FAILED\n' >&2
   exit 1
 fi
-note "tests OK (gate tests, cargo test, build, 9 integration, packaging)"
+note "tests OK"
