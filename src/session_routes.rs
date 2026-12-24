@@ -300,7 +300,8 @@ impl SessionRoutes {
         let state = self.state.lock().unwrap();
         choose(&Self::counts(&state, now, None))
     }
-    /// The chooser validates the old target and supplies current bucket grants.
+    /// The chooser validates the old target and supplies current bucket grants. It may
+    /// choose another target than an observed one, but not than a held one.
     /// It runs under the selection lock and must not perform inference.
     pub fn begin_or_resume(
         &self,
@@ -321,7 +322,10 @@ impl SessionRoutes {
         if continuation && pos.is_none() {
             return Err(RouteError::Recovery);
         }
-        let old = pos.map(|i| &next.entries[i].1);
+        // An observed target of another route says nothing about this one.
+        let old = pos
+            .map(|i| &next.entries[i].1)
+            .filter(|b| b.held || b.target.alias == alias);
         if old.is_some_and(|b| b.target.alias != alias || (b.held && b.target.mode != mode)) {
             return Err(RouteError::ChangedRoute);
         }
@@ -758,6 +762,30 @@ mod tests {
             })
             .unwrap();
         assert!(binding.held && !binding.committed);
+    }
+    #[test]
+    fn late_observations_do_not_block_a_binding() {
+        // A request from `default` mode ends between the two reads of a binding one.
+        for late in [
+            Target::new("other", "g", "model", "effort", "default", "alias"),
+            Target::new("other", "g", "model", "effort", "default", "elsewhere"),
+        ] {
+            for continuation in [false, true] {
+                let d = tempfile::tempdir().unwrap();
+                let routes = SessionRoutes::open(d.path().join("routes")).unwrap();
+                let key = SessionKey::new("c", "s");
+                routes.observe(&key, late.clone(), 1).unwrap();
+                let binding = routes
+                    .begin_or_resume(&key, "alias", "mode", continuation, 2, |_, old| {
+                        assert!(old.is_none_or(|b| b.target.alias == "alias"));
+                        assert!(!old.is_some_and(|b| b.covers(&t("fresh"))));
+                        Some((t("fresh"), grants()))
+                    })
+                    .unwrap();
+                assert!(binding.held && !binding.committed);
+                assert_eq!(binding.target, t("fresh"));
+            }
+        }
     }
     #[test]
     fn observe_writes_only_on_change() {

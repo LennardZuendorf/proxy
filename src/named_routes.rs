@@ -833,7 +833,8 @@ async fn open_session<'a>(
         }
         guard = Some(store.acquire_start(&identity.key).await);
     };
-    if continuation && entry.is_none() {
+    let seen = |b: &Binding| b.held || b.target.alias == name;
+    if continuation && !entry.as_ref().is_some_and(seen) {
         return Err(lost_binding());
     }
     if entry.as_ref().is_some_and(|b| {
@@ -945,16 +946,15 @@ pub async fn inference(
         ..
     }) = &session
     {
-        let implicit = identity.state == SessionState::Implicit;
         match bound_target(proxy, settings, name, binding, requirements) {
             Ok(found) => bound_to = Some(found),
-            Err(Unfit::NotReady) if implicit => return target_not_ready(),
-            Err(_) if !implicit && (binding.held || identity.state == SessionState::Continue) => {
+            Err(_) if binding.held && identity.state != SessionState::Implicit => {
                 return lost_binding();
             }
-            // The session binds afresh.
-            Err(_) => {
-                if store.forget(&identity.key, &binding.target).is_err() {
+            Err(Unfit::NotReady) => return target_not_ready(),
+            // The session binds afresh. An observed entry gives way by itself.
+            Err(Unfit::Gone) => {
+                if binding.held && store.forget(&identity.key, &binding.target).is_err() {
                     return not_saved();
                 }
                 if default_mode {
@@ -963,16 +963,29 @@ pub async fn inference(
             }
         }
     }
+    let holds = session
+        .as_ref()
+        .and_then(|session| session.entry.as_ref())
+        .is_some_and(|binding| binding.held);
+    // Items that only a session observed on them may use, not a new choice.
+    let mut unlisted = vec![];
     let (mode, mut items) = match bound_to {
-        Some((mode, item)) => (mode, vec![item]),
-        None => {
+        Some((mode, item)) if holds => (mode, vec![item]),
+        observed => {
             let mode = if session.is_some() {
                 configured_mode
             } else {
                 RouteMode::Default
             };
-            let prepared = prepare(proxy, settings, name, mode, requirements);
-            (mode, prepared.items)
+            let mut items = prepare(proxy, settings, name, mode, requirements).items;
+            if let Some((_, item)) = observed {
+                let observed = target(&item, name, mode);
+                if !items.iter().any(|x| target(x, name, mode) == observed) {
+                    unlisted.push(items.len());
+                    items.push(item);
+                }
+            }
+            (mode, items)
         }
     };
     let configured = settings
@@ -1094,19 +1107,19 @@ pub async fn inference(
         now(),
         |counts, old| {
             if let Some(old) = old {
-                let i = items
+                picked = items
                     .iter()
-                    .position(|x| old.covers(&target(x, name, mode)))?;
-                picked = Some(i);
-                let next = if old.held {
-                    old.target.clone()
-                } else {
-                    session_target(&items[i])
-                };
-                return Some((next, grants(&items[i])));
+                    .position(|x| old.covers(&target(x, name, mode)));
+                if old.held {
+                    return Some((old.target.clone(), grants(&items[picked?])));
+                }
+                if let Some(i) = picked {
+                    return Some((session_target(&items[i]), grants(&items[i])));
+                }
+                // A request from `default` mode changed the entry just now.
             }
             created = true;
-            let decision = decide(proxy, &items, mode, counts, &[]);
+            let decision = decide(proxy, &items, mode, counts, &unlisted);
             picked = spread_choice(&items, &decision, |pool| proxy.spread.pick(name, pool));
             none_usable = picked.is_none();
             let i = picked?;
@@ -1126,7 +1139,8 @@ pub async fn inference(
     // Once the binding is saved, requests of one session need not wait for each
     // other. From here on this request no longer writes to it.
     let _guard = (!binding.committed).then_some(guard);
-    let mut tried = vec![i];
+    let mut tried = unlisted;
+    tried.push(i);
     let (mut response, mut rejected) =
         dispatch(proxy, &items[i], uri, headers, payload.clone()).await;
     // Only the request that created the binding may move it, and only before

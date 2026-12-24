@@ -25,7 +25,8 @@ CLOUD = '/v1/responses'
 class BindingFixture(Fixture):
     def do_GET(self):
         if self.path == '/v1/models':
-            self.reply({'object': 'list', 'data': [{'id': 'legacy-fixture'}]})
+            self.reply({'object': 'list', 'data': [{'id': name} for name in (
+                'legacy-fixture', 'claude-fixture', 'claude-opus-4-8')]})
         elif self.path in ('/api/tags', '/inference/go/v1/models') and getattr(self.server, 'catalog_down', False):
             self.send_error(500)
         else:
@@ -351,21 +352,22 @@ class Gateway:
         self.config.write_text(json.dumps({'version': 1, 'connections': self.connections, 'routes': self.routes}))
 
     @contextmanager
-    def running(self, wait=True, **extra):
+    def running(self, wait=None, **extra):
+        """Waits until these routes, or else all, have only healthy targets."""
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))
             self.port = sock.getsockname()[1]
         home = str(self.config.parent.parent)
         env = {'PATH': os.environ['PATH'], 'HOME': home, 'XDG_CONFIG_HOME': home,
-               'PROXY_ADDR': f'127.0.0.1:{self.port}',
+               'PROXY_ADDR': f'127.0.0.1:{self.port}', 'MERIDIAN_ADDR': f'127.0.0.1:{self.server.server_port}',
                'RPROXY_QUOTA_TEST_BASE_URL': f'http://127.0.0.1:{self.server.server_port}',
                'OLLAMA_API_KEY': 'fixture-ollama-secret', 'OPENCODE_API_KEY': 'fixture-go-secret', **extra}
         with subprocess.Popen([self.binary], env=env, stderr=subprocess.PIPE) as proc:
             try:
                 for _ in range(200):
                     try:
-                        if not wait or all(row['classification'] == 'healthy' for name in self.routes
-                                           for row in self.explain(name)):
+                        if all(row['classification'] == 'healthy'
+                               for name in (self.routes if wait is None else wait) for row in self.explain(name)):
                             self.explain(next(iter(self.routes)))
                             break
                     except OSError:
@@ -538,7 +540,7 @@ def implicit_sessions(binary, client, namespace):
             assert g.post('smart', client('one')) == (200, '1', 'cloud-fixture')
         # A target that is only not ready yet keeps its session.
         g.server.catalog_down = True
-        with g.running(wait=False):
+        with g.running(wait=()):
             assert g.post('smart', client('one')) == (503, None, None)
         g.server.catalog_down = False
         with g.running():
@@ -617,12 +619,11 @@ def mode_changes(binary):
             assert g.lookup('tier', omp('explicit')) == 'bound'
             assert g.post('tier', omp('explicit', 'continue')) == (200, '1', 'cloud-fixture')
 
-            # An observed target that left the route: no conflict, but nothing to continue either.
+            # An observed target that left the route is replaced.
             assert g.post('tier', omp('left'), 'fallback') == (200, None, 'cloud-fixture')
             g.route('tier', ONLY_GO, 'intelligent')
             assert g.lookup('tier', omp('left')) == 'unbound'
-            assert g.post('tier', omp('left', 'continue')) == (409, None, None)
-            assert g.post('tier', omp('left', 'new')) == (200, '1', 'go-fixture')
+            assert g.post('tier', omp('left', 'continue')) == (200, '1', 'go-fixture')
 
             # `saving` chooses from its own list, but a running session keeps its target.
             g.route('tier', ONLY_GO)
@@ -640,6 +641,59 @@ def mode_changes(binary):
         assert b'Could not remember' in g.log and b'unwritable' not in g.log, g.log
 
 
+def observed_targets_never_conflict(binary):
+    """An unheld entry answers 503 while its target is not ready, and else binds."""
+    with gateway(binary) as g:
+        g.connections['claude'] = {'provider': 'meridian'}
+        native, auto = ({'connection': 'claude', 'model': model} for model in ('claude-fixture', 'auto'))
+        g.route('tier', BOTH)
+        g.route('native', [native, CLOUD_TARGET])
+        g.route('auto', [auto, CLOUD_TARGET])
+        clients = [(omp, 'continue'), (omp, 'new'), (claude, None), (pi, None)]
+
+        def sessions(name):
+            for client, state in clients:
+                session = f'{name}-{client.__name__}-{state}'
+                yield session, client(session), client(session, state) if state else client(session)
+
+        with g.running(wait=['tier']):
+            for name in ('outage', 'rotated'):
+                for session, plain, _ in sessions(name):
+                    assert g.post('tier', plain) == (200, None, 'go-fixture'), session
+            for route, model in (('native', 'claude-fixture'), ('auto', 'claude-opus-4-8')):
+                for session, plain, _ in sessions(route):
+                    assert g.post(route, plain) == (200, None, model), session
+            for route in ('native', 'auto'):
+                g.route(route, g.routes[route]['targets'], 'intelligent')
+            # No account of this connection is verified, so this target is not ready.
+            for session, plain, headers in sessions('native'):
+                assert g.lookup('native', plain) == 'bound'
+                assert g.post('native', headers) == (503, None, None), session
+                assert not g.entries(session)[0][1]['held'], session
+            # Only default mode can use `auto`.
+            for session, plain, headers in sessions('auto'):
+                assert g.lookup('auto', plain) == 'bound'
+                assert g.post('auto', headers) == (200, '1', 'cloud-fixture'), session
+
+        # The new order would choose the other target.
+        g.route('tier', BOTH[::-1], 'intelligent')
+        g.server.catalog_down = True
+        with g.running(wait=()):
+            for session, plain, headers in sessions('outage'):
+                assert g.lookup('tier', plain) == 'bound'
+                assert g.post('tier', headers) == (503, None, None), session
+                assert not g.entries(session)[0][1]['held'], session
+        g.server.catalog_down = False
+        with g.running(wait=['tier']):
+            for session, _, headers in sessions('outage'):
+                assert g.post('tier', headers) == (200, '1', 'go-fixture'), session
+        with g.running(wait=['tier'], OPENCODE_API_KEY='fixture-rotated-go'):
+            for session, _, headers in sessions('rotated'):
+                assert g.post('tier', headers) == (200, '1', 'cloud-fixture'), session
+            # A held explicit session keeps the conflict.
+            assert g.post('tier', omp('outage-omp-new', 'continue')) == (409, None, None)
+
+
 if __name__ == '__main__':
     binary = str(Path(sys.argv[1]).resolve())
     run(binary)
@@ -647,4 +701,5 @@ if __name__ == '__main__':
     implicit_sessions(binary, pi, 'pi')
     header_precedence(binary)
     mode_changes(binary)
+    observed_targets_never_conflict(binary)
     print('session binding marker and fallback fixtures passed')
