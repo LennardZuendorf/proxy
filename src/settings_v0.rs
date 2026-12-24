@@ -1,9 +1,10 @@
 //! The settings format of rproxy 0.3.0. It is read and converted into routes in
 //! memory, so a server keeps serving an old file. Nothing here writes it.
 use crate::settings::{
-    self, PolicyValues, Provider, RouteMode, RouteTarget, Target, invalid, plain_connection,
-    safe_name, valid_key_env, valid_model,
+    self, MODE, POLICY, PolicyValues, Provider, RouteMode, RouteTarget, Shape, Target, field,
+    invalid, percentage, plain_connection, required, safe_name, valid_key_env, valid_model,
 };
+use crate::settings_shape::{self, shown};
 use serde::Deserialize;
 use std::{collections::BTreeMap, io};
 
@@ -83,96 +84,163 @@ fn default_aliases() -> BTreeMap<String, Alias> {
         .collect()
 }
 
+const TARGETS: Shape = Shape::List(&Shape::Fields(&[
+    required("connection", Shape::Text),
+    required("model", Shape::Text),
+    field("effort", Shape::Optional(&Shape::Text)),
+]));
+const ALIAS_TARGET: Shape = Shape::Optional(&Shape::Fields(&[
+    required("provider", Shape::Word(&["meridian", "chatgpt"])),
+    required("model", Shape::Text),
+]));
+const SHAPE: Shape = Shape::Fields(&[
+    field(
+        "aliases",
+        Shape::Entries(&Shape::Fields(&[
+            field("primary", ALIAS_TARGET),
+            field("fallback", ALIAS_TARGET),
+        ])),
+    ),
+    field(
+        "connections",
+        Shape::Entries(&Shape::Fields(&[
+            required(
+                "provider",
+                Shape::Word(&["meridian", "chatgpt", "ollama-cloud", "opencode-go"]),
+            ),
+            field("key_env", Shape::Optional(&Shape::Text)),
+            field("quota_group", Shape::Optional(&Shape::Text)),
+            field("allow_paid", Shape::Flag),
+            field("included_only_confirmed", Shape::Flag),
+            field("profile", Shape::Optional(&Shape::Text)),
+        ])),
+    ),
+    field(
+        "routes",
+        Shape::Entries(&Shape::Fields(&[
+            required("preferred", TARGETS),
+            field("saving", Shape::Optional(&TARGETS)),
+            field("mode", Shape::Optional(&MODE)),
+            field("policy", POLICY),
+            field("allow_paid", Shape::Flag),
+        ])),
+    ),
+    field("mode", MODE),
+]);
+
 pub(crate) fn parse(data: &[u8]) -> io::Result<Settings> {
-    let settings: Settings = serde_json::from_slice(data)?;
+    let settings: Settings = settings_shape::read(data, &SHAPE)?;
     settings.validate()?;
     Ok(settings)
 }
 
+fn check_name(path: &str, name: &str) -> io::Result<()> {
+    if safe_name(name) {
+        return Ok(());
+    }
+    Err(invalid(format!(
+        "{path}: invalid name; use letters, digits, dot, hyphen or underscore"
+    )))
+}
+
 impl Settings {
+    /// Every error starts with the JSON path of the value to correct, and repeats
+    /// neither a value nor a name that may be a key. What 0.3.0 accepted stays valid.
     fn validate(&self) -> io::Result<()> {
         for (name, c) in &self.connections {
-            if !safe_name(name)
-                || c.profile.as_ref().is_some_and(|s| !safe_name(s))
-                || (c.profile.is_some() && c.provider != ConnectionProvider::Meridian)
-                || c.quota_group.as_ref().is_some_and(|s| !safe_name(s))
-                || c.key_env.as_ref().is_some_and(|s| !valid_key_env(s))
-            {
-                return Err(invalid("Invalid connection or environment variable name"));
-            }
-            if c.key_env.is_some()
-                && matches!(
-                    c.provider,
-                    ConnectionProvider::Meridian | ConnectionProvider::Chatgpt
-                )
-            {
-                return Err(invalid(
-                    "Credential environment is only supported for cloud connections",
-                ));
-            }
+            check_name("connections", name)?;
+            c.check().map_err(|(field, problem)| {
+                invalid(format!("connections.{}.{field}: {problem}", shown(name)))
+            })?;
         }
         for (name, route) in &self.routes {
-            if !safe_name(name)
-                || route.preferred.is_empty()
-                || route.saving.as_ref().is_some_and(Vec::is_empty)
-            {
-                return Err(invalid("Invalid route or empty target list"));
+            check_name("routes", name)?;
+            let path = format!("routes.{}", shown(name));
+            self.check_targets(&format!("{path}.preferred"), &route.preferred)?;
+            if let Some(saving) = &route.saving {
+                self.check_targets(&format!("{path}.saving"), saving)?;
             }
-            let p = &route.policy;
-            if [
-                Some(p.five_hour),
-                Some(p.weekly),
-                Some(p.monthly),
-                Some(p.budget),
-                Some(p.intelligent_reserve),
-                Some(p.saving_reserve),
-                p.other,
-            ]
-            .into_iter()
-            .flatten()
-            .any(|v| !(0.0..=100.0).contains(&v))
-            {
-                return Err(invalid("Invalid quota allowance or reserve"));
-            }
-            for list in std::iter::once(&route.preferred).chain(route.saving.iter()) {
-                let mut seen = std::collections::HashSet::new();
-                for t in list {
-                    if !self.connections.contains_key(&t.connection)
-                        || !valid_model(&t.model)
-                        || t.effort.as_ref().is_some_and(|e| {
-                            e.is_empty() || !e.bytes().all(|b| b.is_ascii_graphic())
-                        })
-                        || !seen.insert((&t.connection, &t.model, &t.effort))
-                    {
-                        return Err(invalid(format!("{name}: invalid or duplicate target")));
-                    }
+            for (field, value) in route.policy.fields() {
+                if value.is_some_and(|v| !percentage(v)) {
+                    return Err(invalid(format!(
+                        "{path}.policy.{field}: must be from 0 to 100"
+                    )));
                 }
             }
         }
         for (name, alias) in &self.aliases {
-            if !safe_name(name) {
-                return Err(invalid(format!(
-                    "Invalid alias {name:?}; use letters, digits, dot, hyphen or underscore"
-                )));
-            }
+            check_name("aliases", name)?;
+            let fail = |field: &str, problem: &str| {
+                let name = shown(name);
+                Err(invalid(format!("aliases.{name}.{field}: {problem}")))
+            };
             if alias.primary.is_none() && alias.fallback.is_some() {
-                return Err(invalid(format!("{name}: fallback requires a primary")));
+                return fail("fallback", "a fallback requires a primary");
             }
-            for target in alias.primary.iter().chain(alias.fallback.iter()) {
-                if !valid_model(&target.model)
-                    || (target.model == "auto" && target.provider != Provider::Meridian)
-                {
-                    return Err(invalid(format!(
-                        "Invalid model for {name} ({})",
-                        target.provider
-                    )));
+            for (field, target) in [
+                ("primary.model", &alias.primary),
+                ("fallback.model", &alias.fallback),
+            ] {
+                let Some(target) = target else { continue };
+                if !valid_model(&target.model) {
+                    return fail(field, "expected a model ID without spaces");
+                }
+                if target.model == "auto" && target.provider != Provider::Meridian {
+                    return fail(field, "auto works only on meridian");
                 }
             }
             if alias.primary.is_some() && alias.fallback == alias.primary {
-                return Err(invalid(format!(
-                    "{name}: primary and fallback are identical"
-                )));
+                return fail("fallback", "is the same as the primary");
             }
+        }
+        Ok(())
+    }
+    fn check_targets(&self, path: &str, targets: &[NamedTarget]) -> io::Result<()> {
+        if targets.is_empty() {
+            return Err(invalid(format!("{path}: needs at least one target")));
+        }
+        for (i, target) in targets.iter().enumerate() {
+            let problem = if !self.connections.contains_key(&target.connection) {
+                ".connection: unknown connection"
+            } else if !valid_model(&target.model) {
+                ".model: expected a model ID without spaces"
+            } else if (target.effort.as_ref())
+                .is_some_and(|e| e.is_empty() || !e.bytes().all(|b| b.is_ascii_graphic()))
+            {
+                ".effort: expected a word such as high"
+            } else if targets[..i].contains(target) {
+                ": duplicate target"
+            } else {
+                continue;
+            };
+            return Err(invalid(format!("{path}[{i}]{problem}")));
+        }
+        Ok(())
+    }
+}
+
+impl Connection {
+    /// The first invalid field and what is wrong with it.
+    fn check(&self) -> Result<(), (&'static str, &'static str)> {
+        use ConnectionProvider::{Chatgpt, Meridian};
+        if let Some(name) = &self.key_env {
+            if matches!(self.provider, Meridian | Chatgpt) {
+                return Err(("key_env", "only cloud connections read a key"));
+            }
+            if !valid_key_env(name) {
+                return Err(("key_env", "expected an environment variable name"));
+            }
+        }
+        if let Some(profile) = &self.profile {
+            if self.provider != Meridian {
+                return Err(("profile", "only meridian connections have a profile"));
+            }
+            if !safe_name(profile) {
+                return Err(("profile", "expected a profile name"));
+            }
+        }
+        if self.quota_group.as_ref().is_some_and(|g| !safe_name(g)) {
+            return Err(("quota_group", "expected a group name"));
         }
         Ok(())
     }
@@ -380,6 +448,77 @@ mod tests {
             .collect();
         assert_eq!(speaks, ["claude", "same"]);
         assert_eq!(settings.mapped().count(), 4);
+    }
+
+    #[test]
+    fn errors_name_the_json_path() {
+        let connection = |fields: Value| json!({"connections": {"c": fields}});
+        let route = |fields: Value| json!({"connections": {"c": {"provider": "ollama-cloud"}}, "routes": {"r": fields}});
+        let target = json!({"connection": "c", "model": "m"});
+        let alias = |fields: Value| json!({"aliases": {"a": fields}});
+        let opus = json!({"provider": "meridian", "model": "opus"});
+        for (file, expected) in [
+            (
+                connection(json!({"provider": "openrouter"})),
+                "connections.c.provider: expected one of meridian, chatgpt, ollama-cloud, opencode-go; found a different word",
+            ),
+            (
+                connection(json!({"provider": "meridian", "key_env": "KEY"})),
+                "connections.c.key_env: ",
+            ),
+            (
+                connection(json!({"provider": "ollama-cloud", "key_env": "a b"})),
+                "connections.c.key_env: ",
+            ),
+            (
+                connection(json!({"provider": "chatgpt", "profile": "p"})),
+                "connections.c.profile: ",
+            ),
+            (
+                connection(json!({"provider": "meridian", "quota_group": "a b"})),
+                "connections.c.quota_group: ",
+            ),
+            (route(json!({"preferred": []})), "routes.r.preferred: "),
+            (
+                route(json!({"preferred": [target], "saving": []})),
+                "routes.r.saving: ",
+            ),
+            (
+                route(json!({"preferred": [target], "policy": {"weekly": "5"}})),
+                "routes.r.policy.weekly: expected a number, found a string",
+            ),
+            (
+                route(json!({"preferred": [target], "policy": {"weekly": 101}})),
+                "routes.r.policy.weekly: must be from 0 to 100",
+            ),
+            (
+                route(json!({"preferred": [target, target]})),
+                "routes.r.preferred[1]: ",
+            ),
+            (
+                route(json!({"preferred": [{"connection": "x", "model": "m"}]})),
+                "routes.r.preferred[0].connection: ",
+            ),
+            (
+                route(
+                    json!({"preferred": [target], "saving": [{"connection": "c", "model": "a b"}]}),
+                ),
+                "routes.r.saving[0].model: ",
+            ),
+            (alias(json!({"fallback": opus})), "aliases.a.fallback: "),
+            (
+                alias(json!({"primary": opus, "fallback": opus})),
+                "aliases.a.fallback: ",
+            ),
+            (
+                alias(json!({"primary": {"provider": "chatgpt", "model": "auto"}})),
+                "aliases.a.primary.model: ",
+            ),
+            (json!({"alias": {}}), "unknown field `alias`"),
+        ] {
+            let error = parse(&serde_json::to_vec(&file).unwrap()).unwrap_err();
+            assert!(error.to_string().starts_with(expected), "{error}");
+        }
     }
 
     #[test]

@@ -504,6 +504,7 @@ mod tests {
             blocked.blocks.push(crate::quota::HardBlock {
                 bucket_id,
                 until: UNIX_EPOCH + Duration::from_secs(60),
+                until_known: true,
                 recorded_at: UNIX_EPOCH,
             });
             assert_eq!(class(&c, &blocked), Classification::Exhausted);
@@ -537,6 +538,7 @@ mod tests {
         let block = |bucket_id: Option<&str>, until| crate::quota::HardBlock {
             bucket_id: bucket_id.map(str::to_owned),
             until: at(until),
+            until_known: true,
             recorded_at: UNIX_EPOCH,
         };
         let mut two = snapshot("a", 0.0);

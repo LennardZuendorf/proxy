@@ -165,7 +165,11 @@ fn explain(value: &Value) -> Result<(), Box<dyn Error>> {
     };
     let name = text(&value["alias"]);
     if value["decision"] == "unavailable" {
-        return Err(format!("There is no route {name:?}, or the settings are invalid.").into());
+        return Err(format!(
+            "There is no route {}, or the settings are invalid.",
+            crate::settings_shape::shown(&name)
+        )
+        .into());
     }
     say(format!("Route {name}, mode {}", text(&value["mode"])));
     say(match &value["decision"] {

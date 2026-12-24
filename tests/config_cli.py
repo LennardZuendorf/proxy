@@ -235,14 +235,6 @@ def connections(binary):
         ]:
             assert message in c.fails('connection', *args), (args, message)
 
-        # A key is neither saved nor repeated, wherever it was typed.
-        secret = 'sk-or-v1-SYNTHETIC'
-        for args in [('set', 'router', '--key-env', secret), ('add', 'new', 'openrouter', '--key-env', secret),
-                     ('set', 'router', '--api-key', secret), ('set', 'router', '--api-key=' + secret),
-                     ('add', 'new', 'openrouter', secret), ('set', 'router', '--monthly-budget-usd', secret)]:
-            error = c.fails('connection', *args)
-            assert 'SYNTHETIC' not in error + c.stdout, (args, error)
-        assert 'environment variable' in c.fails('connection', 'set', 'router', '--key-env', secret)
 
         # A connection that a list of a route names cannot go.
         c.ok('route', 'set', 'fast', '--target', 'claude/haiku')
@@ -252,6 +244,140 @@ def connections(binary):
         assert 'fast' in error and 'genius' in error and 'smart' not in error, error
         c.ok('connection', 'remove', 'gpt')
         assert set(c.saved()['connections']) == {'claude', 'router', 'cloud'}
+
+
+# Synthetic, in the two forms that count as a key: a known prefix, and one long random word.
+KEYS = ('sk-or-v1-SYNTHETIC', 'SYNTHETIC0a1b2c3d4e5f6a7b8c9d0e1f')
+
+
+def typed_keys(binary):
+    """A key is neither saved nor repeated, wherever a command takes a word."""
+    with cli(binary, EXAMPLE) as c:
+        for secret in KEYS:
+            for args in [('connection', 'set', 'router', '--key-env', secret), ('connection', 'add', 'new', 'openrouter', '--key-env', secret),
+                         ('connection', 'set', 'claude', '--profile', secret), ('connection', 'add', 'new', 'meridian', '--profile', secret),
+                         ('connection', 'set', 'router', '--quota-group', secret),
+                         ('connection', 'set', 'router', '--api-key', secret), ('connection', 'set', 'router', '--api-key=' + secret),
+                         ('connection', 'set', 'router', '--' + secret), ('connection', 'set', 'router', '-' + secret),
+                         ('connection', 'add', 'new', 'openrouter', secret), ('connection', 'add', 'new', secret),
+                         ('connection', 'add', secret, 'openrouter'), ('connection', 'set', secret, '--allow-paid'),
+                         ('connection', 'remove', secret), ('connection', 'set', 'router', '--monthly-budget-usd', secret),
+                         ('route', 'set', secret, '--target', 'claude/opus'), ('route', 'set', secret, '--mode', 'spread'),
+                         ('route', 'set', 'genius', '--mode', secret), ('route', 'set', 'smart', '--target', secret),
+                         ('route', 'set', 'smart', '--target', secret + '/opus'), ('route', 'set', 'genius', '--weekly', secret),
+                         ('route', 'show', secret), ('route', 'remove', secret), ('route', 'explain', secret),
+                         ('route', 'target', 'add', secret, 'claude/opus'), ('route', 'target', 'add', 'genius', secret + '/opus'),
+                         ('route', 'target', 'add', 'genius', 'claude/haiku', '--at', secret),
+                         ('route', 'target', 'add', 'genius', 'claude/haiku', '--weight', secret),
+                         ('route', 'target', 'remove', secret, '1'), ('route', 'target', 'remove', 'genius', secret),
+                         ('route', 'target', 'move', 'genius', '1', secret), ('mode', secret), ('quota', secret),
+                         ('quota', 'verify', secret, '--json'),
+                         ('alias', 'set', secret, '--primary', 'claude/opus'), ('alias', 'set', secret, '--fallback', 'claude/opus'),
+                         ('alias', 'set', 'smart', '--primary', secret + '/opus'),
+                         ('settings', 'set', secret, 'claude/opus'), ('settings', 'test', secret)]:
+                error = c.fails(*args)
+                assert 'SYNTHETIC' not in error + c.stdout, (args, c.stdout, error)
+            assert 'environment variable' in c.fails('connection', 'set', 'router', '--key-env', secret)
+            assert 'looks like an API key' in c.fails('connection', 'set', 'claude', '--profile', secret)
+        # A name that is only long, or has only digits after a prefix of its own, is a name.
+        for name in ('claude-opus-4-10-20260101', 'task-force', '0190163d-8694-739b-aea5-966c26f8ad91'):
+            c.ok('connection', 'set', 'claude', '--profile', name)
+
+
+def keys_in_files(binary):
+    """No message repeats what a broken settings file holds."""
+    def cases(secret):
+        def connection(**fields):
+            return {'version': 1, 'connections': {'router': {'provider': 'openrouter', **fields}}}
+
+        def route(**fields):
+            return {'version': 1, 'connections': {'c': {'provider': 'meridian'}}, 'routes': {'smart': {'targets': [], **fields}}}
+
+        def target(**fields):
+            return route(targets=[{'connection': 'c', 'model': 'm', **fields}])
+
+        def old(**fields):
+            return {'aliases': {'genius': {}}, **fields}
+        yield secret, 'expected an object'
+        yield {'version': secret}, 'version'
+        yield {'version': 1, 'mode': secret}, 'mode: '
+        yield {'version': 1, 'connections': secret}, 'connections: expected an object, found a string'
+        yield {'version': 1, 'connections': {'router': secret}}, 'connections.router: expected an object, found a string'
+        yield {'version': 1, secret: 1}, 'unknown field'
+        yield connection(provider=secret), 'connections.router.provider: '
+        for field in ('allow_paid', 'monthly_budget_usd', 'included_only_confirmed', 'key_env', 'profile', 'quota_group'):
+            yield connection(**{field: secret}), f'connections.router.{field}: '
+        yield connection(**{secret: 1}), 'connections.router: unknown field'
+        yield {'version': 1, 'connections': {secret: {'provider': 'meridian'}}}, 'connections: '
+        yield {'version': 1, 'connections': {secret: {'provider': 1}}}, '.provider: '
+        yield {'version': 1, 'routes': secret}, 'routes: '
+        yield {'version': 1, 'routes': {secret: {'targets': []}}}, 'routes: '
+        yield {'version': 1, 'routes': {secret: {'targets': 1}}}, '.targets: expected an array, found a number'
+        for field in ('targets', 'saving', 'mode', 'policy', 'allow_paid'):
+            yield route(**{field: secret}), f'routes.smart.{field}: '
+        yield route(**{secret: 1}), 'routes.smart: unknown field'
+        yield route(targets=[secret]), 'routes.smart.targets[0]: '
+        yield route(policy={'weekly': secret}), 'routes.smart.policy.weekly: expected a number, found a string'
+        yield route(policy={secret: 1}), 'routes.smart.policy: unknown field'
+        yield target(connection=secret), 'routes.smart.targets[0].connection: unknown connection'
+        yield target(model=secret + ' x'), 'routes.smart.targets[0].model: '
+        yield target(effort=secret + ' x'), 'routes.smart.targets[0].effort: '
+        yield target(weight=secret), 'routes.smart.targets[0].weight: '
+        yield target(reserve=secret), 'routes.smart.targets[0].reserve: '
+        yield target(**{secret: 1}), 'routes.smart.targets[0]: unknown field'
+        # The 0.3.0 format.
+        yield old(mode=secret), 'mode: '
+        yield {secret: 1}, 'unknown field'
+        yield {'aliases': {'genius': secret}}, 'aliases.genius: '
+        yield {'aliases': {'genius': {'primary': secret}}}, 'aliases.genius.primary: '
+        yield {'aliases': {'genius': {'primary': {'provider': secret, 'model': 'm'}}}}, 'aliases.genius.primary.provider: '
+        yield {'aliases': {'genius': {'primary': {'provider': 'meridian', 'model': secret + ' x'}}}}, 'aliases.genius.primary.model: '
+        yield {'aliases': {secret: {'fallback': {'provider': 'meridian', 'model': 'm'}}}}, '.fallback: '
+        yield {'aliases': {secret + ' x': {}}}, 'aliases: invalid name'
+        yield old(connections={'router': secret}), 'connections.router: '
+        yield old(connections={'router': {'provider': 'ollama-cloud', 'key_env': secret + ' x'}}), 'connections.router.key_env: '
+        yield old(connections={secret: {'provider': 1}}), '.provider: '
+        yield old(routes={secret: {'preferred': [{'connection': secret, 'model': 'm'}]}}), '.preferred[0].connection: '
+        yield old(routes={secret: {'preferred': []}}), '.preferred: '
+
+    reads = [('settings', 'validate'), ('settings', 'validate', '--json'), ('settings', 'migrate', '--dry-run'), ('settings', 'list'),
+             ('aliases',), ('connection', 'list'), ('provider', 'connect', 'chatgpt'), ('quota', 'verify', 'router', '--json'), ()]
+    with router(binary, {'routes': {}}, usage()) as server:
+        c = Cli(binary, server.home)
+        # Another port, so that the last of the commands can try to start a server.
+        c.env = {**server.env(), 'PROXY_ADDR': '127.0.0.1:0', 'MERIDIAN_ADDR': '127.0.0.1:9'}
+        for secret in KEYS:
+            broken = [(json.dumps(value), part) for value, part in cases(secret)]
+            broken += [('{"version": 1, "mode": ' + secret + '}', 'line 1 column'),
+                       ('{"version": 1, "mode": "spread", "mode": "' + secret + '"}', 'line 1 column')]
+            for i, (text, part) in enumerate(broken):
+                c.path.write_text(text)
+                for args in reads if i % 5 == 0 or secret == KEYS[0] else reads[:2]:
+                    result = c.result(*args)
+                    output = result.stdout + result.stderr
+                    assert result.returncode == 1 and 'SYNTHETIC' not in output, (text, args, output)
+                    assert part in output, (text, args, part, output)
+                for method, path, body in [('GET', '/v1/models', None), ('GET', '/internal/quota', None),
+                                           ('GET', '/internal/routes/explain?alias=smart', None),
+                                           ('POST', '/v1/responses', {'model': 'smart', 'input': 'hello'})]:
+                    assert 'SYNTHETIC' not in str(server.request(method, path, body)), (text, path)
+        # A 0.3.0 file whose names look like keys keeps working. The migration refuses it without repeating them.
+        c.write({'aliases': {}, 'connections': {KEYS[0]: {'provider': 'meridian'}},
+                 'routes': {KEYS[1]: {'preferred': [{'connection': KEYS[0], 'model': 'opus'}]}}})
+        c.ok('settings', 'validate')
+        assert 'SYNTHETIC' not in c.fails('settings', 'migrate', '--yes') + c.stdout
+        target = {'connection': 'c', 'model': 'opus'}
+        c.write({'aliases': {}, 'mode': 'pinned', 'connections': {'c': {'provider': 'meridian'}},
+                 'routes': {KEYS[1]: {'preferred': [target, {**target, 'model': 'haiku'}]}}})
+        error = c.fails('settings', 'migrate', '--dry-run')
+        assert 'pinned' in error and 'SYNTHETIC' not in error + c.stdout, error
+        c.write({'aliases': {KEYS[0]: {}}})
+        output = c.ok('settings', 'migrate', '--dry-run')
+        assert 'Dropped: alias (name not shown)' in output and 'SYNTHETIC' not in output, output
+        assert 'SYNTHETIC' not in server.log.read_text(), server.log.read_text()
+        # A typing error is still named.
+        c.write({'version': 1, 'conections': {}})
+        assert 'unknown field `conections`' in c.fails('settings', 'validate')
 
 
 def routes(binary):
@@ -425,7 +551,7 @@ def validate(binary):
         bad.write_text(json.dumps(invalid))
         old.write_text(json.dumps(OLD))
         broken.write_text('{')
-        problem = 'routes.genius.targets[1].connection: unknown connection "router"'
+        problem = 'routes.genius.targets[1].connection: unknown connection'
         assert problem in c.fails('settings', 'validate', str(bad))
         assert 'valid' in c.ok('settings', 'validate', str(good))
         output = c.ok('settings', 'validate', str(old))
@@ -557,7 +683,7 @@ def quota(binary):
         assert status == 200 and set(value) == {'connections'}, value
         rows = {row['connection']: row for row in value['connections']}
         assert list(rows) == sorted(account) and all(rows[n]['provider'] == account[n]['provider'] for n in rows), value
-        fields = {'connection', 'provider', 'state', 'reason', 'usage', 'windows'}
+        fields = {'connection', 'provider', 'state', 'reason', 'usage', 'resets_at', 'windows'}
         assert all(set(row) == fields for row in rows.values()), value
 
         def seen(name):
@@ -616,6 +742,30 @@ def quota(binary):
         assert 'Usage' in c.fails('quota', 'nothing')
 
 
+def blocked(binary):
+    """A provider that says its limit is used up counts as exhausted, whatever its windows say."""
+    settings = {'connections': {'router': {'provider': 'openrouter', 'allow_paid': True}, 'go': {'provider': 'opencode-go', 'allow_paid': True}},
+                'routes': {'one': {'allow_paid': True, 'targets': [{'connection': 'router', 'model': 'vendor/model'}]},
+                           'two': {'allow_paid': True, 'targets': [{'connection': 'go', 'model': 'go'}]}}}
+    with daemon(binary, settings, usage()) as (server, c):
+        server.ready('one', ['preferred']), server.ready('two', ['preferred'])
+        assert [row['resets_at'] for row in c.json('quota')['connections']] == [None, None]
+        server.state['status'] = {'vendor/model': 402, 'go': 429}
+        server.state['code'] = 'go_usage_limit'
+        assert server.send('one')[0] in (402, 429)
+        server.state['headers'] = {'Retry-After': '7200'}
+        assert server.send('two')[0] == 429
+        go, openrouter = c.json('quota')['connections']
+        assert (go['state'], go['reason'], openrouter['state'], openrouter['reason']) == ('exhausted',) * 4, (go, openrouter)
+        # The windows keep what was read. Only Go said when it starts over.
+        assert go['windows'][0]['remaining_percent'] == 90 and go['windows'][0]['state'] == 'fresh', go
+        assert openrouter['resets_at'] is None and go['resets_at'].endswith('Z'), (go, openrouter)
+        output = c.ok('quota')
+        lines = {line.split()[0]: line.split() for line in output.splitlines() if line.endswith(' exhausted')}
+        assert lines['go'] == ['go', 'opencode-go', '—', 'none', go['resets_at'], '—', 'exhausted'], output
+        assert lines['router'] == ['router', 'openrouter', '—', 'none', 'unknown', '—', 'exhausted'], output
+
+
 def openrouter_catalog(binary):
     """A model that OpenRouter's own list rules out is saved, with a warning."""
     with router(binary, {'routes': {}}, usage(), start=False) as server:
@@ -626,16 +776,31 @@ def openrouter_catalog(binary):
         output = c.ok('route', 'target', 'add', 'smart', 'router/vendor/unlisted')
         assert note in output and 'model_not_found' in output, output
         assert [t['model'] for t in c.saved()['routes']['smart']['targets']] == ['vendor/model', 'vendor/unlisted']
+        # An effort is part of what the list can rule out, also for a model the route already has.
+        server.state['rows'] = [{'id': 'vendor/model', 'reasoning': {'supported_efforts': ['low']}}]
+        assert note not in c.ok('route', 'target', 'add', 'smart', 'router/vendor/model', '--effort', 'low')
+        output = c.ok('route', 'target', 'add', 'smart', 'router/vendor/model', '--effort', 'high')
+        assert note in output and 'effort_unverified' in output, output
+        # One read serves every target on a connection.
+        reads = len(server.state['gets'])
+        c.ok('route', 'set', 'more', '--target', 'router/vendor/a', '--target', 'router/vendor/b', '--target', 'router/vendor/model')
+        assert server.state['gets'][reads:] == ['/v1/models']
         # Without a key in this shell nothing is asked.
         reads = len(server.state['gets'])
-        assert 'not checked' in c.ok('route', 'target', 'add', 'smart', 'router/vendor/other', OPENROUTER_API_KEY='')
+        output = c.ok('route', 'set', 'other', '--target', 'router/vendor/a', '--target', 'router/vendor/b', OPENROUTER_API_KEY='')
+        assert output.count('not checked') == 1 and 'OPENROUTER_API_KEY is not set' in output, output
         assert len(server.state['gets']) == reads and server.state['posts'] == []
+        output = c.ok('route', 'target', 'add', 'smart', 'router/vendor/c', RPROXY_QUOTA_TEST_BASE_URL='http://127.0.0.1:9')
+        assert 'not checked' in output and 'could not be reached' in output and 'key' not in output.lower(), output
+        server.state['rows'] = 401
+        output = c.ok('route', 'target', 'add', 'smart', 'router/vendor/d')
+        assert 'not checked' in output and 'refused the key' in output, output
 
 
 if __name__ == '__main__':
     program = os.path.abspath(sys.argv[1])
-    scenarios = (example, targets, connections, routes, modes, dry_run, paid, concurrent, validate, old_format, json_output,
-                 help_text, closed_output, running_server, quota, openrouter_catalog)
+    scenarios = (example, targets, connections, typed_keys, keys_in_files, routes, modes, dry_run, paid, concurrent, validate, old_format, json_output,
+                 help_text, closed_output, running_server, quota, blocked, openrouter_catalog)
     for scenario in scenarios:
         if not sys.argv[2:] or scenario.__name__ in sys.argv[2:]:
             scenario(program)

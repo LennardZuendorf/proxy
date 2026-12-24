@@ -3,6 +3,7 @@
 use crate::{
     hosted::{HostedConnection, HostedProvider, Protocol},
     settings::{Connection, ConnectionProvider, RouteConfig, Settings, is_gpt},
+    settings_shape::shown,
 };
 use serde_json::{Value, json};
 use std::{
@@ -197,7 +198,8 @@ async fn show(as_json: bool) -> Result<(), Box<dyn Error>> {
     for row in value["connections"].as_array().into_iter().flatten() {
         let (name, provider) = (text(&row["connection"]), text(&row["provider"]));
         let mut state = text(&row["state"]);
-        if let Some(reason) = row["reason"].as_str() {
+        let exhausted = state == "exhausted";
+        if let Some(reason) = row["reason"].as_str().filter(|_| !exhausted) {
             state += &format!(" ({reason})");
         }
         if let Some(note) = row["usage"].as_str() {
@@ -205,14 +207,19 @@ async fn show(as_json: bool) -> Result<(), Box<dyn Error>> {
         }
         let windows = row["windows"].as_array().map_or(&[][..], Vec::as_slice);
         // What is wrong with the connection as a whole gets a line of its own.
-        if windows.is_empty() || row["state"] == "unknown" || row["reason"] == "exhausted" {
-            let [window, reset, age] = ["—"; 3].map(String::from);
+        if windows.is_empty() || row["state"] == "unknown" || exhausted {
+            let [window, age] = ["—"; 2].map(String::from);
+            let (remaining, reset) = if exhausted {
+                ("none", row["resets_at"].as_str().unwrap_or("unknown"))
+            } else {
+                ("unknown", "—")
+            };
             rows.push([
                 name.clone(),
                 provider.clone(),
                 window,
-                "unknown".into(),
-                reset,
+                remaining.into(),
+                reset.into(),
                 age,
                 state,
             ]);
@@ -286,6 +293,9 @@ pub(crate) async fn command(args: Vec<String>) -> Result<(), Box<dyn Error>> {
             "chatgpt" => Some(ConnectionProvider::Chatgpt),
             _ => None,
         });
+    if provider.is_none() && shown(name) != name {
+        return Err("Unknown connection. See rproxy connection list.".into());
+    }
     let unread = |reason| {
         output(name, "unavailable", "none", reason, &[], json!({}));
         Ok(())

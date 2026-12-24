@@ -4,6 +4,7 @@ use crate::{
     menu::prompt,
     service,
     settings::{self, ConnectionProvider, RouteConfig, RouteMode, RouteTarget, Settings, Snapshot},
+    settings_shape::shown,
     settings_v0,
 };
 use std::{
@@ -157,7 +158,7 @@ impl fmt::Display for Change {
                 )
             }
             Self::Dropped { alias, reason } => {
-                write!(out, "Dropped: alias {alias}{reason}")
+                write!(out, "Dropped: alias {}{reason}", shown(alias))
             }
             Self::Connection { name, provider } if name == provider => {
                 write!(out, "New connection {name}: aliases used plain {provider}.")
@@ -301,6 +302,8 @@ fn check(old: &settings_v0::Settings, engine: &Settings) -> Result<(), Conflict>
         )));
     }
     for (name, route) in &old.routes {
+        let engine_route = &engine.routes[name];
+        let name = shown(name);
         let count = route.preferred.len();
         if count > 1 && route.mode.unwrap_or(old.mode) == RouteMode::Pinned {
             let because = if route.mode.is_some() {
@@ -312,10 +315,9 @@ fn check(old: &settings_v0::Settings, engine: &Settings) -> Result<(), Conflict>
                 "routes.{name} {because} but has {count} targets, and pinned allows only one. Keep one target in routes.{name}.preferred, or set routes.{name}.mode to default, intelligent or saving"
             )));
         }
-        let route = &engine.routes[name];
         for (list, targets) in [
-            ("preferred", route.targets.as_slice()),
-            ("saving", route.saving.as_deref().unwrap_or_default()),
+            ("preferred", engine_route.targets.as_slice()),
+            ("saving", engine_route.saving.as_deref().unwrap_or_default()),
         ] {
             let auto = targets.iter().position(|target| {
                 target.model == "auto"

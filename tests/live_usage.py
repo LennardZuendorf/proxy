@@ -40,11 +40,13 @@ class Upstream(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def reply(self, body, status=200):
+    def reply(self, body, status=200, headers=None):
         data = body if isinstance(body, bytes) else json.dumps(body).encode()
         self.send_response(status)
         self.send_header('Content-Type', 'text/event-stream' if isinstance(body, bytes) else 'application/json')
         self.send_header('Content-Length', str(len(data)))
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(data)
 
@@ -52,7 +54,10 @@ class Upstream(BaseHTTPRequestHandler):
         state = self.server.state
         with state['lock']:
             state['gets'].append(self.path)
-        if self.path == '/v1/models':
+        if self.path == '/v1/models' and 'rows' in state:
+            rows = state['rows']
+            self.reply({'data': rows}) if isinstance(rows, list) else self.reply({}, rows)
+        elif self.path == '/v1/models':
             # Meridian and OpenRouter share this path.
             self.reply({'object': 'list', 'data': [{'id': name} for name in (CLAUDE, GPT, 'vendor/model')]
                         + [{'id': 'vendor/plain', 'supported_parameters': ['temperature']}]})
@@ -84,7 +89,7 @@ class Upstream(BaseHTTPRequestHandler):
             time.sleep(.02)
         status = state['status'].get(body['model'], 200)
         if status != 200:
-            self.reply({'error': {'message': 'fixture'}}, status)
+            self.reply({'error': {'code': state.get('code'), 'message': 'fixture'}}, status, state.get('headers'))
         elif self.path == '/responses':
             done = {'type': 'response.completed', 'response': {'id': 'fixture', 'status': 'completed', 'output': []}}
             self.reply(('event: response.completed\ndata: ' + json.dumps(done) + '\n\n').encode())

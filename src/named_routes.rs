@@ -1656,7 +1656,7 @@ fn connection_usage(
     let mut states = vec![];
     let mut windows = vec![];
     let mut unread: Option<Unread> = None;
-    let mut blocked = false;
+    let mut block = None;
     let mut add = |buckets: &[QuotaBucket], freshness, serves: Option<&str>| {
         states.push(usage_state(freshness));
         windows.extend(buckets.iter().map(|b| window_json(b, serves, now)));
@@ -1700,14 +1700,18 @@ fn connection_usage(
                     let budget = connection.monthly_budget_usd;
                     let (seen, reason) = context.usage(&proxy.quota, budget, now);
                     add(&seen.buckets, seen.freshness, None);
-                    blocked = seen.blocks.iter().any(|block| block.until > now);
+                    block = (seen.blocks.into_iter())
+                        .filter(|block| block.until > now)
+                        .max_by_key(|block| block.until);
                     unread = reason.map(|reason| (reason, None));
                 }
                 Err(reason) => unread = Some((reason, None)),
             }
         }
     }
-    let state = if states.is_empty() || states.contains(&"unknown") {
+    let state = if block.is_some() {
+        "exhausted"
+    } else if states.is_empty() || states.contains(&"unknown") {
         "unknown"
     } else if states.contains(&"stale") {
         "stale"
@@ -1716,13 +1720,18 @@ fn connection_usage(
     };
     let (reason, usage) = unread.unzip();
     let reason = match state {
-        _ if blocked => Some("exhausted"),
+        "exhausted" => Some("exhausted"),
         "stale" => Some("stale_quota"),
         "unknown" => reason.or(Some("unknown_quota")),
         _ => None,
     };
+    // When an exhausted connection works again, if the provider said so.
+    let reset = block
+        .filter(|block| block.until_known)
+        .and_then(|block| block.until.duration_since(UNIX_EPOCH).ok());
     json!({"connection": name, "provider": connection.provider, "state": state,
-           "reason": reason, "usage": usage.flatten(), "windows": windows})
+           "reason": reason, "usage": usage.flatten(),
+           "resets_at": reset.map(|at| utc(at.as_secs())), "windows": windows})
 }
 
 fn window_json(bucket: &QuotaBucket, serves: Option<&str>, now: SystemTime) -> Value {

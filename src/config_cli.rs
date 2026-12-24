@@ -1,17 +1,19 @@
 //! Commands that edit connections, routes, targets and modes. They change the same
 //! file a user can write by hand, through the same validation.
 use crate::{
-    hosted::{HostedConnection, HostedProvider, Protocol},
+    hosted::{HostedConnection, HostedError, HostedProvider, ModelCapabilities, Protocol},
     menu::prompt,
     say,
     settings::{
         self, Connection, ConnectionProvider, PolicyValues, RouteConfig, RouteMode, RouteTarget,
         Settings, Snapshot, invalid, valid_key_env,
     },
+    settings_shape::{looks_like_key, shown},
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     error::Error,
     io::{self, IsTerminal},
     path::PathBuf,
@@ -97,8 +99,8 @@ pub async fn command(args: Vec<String>) -> Result<()> {
     }
 }
 
-/// Words and flags. A word in the wrong place or a wrong value is never repeated in a
-/// message, because it may be a key.
+/// Words and flags. A message repeats a word only as `shown` allows, and never a wrong
+/// value, because either may be a key.
 struct Args {
     words: Vec<String>,
     flags: Vec<(&'static str, String)>,
@@ -117,7 +119,9 @@ impl Args {
             let flag = known.iter().find(|flag| flag.trim_end_matches('=') == arg);
             let Some(flag) = flag else {
                 let name = arg.split('=').next().unwrap_or_default();
-                return Err(format!("Unknown flag {name}. --help lists the flags.").into());
+                let (dashes, name) = name.split_at(name.len() - name.trim_start_matches('-').len());
+                let name = shown(name);
+                return Err(format!("Unknown flag {dashes}{name}. --help lists the flags.").into());
             };
             let name = flag.trim_end_matches('=');
             if name != "--target" && flags.iter().any(|(seen, _)| *seen == name) {
@@ -198,10 +202,14 @@ fn from_word<T: DeserializeOwned>(word: &str) -> Option<T> {
 }
 
 fn unknown_connection(name: &str) -> Box<dyn Error> {
-    format!("Unknown connection {name:?}. See rproxy connection list.").into()
+    format!(
+        "Unknown connection {}. See rproxy connection list.",
+        shown(name)
+    )
+    .into()
 }
 fn unknown_route(name: &str) -> Box<dyn Error> {
-    format!("Unknown route {name:?}. See rproxy route list.").into()
+    format!("Unknown route {}. See rproxy route list.", shown(name)).into()
 }
 
 /// An edit of the settings file, from reading it to the guarded save.
@@ -382,6 +390,27 @@ fn waiting(settings: &Settings, name: &str, route: &RouteConfig) -> Vec<String> 
     notes
 }
 
+/// OpenRouter's model list, or why this shell cannot read it.
+async fn openrouter_models(
+    connection: &Connection,
+) -> std::result::Result<HashMap<String, ModelCapabilities>, String> {
+    let variable = connection.key_env().unwrap_or_default();
+    let key = std::env::var(variable).unwrap_or_default();
+    if key.is_empty() {
+        return Err(format!("{variable} is not set in this shell."));
+    }
+    let fixture = std::env::var("RPROXY_QUOTA_TEST_BASE_URL").ok();
+    let hosted = HostedConnection::new(HostedProvider::Openrouter, &key, fixture.as_deref())
+        .map_err(|_| format!("{variable} does not hold a usable key."))?;
+    hosted.catalog().await.map_err(|error| match error {
+        HostedError::Unauthorized | HostedError::Forbidden => {
+            format!("OpenRouter refused the key in {variable}.")
+        }
+        HostedError::Unavailable => "OpenRouter could not be reached.".into(),
+        _ => "OpenRouter did not return its model list.".into(),
+    })
+}
+
 /// Warnings about new OpenRouter targets that its model list rules out, as the server
 /// would skip them. Reads the list only, and only with a key in this shell.
 async fn catalog_notes(before: &Settings, after: &Settings, name: &str) -> Vec<String> {
@@ -391,9 +420,10 @@ async fn catalog_notes(before: &Settings, after: &Settings, name: &str) -> Vec<S
     let known = |target: &RouteTarget| {
         let old = before.routes.get(name);
         old.is_some_and(|route| {
-            route
-                .all_targets()
-                .any(|t| (&t.connection, &t.model) == (&target.connection, &target.model))
+            route.all_targets().any(|t| {
+                (&t.connection, &t.model, &t.effort)
+                    == (&target.connection, &target.model, &target.effort)
+            })
         })
     };
     let protocols: &[_] = if after.speaks_messages(name) {
@@ -405,6 +435,8 @@ async fn catalog_notes(before: &Settings, after: &Settings, name: &str) -> Vec<S
         &[("Responses", Protocol::Responses)]
     };
     let mut notes = vec![];
+    // One read serves every target on a connection.
+    let mut lists = HashMap::new();
     for target in route.all_targets().filter(|target| !known(target)) {
         let Some(connection) = after.connections.get(&target.connection) else {
             continue;
@@ -412,24 +444,28 @@ async fn catalog_notes(before: &Settings, after: &Settings, name: &str) -> Vec<S
         if connection.provider != ConnectionProvider::Openrouter {
             continue;
         }
-        let key = connection.key_env().map(std::env::var);
-        let key = key.and_then(|key| key.ok()).unwrap_or_default();
-        let fixture = std::env::var("RPROXY_QUOTA_TEST_BASE_URL").ok();
-        let provider = HostedProvider::Openrouter;
-        let models = match HostedConnection::new(provider, &key, fixture.as_deref()) {
-            Ok(hosted) => hosted.catalog().await.ok(),
-            Err(_) => None,
-        };
-        let Some(models) = models else {
-            notes.push(format!(
-                "{target} was not checked: OpenRouter's model list needs a working key in this shell."
-            ));
+        if !lists.contains_key(&target.connection) {
+            let models = openrouter_models(connection).await;
+            if let Err(problem) = &models {
+                notes.push(format!(
+                    "The models of connection {} were not checked: {problem}",
+                    target.connection
+                ));
+            }
+            lists.insert(&target.connection, models);
+        }
+        let Some(Ok(models)) = lists.get(&target.connection) else {
             continue;
         };
         for (api, protocol) in protocols {
             let result = models.get(&target.model).ok_or("model_not_found");
             let result = result.and_then(|model| {
-                model.compatible(provider, *protocol, false, target.effort.as_deref())
+                model.compatible(
+                    HostedProvider::Openrouter,
+                    *protocol,
+                    false,
+                    target.effort.as_deref(),
+                )
             });
             if let Err(reason) = result {
                 notes.push(format!(
@@ -456,10 +492,15 @@ const CONNECTION_FLAGS: [&str; 10] = [
 
 fn apply_connection(connection: &mut Connection, args: &Args) -> Result<()> {
     if let Some(name) = args.removable("--key-env") {
-        if name.as_ref().is_some_and(|name| !valid_key_env(name)) {
+        if (name.as_ref()).is_some_and(|name| !valid_key_env(name) || looks_like_key(name)) {
             return Err("--key-env expects the name of an environment variable, such as OPENROUTER_API_KEY. The key itself is never stored.".into());
         }
         connection.key_env = name;
+    }
+    for flag in ["--profile", "--quota-group"] {
+        if args.value(flag).is_some_and(looks_like_key) {
+            return Err(format!("The value of {flag} looks like an API key. A key goes in an environment variable, and --key-env names that.").into());
+        }
     }
     if let Some(profile) = args.removable("--profile") {
         connection.profile = profile;
@@ -623,7 +664,8 @@ fn parse_target(settings: &Settings, input: &str) -> Result<RouteTarget> {
         .ok_or("A target has the form CONNECTION/MODEL.")?;
     if !settings.connections.contains_key(connection) {
         return Err(format!(
-            "Unknown connection {connection:?}. Add it with rproxy connection add, or see rproxy connection list."
+            "Unknown connection {}. Add it with rproxy connection add, or see rproxy connection list.",
+            shown(connection)
         )
         .into());
     }
@@ -659,7 +701,8 @@ async fn route_set(args: &[String]) -> Result<()> {
     let routes = &mut edit.snapshot.settings.routes;
     if !routes.contains_key(name) && targets.is_empty() {
         return Err(format!(
-            "Route {name:?} does not exist. To create it, give it a target: --target CONNECTION/MODEL."
+            "Route {} does not exist. To create it, give it a target: --target CONNECTION/MODEL.",
+            shown(name)
         )
         .into());
     }
@@ -741,8 +784,12 @@ async fn route_target(args: &[String]) -> Result<()> {
     let saving = args.has("--saving");
     let mut edit = Edit::open(&args)?;
     if action == "add" && !edit.snapshot.settings.routes.contains_key(name) {
+        let (seen, name) = match shown(name) {
+            seen if seen == name => (seen, seen),
+            seen => (seen, "NAME"),
+        };
         return Err(format!(
-            "Unknown route {name:?}. Create it with rproxy route set {name} --target CONNECTION/MODEL."
+            "Unknown route {seen}. Create it with rproxy route set {name} --target CONNECTION/MODEL."
         )
         .into());
     }

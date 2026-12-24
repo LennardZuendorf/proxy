@@ -25,6 +25,7 @@ mod routing;
 mod service;
 mod session_routes;
 mod settings;
+mod settings_shape;
 mod settings_v0;
 
 use std::{

@@ -69,6 +69,8 @@ pub struct QuotaSnapshot {
 pub struct HardBlock {
     pub bucket_id: Option<String>,
     pub until: SystemTime,
+    /// Whether the provider gave `until`. Otherwise it is only when to try again.
+    pub until_known: bool,
     pub recorded_at: SystemTime,
 }
 #[derive(Clone, Debug)]
@@ -229,12 +231,16 @@ impl QuotaCache {
         }
         let until = retry_at.unwrap_or(now + Duration::from_secs(60));
         if let Some(block) = entry.blocks.iter_mut().find(|b| b.bucket_id == bucket_id) {
-            block.until = block.until.max(until);
+            if until >= block.until {
+                block.until = until;
+                block.until_known = retry_at.is_some();
+            }
             block.recorded_at = now;
         } else {
             entry.blocks.push(HardBlock {
                 bucket_id,
                 until,
+                until_known: retry_at.is_some(),
                 recorded_at: now,
             });
         }

@@ -1,6 +1,6 @@
+use crate::settings_shape::{self, looks_like_key, shown};
 use crate::settings_v0;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -241,6 +241,19 @@ impl Default for PolicyValues {
         }
     }
 }
+impl PolicyValues {
+    pub(crate) fn fields(&self) -> [(&'static str, Option<f64>); 7] {
+        [
+            ("five_hour", Some(self.five_hour)),
+            ("weekly", Some(self.weekly)),
+            ("monthly", Some(self.monthly)),
+            ("budget", Some(self.budget)),
+            ("intelligent_reserve", Some(self.intelligent_reserve)),
+            ("saving_reserve", Some(self.saving_reserve)),
+            ("other", self.other),
+        ]
+    }
+}
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RouteConfig {
@@ -283,6 +296,97 @@ pub struct Settings {
     #[serde(skip)]
     pub(crate) v0_aliases: Option<BTreeSet<String>>,
 }
+
+/// What a JSON value may be. `settings_shape` checks a file that serde refuses.
+pub(crate) enum Shape {
+    Word(&'static [&'static str]),
+    Text,
+    Flag,
+    Number,
+    /// A `u32`.
+    Whole,
+    /// Also `null`.
+    Optional(&'static Shape),
+    Fields(&'static [Field]),
+    /// An object with names of the user's own.
+    Entries(&'static Shape),
+    List(&'static Shape),
+}
+pub(crate) struct Field {
+    pub name: &'static str,
+    pub shape: Shape,
+    pub required: bool,
+}
+pub(crate) const fn required(name: &'static str, shape: Shape) -> Field {
+    Field {
+        name,
+        shape,
+        required: true,
+    }
+}
+pub(crate) const fn field(name: &'static str, shape: Shape) -> Field {
+    Field {
+        name,
+        shape,
+        required: false,
+    }
+}
+
+// These describe the types above. `the_shapes_follow_the_types` keeps them in step.
+pub(crate) const MODE: Shape =
+    Shape::Word(&["default", "pinned", "intelligent", "saving", "spread"]);
+pub(crate) const POLICY: Shape = Shape::Fields(&[
+    field("five_hour", Shape::Number),
+    field("weekly", Shape::Number),
+    field("monthly", Shape::Number),
+    field("budget", Shape::Number),
+    field("intelligent_reserve", Shape::Number),
+    field("saving_reserve", Shape::Number),
+    field("other", Shape::Optional(&Shape::Number)),
+]);
+const TARGETS: Shape = Shape::List(&Shape::Fields(&[
+    required("connection", Shape::Text),
+    required("model", Shape::Text),
+    field("effort", Shape::Optional(&Shape::Text)),
+    field("weight", Shape::Whole),
+    field("reserve", Shape::Optional(&Shape::Number)),
+]));
+const SHAPE: Shape = Shape::Fields(&[
+    required("version", Shape::Whole),
+    field("mode", MODE),
+    field(
+        "connections",
+        Shape::Entries(&Shape::Fields(&[
+            required(
+                "provider",
+                Shape::Word(&[
+                    "meridian",
+                    "chatgpt",
+                    "ollama-cloud",
+                    "opencode-go",
+                    "openrouter",
+                ]),
+            ),
+            field("key_env", Shape::Optional(&Shape::Text)),
+            field("quota_group", Shape::Optional(&Shape::Text)),
+            field("allow_paid", Shape::Flag),
+            field("included_only_confirmed", Shape::Flag),
+            field("profile", Shape::Optional(&Shape::Text)),
+            field("monthly_budget_usd", Shape::Optional(&Shape::Number)),
+        ])),
+    ),
+    field(
+        "routes",
+        Shape::Entries(&Shape::Fields(&[
+            required("targets", TARGETS),
+            field("saving", Shape::Optional(&TARGETS)),
+            field("mode", Shape::Optional(&MODE)),
+            field("policy", POLICY),
+            field("allow_paid", Shape::Flag),
+        ])),
+    ),
+]);
+
 fn unmapped_tiers() -> BTreeMap<String, RouteConfig> {
     TIERS
         .iter()
@@ -333,7 +437,7 @@ pub(crate) fn valid_key_env(name: &str) -> bool {
 pub(crate) fn valid_model(model: &str) -> bool {
     !model.is_empty() && model.len() <= 256 && model.bytes().all(|b| b.is_ascii_graphic())
 }
-fn percentage(value: f64) -> bool {
+pub(crate) fn percentage(value: f64) -> bool {
     (0.0..=100.0).contains(&value)
 }
 
@@ -482,7 +586,10 @@ impl Settings {
             *slot = new;
         }
         if pair[0].is_none() && pair[1].is_some() {
-            return Err(invalid(format!("{name}: fallback requires a primary")));
+            return Err(invalid(format!(
+                "{}: fallback requires a primary",
+                shown(name)
+            )));
         }
         candidate.routes.entry(name.into()).or_default().targets =
             pair.into_iter().flatten().collect();
@@ -553,16 +660,7 @@ impl Settings {
                     "{path}.saving: needs at least one target here and in targets"
                 )));
             }
-            let p = &route.policy;
-            for (field, value) in [
-                ("five_hour", Some(p.five_hour)),
-                ("weekly", Some(p.weekly)),
-                ("monthly", Some(p.monthly)),
-                ("budget", Some(p.budget)),
-                ("intelligent_reserve", Some(p.intelligent_reserve)),
-                ("saving_reserve", Some(p.saving_reserve)),
-                ("other", p.other),
-            ] {
+            for (field, value) in route.policy.fields() {
                 if value.is_some_and(|v| !percentage(v)) {
                     return Err(invalid(format!(
                         "{path}.policy.{field}: must be from 0 to 100"
@@ -582,10 +680,7 @@ impl Settings {
                 Err(invalid(format!("{path}[{i}]{field}: {problem}")))
             };
             let Some(connection) = self.connections.get(&target.connection) else {
-                return fail(
-                    ".connection",
-                    format!("unknown connection {:?}", target.connection),
-                );
+                return fail(".connection", "unknown connection".into());
             };
             if !valid_model(&target.model) {
                 return fail(".model", "expected a model ID without spaces".into());
@@ -619,12 +714,17 @@ impl Settings {
 }
 
 fn check_name(path: &str, name: &str) -> io::Result<()> {
-    if safe_name(name) {
-        return Ok(());
+    if !safe_name(name) {
+        return Err(invalid(format!(
+            "{path}: invalid name; use letters, digits, dot, hyphen or underscore"
+        )));
     }
-    Err(invalid(format!(
-        "{path}: invalid name {name:?}; use letters, digits, dot, hyphen or underscore"
-    )))
+    if looks_like_key(name) {
+        return Err(invalid(format!(
+            "{path}: a name looks like an API key; choose another name"
+        )));
+    }
+    Ok(())
 }
 
 impl Connection {
@@ -635,7 +735,7 @@ impl Connection {
             if matches!(self.provider, Meridian | Chatgpt) {
                 return Err(("key_env", "only cloud connections read a key"));
             }
-            if !valid_key_env(name) {
+            if !valid_key_env(name) || looks_like_key(name) {
                 return Err(("key_env", "expected an environment variable name"));
             }
         }
@@ -643,11 +743,11 @@ impl Connection {
             if self.provider != Meridian {
                 return Err(("profile", "only meridian connections have a profile"));
             }
-            if !safe_name(profile) {
+            if !safe_name(profile) || looks_like_key(profile) {
                 return Err(("profile", "expected a profile name"));
             }
         }
-        if self.quota_group.as_ref().is_some_and(|g| !safe_name(g)) {
+        if (self.quota_group.as_ref()).is_some_and(|g| !safe_name(g) || looks_like_key(g)) {
             return Err(("quota_group", "expected a group name"));
         }
         if let Some(budget) = self.monthly_budget_usd {
@@ -665,80 +765,27 @@ impl Connection {
     }
 }
 
-/// Settings from a file, and the 0.3.0 file they came from if it is one.
+/// Settings from a file, and the 0.3.0 file they came from if it is one. No error
+/// repeats a value from the file.
 fn parse(data: &[u8]) -> io::Result<(Settings, Option<settings_v0::Settings>)> {
-    #[derive(Deserialize)]
-    struct Probe {
-        version: Option<Value>,
-    }
-    let probe: Probe = serde_json::from_slice(data)?;
-    let Some(version) = probe.version else {
+    let file = settings_shape::value(data)?;
+    // `null` counts as no version, as it does for serde.
+    let Some(version) = file.get("version").filter(|version| !version.is_null()) else {
         let old = settings_v0::parse(data)?;
         return Ok((settings_v0::to_engine(&old), Some(old)));
     };
     match version.as_u64() {
         Some(1) => {}
         Some(newer) if newer > 1 => {
-            return Err(invalid(format!(
-                "Settings version {newer} was written by a newer rproxy. Upgrade rproxy to read it."
-            )));
+            return Err(invalid(
+                "This file was written by a newer rproxy. Upgrade rproxy to read it.",
+            ));
         }
         _ => return Err(invalid("version: expected 1")),
     }
-    let settings: Settings = serde_json::from_slice(data).map_err(|error| {
-        serde_json::from_slice(data)
-            .ok()
-            .and_then(|value| misplaced(&value))
-            .map_or_else(|| error.into(), invalid)
-    })?;
+    let settings: Settings = settings_shape::read(data, &SHAPE)?;
     settings.validate()?;
     Ok((settings, None))
-}
-
-/// The path and problem of the innermost entry that does not have the right
-/// shape. Serde itself reports only a line and column.
-fn misplaced(file: &Value) -> Option<String> {
-    fn check<T: serde::de::DeserializeOwned>(path: &str, value: &Value) -> Option<String> {
-        T::deserialize(value)
-            .err()
-            .map(|error| format!("{path}: {error}"))
-    }
-    if let Some(problem) = file.get("mode").and_then(|m| check::<RouteMode>("mode", m)) {
-        return Some(problem);
-    }
-    for key in ["connections", "routes"] {
-        if file.get(key).is_some_and(|value| !value.is_object()) {
-            return Some(format!("{key}: expected an object"));
-        }
-    }
-    let entries = |key: &str| {
-        file.get(key)
-            .and_then(Value::as_object)
-            .into_iter()
-            .flatten()
-    };
-    for (name, connection) in entries("connections") {
-        let path = format!("connections.{}", name.escape_default());
-        if let Some(problem) = check::<Connection>(&path, connection) {
-            return Some(problem);
-        }
-    }
-    for (name, route) in entries("routes") {
-        let path = format!("routes.{}", name.escape_default());
-        for list in ["targets", "saving"] {
-            let targets = route.get(list).and_then(Value::as_array);
-            for (i, target) in targets.into_iter().flatten().enumerate() {
-                if let Some(problem) = check::<RouteTarget>(&format!("{path}.{list}[{i}]"), target)
-                {
-                    return Some(problem);
-                }
-            }
-        }
-        if let Some(problem) = check::<RouteConfig>(&path, route) {
-            return Some(problem);
-        }
-    }
-    None
 }
 
 fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
@@ -844,7 +891,7 @@ pub fn load() -> io::Result<Settings> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     fn read(value: Value) -> io::Result<Settings> {
         Ok(parse(&serde_json::to_vec(&value).unwrap())?.0)
@@ -885,7 +932,7 @@ mod tests {
         for file in [json!({"version": 2}), json!({"version": 2, "future": true})] {
             assert_eq!(
                 read(file).unwrap_err().to_string(),
-                "Settings version 2 was written by a newer rproxy. Upgrade rproxy to read it."
+                "This file was written by a newer rproxy. Upgrade rproxy to read it."
             );
         }
         for version in [json!(0), json!("1"), json!(1.5)] {
@@ -914,7 +961,7 @@ mod tests {
         for (file, expected) in [
             (
                 with(json!({"connection": "router"})),
-                r#"routes.genius.targets[1].connection: unknown connection "router""#,
+                "routes.genius.targets[1].connection: unknown connection",
             ),
             (
                 genius(json!([opus, opus])),
@@ -975,16 +1022,19 @@ mod tests {
         for (file, expected) in [
             (
                 json!({"version": 1, "mode": "fast"}),
-                "mode: unknown variant",
+                "mode: expected one of default, pinned, intelligent, saving, spread; found a different word",
             ),
-            (json!({"version": 1, "mode": 3}), "mode: "),
+            (
+                json!({"version": 1, "mode": 3}),
+                "mode: expected one of default, pinned, intelligent, saving, spread; found a number",
+            ),
             (
                 json!({"version": 1, "connections": []}),
-                "connections: expected an object",
+                "connections: expected an object, found an array",
             ),
             (
                 json!({"version": 1, "routes": null}),
-                "routes: expected an object",
+                "routes: expected an object, found null",
             ),
             (
                 with(json!({"wieght": 2})),
@@ -992,11 +1042,31 @@ mod tests {
             ),
             (
                 with(json!({"weight": "2"})),
-                "routes.genius.targets[1]: invalid type",
+                "routes.genius.targets[1].weight: expected a whole number, found a string",
+            ),
+            (
+                with(json!({"weight": -1})),
+                "routes.genius.targets[1].weight: expected a whole number, found another number",
+            ),
+            (
+                with(json!({"weight": 2.5})),
+                "routes.genius.targets[1].weight: expected a whole number, found another number",
+            ),
+            (
+                json!({"version": 1, "routes": {"smart": {"targets": [], "policy": {"weekly": "5"}}}}),
+                "routes.smart.policy.weekly: expected a number, found a string",
+            ),
+            (
+                json!({"version": 1, "routes": {"smart": {"mode": "default"}}}),
+                "routes.smart: missing field `targets`",
+            ),
+            (
+                connection(json!({"provider": "meridian", "allow_paid": null})),
+                "connections.c.allow_paid: expected true or false, found null",
             ),
             (
                 connection(json!({"provider": "claude"})),
-                "connections.c: unknown variant `claude`",
+                "connections.c.provider: expected one of meridian, chatgpt, ollama-cloud, opencode-go, openrouter; found a different word",
             ),
             (
                 json!({"version": 1, "routes": {"smart": {"preferred": []}}}),
@@ -1010,6 +1080,39 @@ mod tests {
             let error = read(file).unwrap_err().to_string();
             assert!(error.starts_with(expected), "{error}");
         }
+    }
+
+    /// Every field a type writes is in its shape, and the shape fits what the type reads.
+    #[test]
+    fn the_shapes_follow_the_types() {
+        let target =
+            json!({"connection": "c", "model": "m", "effort": "high", "weight": 2, "reserve": 1});
+        for mode in ["default", "pinned", "intelligent", "saving", "spread"] {
+            for provider in [
+                "meridian",
+                "chatgpt",
+                "ollama-cloud",
+                "opencode-go",
+                "openrouter",
+            ] {
+                let file = json!({"version": 1, "mode": mode,
+                    "connections": {"c": {"provider": provider, "key_env": "K", "quota_group": "g",
+                        "allow_paid": true, "included_only_confirmed": true, "profile": "p",
+                        "monthly_budget_usd": 1}},
+                    "routes": {"r": {"targets": [target], "saving": [target], "mode": mode,
+                        "policy": {"other": 3, "weekly": 2.5, "five_hour": 1}, "allow_paid": true}}});
+                let settings: Settings = serde_json::from_value(file.clone()).unwrap();
+                assert_eq!(SHAPE.problem("", &file), None);
+                let written = serde_json::to_value(&settings).unwrap();
+                assert_eq!(SHAPE.problem("", &written), None);
+                for (list, name) in [("connections", "c"), ("routes", "r")] {
+                    let count = |file: &Value| file[list][name].as_object().unwrap().len();
+                    assert_eq!(count(&written), count(&file));
+                }
+            }
+        }
+        let policy = serde_json::to_value(PolicyValues::default()).unwrap();
+        assert_eq!(POLICY.problem("", &policy), None);
     }
 
     #[test]
