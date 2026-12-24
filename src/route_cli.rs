@@ -71,7 +71,7 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, Box<dyn Error>
                 let mode = args.next().ok_or(USAGE)?;
                 if !matches!(
                     mode.as_str(),
-                    "default" | "pinned" | "intelligent" | "saving"
+                    "default" | "pinned" | "intelligent" | "saving" | "spread"
                 ) {
                     return Err(USAGE.into());
                 }

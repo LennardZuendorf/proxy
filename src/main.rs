@@ -56,6 +56,7 @@ struct Proxy {
     sessions: Option<Arc<session_routes::SessionRoutes>>,
     quota: quota::QuotaCache,
     providers: provider_runtime::ProviderRuntime,
+    spread: route_policy::Spread,
 }
 
 impl Proxy {
@@ -189,6 +190,7 @@ async fn run(
         sessions,
         quota: quota::QuotaCache::default(),
         providers: provider_runtime::ProviderRuntime::default(),
+        spread: route_policy::Spread::default(),
         ensure_meridian,
         client,
         meridian,

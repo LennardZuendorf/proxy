@@ -3,8 +3,8 @@ use crate::{
     hosted::{HostedConnection, HostedError, HostedProvider, Protocol, validate_provider_body},
     portability,
     provider_runtime::{NativeTransport, unavailable},
-    quota::{Freshness, QuotaAccountKey, QuotaSnapshot, Scope, Window},
-    route_policy::{self, BillingEligibility, Candidate},
+    quota::{Freshness, QuotaAccountKey, QuotaSnapshot},
+    route_policy::{self, BillingEligibility, Candidate, Classification, RouteDecision},
     session_routes::{Reservation, SessionKey, Target},
     settings::{ConnectionProvider, NamedTarget, RouteConfig, RouteMode, Settings},
 };
@@ -26,6 +26,8 @@ enum Transport {
     ChatgptFixture(Box<rig_core::providers::openai::OpenAIConfig>),
 }
 struct OptionTarget {
+    /// Position in the route's target list, which `spread` counts turns by.
+    index: usize,
     spec: NamedTarget,
     provider: ConnectionProvider,
     transport: Transport,
@@ -47,23 +49,26 @@ fn mode_name(mode: RouteMode) -> &'static str {
         RouteMode::Pinned => "pinned",
         RouteMode::Intelligent => "intelligent",
         RouteMode::Saving => "saving",
+        RouteMode::Spread => "spread",
+    }
+}
+fn mode_from(name: &str) -> Option<RouteMode> {
+    match name {
+        "default" => Some(RouteMode::Default),
+        "pinned" => Some(RouteMode::Pinned),
+        "intelligent" => Some(RouteMode::Intelligent),
+        "saving" => Some(RouteMode::Saving),
+        "spread" => Some(RouteMode::Spread),
+        _ => None,
     }
 }
 fn grants(item: &OptionTarget) -> Vec<Reservation> {
     item.snapshot
         .buckets
         .iter()
-        .filter(|b| {
-            matches!(&b.scope, Scope::Account)
-                || matches!(&b.scope, Scope::Models(m) if m.contains(&item.spec.model))
-        })
+        .filter(|b| route_policy::applicable(&b.scope, &item.spec.model))
         .filter_map(|b| {
-            let allowance = match b.window {
-                Window::FiveHour => Some(item.candidate.policy.five_hour),
-                Window::Weekly => Some(item.candidate.policy.weekly),
-                Window::Monthly => Some(item.candidate.policy.monthly),
-                Window::Unknown => item.candidate.policy.other,
-            }?;
+            let allowance = route_policy::allowance(&item.candidate.policy, b.window)?;
             Some(Reservation {
                 bucket: b.id.clone(),
                 allowance,
@@ -85,13 +90,14 @@ fn target(item: &OptionTarget, alias: &str, mode: RouteMode) -> Target {
         alias,
     )
 }
-fn choose(
+/// Assess the targets against the latest cached usage, leaving out those tried.
+fn decide(
     proxy: &Proxy,
     items: &[OptionTarget],
     mode: RouteMode,
     counts: &crate::session_routes::Counts,
     tried: &[usize],
-) -> Option<usize> {
+) -> RouteDecision {
     let candidates: Vec<_> = items
         .iter()
         .map(|x| {
@@ -118,7 +124,85 @@ fn choose(
                 .unwrap_or_else(|| x.snapshot.clone())
         })
         .collect();
-    route_policy::select_route(mode, &candidates, &snapshots, counts, SystemTime::now()).selected
+    route_policy::select_route(mode, &candidates, &snapshots, counts, SystemTime::now())
+}
+fn choose(
+    proxy: &Proxy,
+    items: &[OptionTarget],
+    mode: RouteMode,
+    counts: &crate::session_routes::Counts,
+    tried: &[usize],
+) -> Option<usize> {
+    decide(proxy, items, mode, counts, tried).selected
+}
+/// The target whose turn it is in `spread` mode, else the decision's choice.
+fn spread_choice(
+    items: &[OptionTarget],
+    decision: &RouteDecision,
+    spread: impl FnOnce(&[(usize, u32)]) -> Option<usize>,
+) -> Option<usize> {
+    let pool: Vec<_> = decision
+        .pool
+        .iter()
+        .map(|&(i, weight)| (items[i].index, weight))
+        .collect();
+    if pool.is_empty() {
+        return decision.selected;
+    }
+    let index = spread(&pool)?;
+    items.iter().position(|item| item.index == index)
+}
+/// The `YYYY-MM-DDTHH:MM:SSZ` form of a Unix time.
+fn utc(seconds: u64) -> String {
+    let (days, rest) = (seconds / 86400, seconds % 86400);
+    // Civil date from a day count, in 400-year eras that start on 1 March.
+    let z = days + 719_468;
+    let (era, doe) = (z / 146_097, z % 146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
+}
+/// The limit error for a route on which every target is exhausted. `None` when a
+/// target is usable, or is out for another reason.
+fn exhausted(
+    proxy: &Proxy,
+    items: &[OptionTarget],
+    mode: RouteMode,
+    configured: usize,
+) -> Option<Response> {
+    let assessments = decide(proxy, items, mode, &Default::default(), &[]).assessments;
+    if items.len() != configured
+        || assessments
+            .iter()
+            .any(|a| a.class != Classification::Exhausted)
+    {
+        return None;
+    }
+    let now = SystemTime::now();
+    let reset = assessments
+        .iter()
+        .filter_map(|a| a.reset_at)
+        .filter(|&at| at > now)
+        .min();
+    let mut message = "Every target on this route is exhausted.".to_owned();
+    if let Some(at) = reset.and_then(|at| at.duration_since(UNIX_EPOCH).ok()) {
+        message = format!("{message} The earliest reset is {}.", utc(at.as_secs()));
+    }
+    let mut response = api_error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", &message);
+    if let Some(wait) = reset.and_then(|at| at.duration_since(now).ok()) {
+        let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+        response.headers_mut().insert("retry-after", seconds.into());
+    }
+    Some(response)
 }
 #[derive(Clone, Copy)]
 struct Requirements<'a> {
@@ -156,6 +240,7 @@ fn prepare<'a>(
             Err("protocol_unsupported")
         } else {
             prepare_target(proxy, settings, route, spec, mode, requirements)
+                .map(|item| OptionTarget { index, ..item })
         };
         match eligible {
             Ok(item) => prepared.items.push(item),
@@ -258,6 +343,7 @@ fn prepare_target(
         }
     };
     Ok(OptionTarget {
+        index: 0,
         spec: spec.clone(),
         provider: connection.provider,
         transport,
@@ -267,6 +353,9 @@ fn prepare_target(
             model: spec.model.clone(),
             billing,
             policy: route.policy.clone(),
+            // The settings carry neither per target until Task 3.
+            weight: 1,
+            reserve: None,
         },
         snapshot,
     })
@@ -641,13 +730,7 @@ pub async fn inference(
     }
     let existing_mode = existing
         .as_ref()
-        .and_then(|binding| match binding.target.mode.as_str() {
-            "default" => Some(RouteMode::Default),
-            "pinned" => Some(RouteMode::Pinned),
-            "intelligent" => Some(RouteMode::Intelligent),
-            "saving" => Some(RouteMode::Saving),
-            _ => None,
-        });
+        .and_then(|binding| mode_from(&binding.target.mode));
     let mode = if requested_metadata.is_some() {
         existing_mode.unwrap_or_else(|| settings.effective_mode(name, None))
     } else {
@@ -666,6 +749,10 @@ pub async fn inference(
         binding: existing.as_ref().map(|binding| &binding.target),
     };
     let mut items = prepare(proxy, settings, name, mode, requirements).items;
+    let configured = settings
+        .routes
+        .get(name)
+        .map_or(0, |route| route.targets(mode).len());
     let coding_id = [
         "x-opencode-session",
         "session-id",
@@ -707,13 +794,27 @@ pub async fn inference(
         };
     }
     let Some((key, continuation)) = metadata else {
-        let Some(mut i) = choose(proxy, &items, RouteMode::Default, &Default::default(), &[])
-        else {
-            return error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "No eligible route is available.",
-            );
+        let decision = decide(proxy, &items, RouteMode::Default, &Default::default(), &[]);
+        let Some(mut i) = decision.selected else {
+            return exhausted(proxy, &items, RouteMode::Default, configured).unwrap_or_else(|| {
+                error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "No eligible route is available.",
+                )
+            });
         };
+        // Skipping an exhausted first target is a move. History that cannot move
+        // goes to that target, which answers with its own limit error. A target
+        // that cannot carry the request at all is never the first one.
+        if let Some(first) = items
+            .iter()
+            .position(|x| accepts(x, requirements.protocol, &payload))
+            && first < i
+            && decision.assessments[first].class == Classification::Exhausted
+            && !portability::portable(&payload, items[first].provider == items[i].provider)
+        {
+            i = first;
+        }
         // Without session headers a pinned route is dispatched in default order.
         let pinned = settings.effective_mode(name, None) == RouteMode::Pinned;
         let mut tried = vec![i];
@@ -743,6 +844,7 @@ pub async fn inference(
         );
     };
     let mut created = false;
+    let mut none_usable = false;
     let binding = sessions.begin_or_resume(
         &key,
         name,
@@ -762,7 +864,10 @@ pub async fn inference(
                     .map(|item| (old.target.clone(), grants(item)));
             }
             created = true;
-            let i = choose(proxy, &items, mode, counts, &[])?;
+            let decision = decide(proxy, &items, mode, counts, &[]);
+            let next = spread_choice(&items, &decision, |pool| proxy.spread.pick(name, pool));
+            none_usable = next.is_none();
+            let i = next?;
             {
                 let mut t = target(&items[i], name, mode);
                 t.protocol = Some(protocol.clone());
@@ -771,6 +876,14 @@ pub async fn inference(
         },
     );
     let Ok(binding) = binding else {
+        if none_usable {
+            return exhausted(proxy, &items, mode, configured).unwrap_or_else(|| {
+                error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "No eligible route is available.",
+                )
+            });
+        }
         return error(
             StatusCode::CONFLICT,
             "Session route is unavailable; start a new session.",
@@ -941,13 +1054,7 @@ pub async fn explain(State(proxy): State<Proxy>, uri: Uri) -> impl IntoResponse 
     let requested = pairs
         .iter()
         .find(|(k, _)| k == "mode")
-        .and_then(|(_, v)| match v.as_str() {
-            "default" => Some(RouteMode::Default),
-            "pinned" => Some(RouteMode::Pinned),
-            "intelligent" => Some(RouteMode::Intelligent),
-            "saving" => Some(RouteMode::Saving),
-            _ => None,
-        });
+        .and_then(|(_, v)| mode_from(v));
     let mode = settings.effective_mode(alias, requested);
     let protocol = match pairs
         .iter()
@@ -977,6 +1084,7 @@ pub async fn explain(State(proxy): State<Proxy>, uri: Uri) -> impl IntoResponse 
     } else {
         decide(&Default::default())
     };
+    let selected = spread_choice(&items, &decision, |pool| proxy.spread.peek(alias, pool));
     let mut rows: Vec<_> = items.iter().zip(&decision.assessments).map(|(item, assessment)| {
         let freshness = item.snapshot.freshness;
         let reason = if assessment.reason == "unknown_quota" && freshness == Freshness::Stale {
@@ -1002,6 +1110,6 @@ pub async fn explain(State(proxy): State<Proxy>, uri: Uri) -> impl IntoResponse 
         );
     }
     Json(
-        json!({"alias":alias,"mode":mode_name(mode),"decision":decision.selected.map(|i| json!({"connection":items[i].spec.connection,"model":items[i].spec.model})).unwrap_or(Value::Null),"candidates":rows}),
+        json!({"alias":alias,"mode":mode_name(mode),"decision":selected.map(|i| json!({"connection":items[i].spec.connection,"model":items[i].spec.model})).unwrap_or(Value::Null),"candidates":rows}),
     )
 }

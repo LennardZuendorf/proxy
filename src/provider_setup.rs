@@ -45,6 +45,12 @@ fn executable(name: &str) -> bool {
     })
 }
 
+/// A bare family name, or a `claude-` model ID that carries it.
+pub(crate) fn in_family(id: &str, family: &str) -> bool {
+    let mut parts = id.split('-');
+    id == family || (parts.next() == Some("claude") && parts.any(|part| part == family))
+}
+
 pub fn meridian_suggestions(ids: &[String]) -> BTreeMap<&'static str, String> {
     let mut result = BTreeMap::new();
     for (alias, family) in [
@@ -59,13 +65,13 @@ pub fn meridian_suggestions(ids: &[String]) -> BTreeMap<&'static str, String> {
                 if id.len() > 256 || !id.bytes().all(|b| b.is_ascii_graphic()) {
                     return None;
                 }
+                if !in_family(id, family) {
+                    return None;
+                }
                 if id == family {
                     return Some((id, true, vec![], 0));
                 }
                 let parts: Vec<_> = id.split('-').collect();
-                if parts.first() != Some(&"claude") || !parts.iter().skip(1).any(|p| *p == family) {
-                    return None;
-                }
                 let mut numbers: Vec<u64> = parts
                     .iter()
                     .skip(1)

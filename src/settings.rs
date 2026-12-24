@@ -101,6 +101,7 @@ pub enum RouteMode {
     Pinned,
     Intelligent,
     Saving,
+    Spread,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -151,6 +152,7 @@ pub struct PolicyValues {
     pub five_hour: f64,
     pub weekly: f64,
     pub monthly: f64,
+    pub budget: f64,
     pub intelligent_reserve: f64,
     pub saving_reserve: f64,
     pub other: Option<f64>,
@@ -161,6 +163,7 @@ impl Default for PolicyValues {
             five_hour: 10.0,
             weekly: 5.0,
             monthly: 5.0,
+            budget: 1.0,
             intelligent_reserve: 5.0,
             saving_reserve: 15.0,
             other: None,
@@ -352,6 +355,7 @@ impl Settings {
                 Some(p.five_hour),
                 Some(p.weekly),
                 Some(p.monthly),
+                Some(p.budget),
                 Some(p.intelligent_reserve),
                 Some(p.saving_reserve),
                 p.other,

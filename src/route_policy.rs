@@ -1,7 +1,11 @@
 use crate::quota::{Freshness, QuotaAccountKey, QuotaSnapshot, Scope, Units, Window};
 use crate::session_routes::Counts;
 use crate::settings::{PolicyValues, RouteMode};
-use std::time::{Duration, SystemTime};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime},
+};
 
 /// The adapter must independently verify billing controls and identity before constructing this value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,12 +22,18 @@ pub struct Candidate {
     pub model: String,
     pub billing: BillingEligibility,
     pub policy: PolicyValues,
+    /// Share of the turns in `spread` mode.
+    pub weight: u32,
+    /// Replaces the mode's reserve for this target.
+    pub reserve: Option<f64>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Classification {
     Healthy,
     Tight,
     Unknown,
+    /// The included allowance is gone, and the target may spend money.
+    Paid,
     Exhausted,
     Excluded,
 }
@@ -32,17 +42,39 @@ pub struct Assessment {
     pub class: Classification,
     pub reason: &'static str,
     pub limiting_buckets: Vec<String>,
+    /// The earliest known reset among the limits that exhaust the target.
+    pub reset_at: Option<SystemTime>,
+}
+impl Assessment {
+    fn exhaust(&mut self, reset_at: Option<SystemTime>) {
+        self.class = Classification::Exhausted;
+        self.reason = "exhausted";
+        self.reset_at = self.reset_at.into_iter().chain(reset_at).min();
+    }
 }
 #[derive(Clone, Debug)]
 pub struct RouteDecision {
     pub selected: Option<usize>,
     pub assessments: Vec<Assessment>,
+    /// In `spread` mode, the targets that take turns, as (index, weight).
+    pub pool: Vec<(usize, u32)>,
 }
-fn applicable(scope: &Scope, model: &str) -> bool {
+pub(crate) fn applicable(scope: &Scope, model: &str) -> bool {
     match scope {
         Scope::Account => true,
         Scope::Models(models) => models.iter().any(|m| m == model),
+        Scope::Family(family) => crate::provider_setup::in_family(model, family),
         Scope::Api => false,
+    }
+}
+/// The share of a window that one new session is expected to use.
+pub(crate) fn allowance(policy: &PolicyValues, window: Window) -> Option<f64> {
+    match window {
+        Window::FiveHour => Some(policy.five_hour),
+        Window::Weekly => Some(policy.weekly),
+        Window::Monthly => Some(policy.monthly),
+        Window::Budget => Some(policy.budget),
+        Window::Unknown => policy.other,
     }
 }
 fn assess(
@@ -56,6 +88,7 @@ fn assess(
         class: Classification::Healthy,
         reason: "preferred",
         limiting_buckets: vec![],
+        reset_at: None,
     };
     if c.billing == BillingEligibility::Excluded {
         result.class = Classification::Excluded;
@@ -77,10 +110,11 @@ fn assess(
         let blocked = s
             .blocks
             .iter()
-            .any(|b| b.until > now && b.bucket_id.as_ref().is_none_or(|id| id == &bucket.id));
-        if blocked {
-            result.class = Classification::Exhausted;
-            result.reason = "exhausted";
+            .filter(|b| b.until > now && b.bucket_id.as_ref().is_none_or(|id| id == &bucket.id))
+            .map(|b| b.until)
+            .min();
+        if let Some(until) = blocked {
+            result.exhaust(Some(until));
             result.limiting_buckets.push(bucket.id.clone());
             continue;
         }
@@ -101,18 +135,19 @@ fn assess(
             continue;
         };
         if p == 0.0 {
-            result.class = Classification::Exhausted;
-            result.reason = "exhausted";
+            // A spent budget stays spent, whatever the connection may pay for.
+            if c.billing != BillingEligibility::PaidAllowed
+                || matches!(bucket.window, Window::Budget)
+            {
+                result.exhaust(bucket.reset_at);
+            } else if result.class != Classification::Exhausted {
+                result.class = Classification::Paid;
+                result.reason = "included_allowance_used";
+            }
             result.limiting_buckets.push(bucket.id.clone());
             continue;
         }
-        let allowance = match bucket.window {
-            Window::FiveHour => Some(c.policy.five_hour),
-            Window::Weekly => Some(c.policy.weekly),
-            Window::Monthly => Some(c.policy.monthly),
-            Window::Unknown => c.policy.other,
-        };
-        let Some(allowance) = allowance else {
+        let Some(allowance) = allowance(&c.policy, bucket.window) else {
             unknown = true;
             continue;
         };
@@ -124,28 +159,36 @@ fn assess(
             unknown = true;
             continue;
         }
-        let reserve = if mode == RouteMode::Saving {
+        let reserve = c.reserve.unwrap_or(if mode == RouteMode::Saving {
             c.policy.saving_reserve
         } else {
             c.policy.intelligent_reserve
-        };
-        if p - reserved - allowance < reserve && result.class != Classification::Exhausted {
+        });
+        if p - reserved - allowance < reserve
+            && matches!(
+                result.class,
+                Classification::Healthy | Classification::Tight
+            )
+        {
             result.class = Classification::Tight;
             result.reason = match bucket.window {
                 Window::FiveHour => "short_window_reserve",
                 Window::Weekly => "weekly_reserve",
                 Window::Monthly => "monthly_reserve",
+                Window::Budget => "budget_reserve",
                 Window::Unknown => "window_reserve",
             };
             result.limiting_buckets.push(bucket.id.clone());
         }
     }
-    if s.blocks
+    if let Some(until) = s
+        .blocks
         .iter()
-        .any(|b| b.until > now && b.bucket_id.is_none())
+        .filter(|b| b.until > now && b.bucket_id.is_none())
+        .map(|b| b.until)
+        .min()
     {
-        result.class = Classification::Exhausted;
-        result.reason = "exhausted";
+        result.exhaust(Some(until));
     }
     if !seen && s.freshness != Freshness::Inapplicable {
         unknown = true;
@@ -176,35 +219,74 @@ pub fn select_route(
             )
         })
         .collect();
-    let order: &[Classification] = match mode {
-        RouteMode::Saving => &[Classification::Healthy],
-        RouteMode::Intelligent => &[
-            Classification::Healthy,
-            Classification::Tight,
-            Classification::Unknown,
-        ],
-        RouteMode::Default | RouteMode::Pinned => &[
-            Classification::Healthy,
-            Classification::Tight,
-            Classification::Unknown,
-        ],
-    };
-    let selected = if matches!(mode, RouteMode::Default | RouteMode::Pinned) {
-        assessments.iter().position(|a| {
-            !matches!(
-                a.class,
-                Classification::Exhausted | Classification::Excluded
-            )
-        })
-    } else {
-        order
+    use Classification::{Excluded, Exhausted, Healthy, Paid, Tight, Unknown};
+    let first =
+        |classes: &[Classification]| assessments.iter().position(|a| classes.contains(&a.class));
+    let mut pool = Vec::new();
+    let selected = match mode {
+        RouteMode::Default | RouteMode::Pinned => assessments
             .iter()
-            .find_map(|class| assessments.iter().position(|a| a.class == *class))
+            .position(|a| !matches!(a.class, Exhausted | Excluded)),
+        RouteMode::Intelligent => [Healthy, Tight, Unknown, Paid]
+            .into_iter()
+            .find_map(|class| first(&[class])),
+        RouteMode::Saving => first(&[Healthy]).or_else(|| first(&[Paid])),
+        RouteMode::Spread => {
+            let groups: [&[Classification]; 3] = [&[Healthy, Unknown], &[Tight], &[Paid]];
+            if let Some(group) = groups.into_iter().find(|group| first(group).is_some()) {
+                pool = assessments
+                    .iter()
+                    .zip(candidates)
+                    .enumerate()
+                    .filter(|(_, (a, _))| group.contains(&a.class))
+                    .map(|(i, (_, c))| (i, c.weight))
+                    .collect();
+            }
+            pool.first().map(|&(i, _)| i)
+        }
     };
     RouteDecision {
         selected,
         assessments,
+        pool,
     }
+}
+/// Smooth weighted round robin, counted per route in memory.
+#[derive(Clone, Default)]
+pub struct Spread(Arc<Mutex<HashMap<String, HashMap<usize, i64>>>>);
+impl Spread {
+    /// Take the next turn among `pool`, a list of (target, weight).
+    pub fn pick(&self, route: &str, pool: &[(usize, u32)]) -> Option<usize> {
+        let mut routes = self.0.lock().unwrap();
+        turn(routes.entry(route.to_owned()).or_default(), pool)
+    }
+    /// The target `pick` would return, without taking the turn.
+    pub fn peek(&self, route: &str, pool: &[(usize, u32)]) -> Option<usize> {
+        let mut counters = self
+            .0
+            .lock()
+            .unwrap()
+            .get(route)
+            .cloned()
+            .unwrap_or_default();
+        turn(&mut counters, pool)
+    }
+}
+fn turn(counters: &mut HashMap<usize, i64>, pool: &[(usize, u32)]) -> Option<usize> {
+    let mut best: Option<(usize, i64)> = None;
+    let mut total = 0;
+    for &(target, weight) in pool {
+        let counter = counters.entry(target).or_default();
+        *counter += i64::from(weight);
+        total += i64::from(weight);
+        // The first wins ties.
+        if best.is_none_or(|(_, top)| *counter > top) {
+            best = Some((target, *counter));
+        }
+    }
+    let (target, _) = best?;
+    *counters.entry(target).or_default() -= total;
+    Some(target)
 }
 #[cfg(test)]
 mod tests {
@@ -225,7 +307,12 @@ mod tests {
             model: "fable".into(),
             billing: BillingEligibility::Included,
             policy: PolicyValues::default(),
+            weight: 1,
+            reserve: None,
         }
+    }
+    fn decide(mode: RouteMode, c: &[Candidate], s: &[QuotaSnapshot]) -> RouteDecision {
+        select_route(mode, c, s, &Counts::new(), UNIX_EPOCH)
     }
     fn snapshot(name: &str, percent: f64) -> QuotaSnapshot {
         QuotaSnapshot {
@@ -335,5 +422,166 @@ mod tests {
             UNIX_EPOCH,
         );
         assert_eq!(d.assessments[0].class, Classification::Unknown);
+    }
+    #[test]
+    fn spread_follows_weights() {
+        let spread = Spread::default();
+        let pool = [(0, 3), (1, 1)];
+        let picks: Vec<_> = (0..8).map(|_| spread.pick("r", &pool).unwrap()).collect();
+        assert_eq!(picks.iter().filter(|&&i| i == 0).count(), 6);
+        assert_eq!(picks.iter().filter(|&&i| i == 1).count(), 2);
+        assert!(!picks.windows(4).any(|w| w == [0, 0, 0, 0]), "{picks:?}");
+        // Ties go to the first, each route counts alone, and nothing is picked from nothing.
+        assert_eq!(spread.pick("other", &[(4, 1), (2, 1)]), Some(4));
+        assert_eq!(spread.pick("r", &[]), None);
+    }
+    #[test]
+    fn peek_does_not_advance() {
+        let spread = Spread::default();
+        let pool = [(0, 1), (1, 1)];
+        spread.pick("r", &pool);
+        let peeked = spread.peek("r", &pool);
+        assert_eq!(peeked, Some(1));
+        assert_eq!(spread.peek("r", &pool), peeked);
+        assert_eq!(spread.pick("r", &pool), peeked);
+        assert_eq!(spread.peek("r", &pool), Some(0));
+    }
+    #[test]
+    fn spread_pool_order() {
+        let mut c: Vec<_> = ["spent", "paid", "tight", "unknown", "healthy"]
+            .into_iter()
+            .map(candidate)
+            .collect();
+        c[1].billing = BillingEligibility::PaidAllowed;
+        c[4].weight = 3;
+        let s = [
+            snapshot("spent", 0.0),
+            snapshot("paid", 0.0),
+            snapshot("tight", 7.0),
+            snapshot("healthy", 90.0),
+        ];
+        let d = decide(RouteMode::Spread, &c, &s);
+        assert_eq!(d.pool, vec![(3, 1), (4, 3)]);
+        assert_eq!(d.selected, Some(3));
+        assert_eq!(decide(RouteMode::Spread, &c[..3], &s).pool, vec![(2, 1)]);
+        assert_eq!(decide(RouteMode::Spread, &c[..2], &s).pool, vec![(1, 1)]);
+        let d = decide(RouteMode::Spread, &c[..1], &s);
+        assert_eq!((d.pool, d.selected), (vec![], None));
+    }
+    #[test]
+    fn paid_allowance() {
+        let mut c = candidate("a");
+        let empty = snapshot("a", 0.0);
+        let class = |c: &Candidate, s: &QuotaSnapshot| {
+            decide(
+                RouteMode::Default,
+                std::slice::from_ref(c),
+                std::slice::from_ref(s),
+            )
+            .assessments[0]
+                .class
+        };
+        assert_eq!(class(&c, &empty), Classification::Exhausted);
+        c.billing = BillingEligibility::PaidAllowed;
+        assert_eq!(class(&c, &empty), Classification::Paid);
+
+        let mut budget = empty.clone();
+        budget.buckets[0].window = Window::Budget;
+        assert_eq!(class(&c, &budget), Classification::Exhausted);
+        // A spent budget wins over a spent allowance, in either order.
+        budget.buckets.push(empty.buckets[0].clone());
+        budget.buckets[1].id = "other".into();
+        assert_eq!(class(&c, &budget), Classification::Exhausted);
+        budget.buckets.reverse();
+        assert_eq!(class(&c, &budget), Classification::Exhausted);
+
+        for bucket_id in [None, Some("week".to_owned())] {
+            let mut blocked = empty.clone();
+            blocked.blocks.push(crate::quota::HardBlock {
+                bucket_id,
+                until: UNIX_EPOCH + Duration::from_secs(60),
+                recorded_at: UNIX_EPOCH,
+            });
+            assert_eq!(class(&c, &blocked), Classification::Exhausted);
+        }
+    }
+    #[test]
+    fn default_keeps_paid_in_order() {
+        let mut c = vec![candidate("a"), candidate("b")];
+        c[0].billing = BillingEligibility::PaidAllowed;
+        let s = [snapshot("a", 0.0), snapshot("b", 90.0)];
+        assert_eq!(decide(RouteMode::Default, &c, &s).selected, Some(0));
+        for mode in [RouteMode::Intelligent, RouteMode::Saving, RouteMode::Spread] {
+            assert_eq!(decide(mode, &c, &s).selected, Some(1), "{mode:?}");
+            assert_eq!(decide(mode, &c[..1], &s).selected, Some(0), "{mode:?}");
+        }
+    }
+    #[test]
+    fn exhaustion_reports_the_earliest_known_reset() {
+        let mut s = snapshot("a", 0.0);
+        let mut later = s.buckets[0].clone();
+        later.id = "later".into();
+        later.reset_at = Some(UNIX_EPOCH + Duration::from_secs(2000));
+        s.buckets.insert(0, later);
+        let c = [candidate("a")];
+        let d = decide(RouteMode::Default, &c, std::slice::from_ref(&s));
+        assert_eq!(
+            d.assessments[0].reset_at,
+            Some(UNIX_EPOCH + Duration::from_secs(1000))
+        );
+        s.buckets.iter_mut().for_each(|b| b.reset_at = None);
+        let d = decide(RouteMode::Default, &c, &[s]);
+        assert_eq!(d.assessments[0].class, Classification::Exhausted);
+        assert_eq!(d.assessments[0].reset_at, None);
+    }
+    #[test]
+    fn target_reserve_overrides_mode() {
+        let mut c = candidate("a");
+        let s = [snapshot("a", 20.0)];
+        let class = |c: &Candidate| {
+            decide(RouteMode::Intelligent, std::slice::from_ref(c), &s).assessments[0].class
+        };
+        assert_eq!(class(&c), Classification::Healthy);
+        c.reserve = Some(20.0);
+        assert_eq!(class(&c), Classification::Tight);
+    }
+    #[test]
+    fn budget_windows_use_the_budget_allowance() {
+        let mut s = snapshot("a", 5.5);
+        s.buckets[0].window = Window::Budget;
+        let mut c = candidate("a");
+        let class = |c: &Candidate| {
+            decide(
+                RouteMode::Intelligent,
+                std::slice::from_ref(c),
+                std::slice::from_ref(&s),
+            )
+            .assessments[0]
+                .class
+        };
+        assert_eq!(c.policy.budget, 1.0);
+        assert_eq!(class(&c), Classification::Tight);
+        c.policy.budget = 0.5;
+        assert_eq!(class(&c), Classification::Healthy);
+    }
+    #[test]
+    fn family_scope() {
+        let mut s = snapshot("a", 0.0);
+        s.buckets[0].scope = Scope::Family("opus".into());
+        for (model, limited) in [
+            ("opus", true),
+            ("claude-opus-4-9", true),
+            ("claude-opuslike-9", false),
+            ("unrelated-opus", false),
+        ] {
+            let mut c = candidate("a");
+            c.model = model.into();
+            let d = decide(RouteMode::Default, &[c], std::slice::from_ref(&s));
+            assert_eq!(
+                d.assessments[0].class == Classification::Exhausted,
+                limited,
+                "{model}"
+            );
+        }
     }
 }
