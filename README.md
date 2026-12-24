@@ -145,7 +145,7 @@ A mode decides which target a new session gets.
 | `default` | The first target that is not used up, in your order |
 | `intelligent` | The first target with enough usage left, then one that is nearly used up, then one with unknown usage |
 | `spread` | Turns by `weight` between targets with enough or unknown usage. Those nearly used up come only when no other is left |
-| `saving` | The first target with enough usage left from the route's `saving` list, or from `targets` without one. If there is none, the request is refused |
+| `saving` | The first target with enough usage left from the route's `saving` list, or from `targets` without one. If there is none, a new session is refused |
 | `pinned` | The only target of the route, without fallback |
 
 ```sh
@@ -155,13 +155,15 @@ rproxy route set smart --mode inherit
 rproxy route explain genius --mode intelligent
 ```
 
-`rproxy mode` sets the mode of every route that has none of its own, and `inherit` removes a route's own mode. `route explain` asks the running server what a new session would get and why, without sending anything to a model.
+`rproxy mode` sets the mode of every route that has none of its own, and `inherit` removes a route's own mode. After an upgrade from 0.3.0 every tier has its own `default`, so `rproxy mode intelligent` changes the tiers only if you answer yes to its question or add `--all`. `route explain` asks the running server what a new session would get and why, without sending anything to a model.
 
 A target is nearly used up when a new session would cut into its reserve. rproxy expects a session to use 10% of a five-hour window, 5% of a weekly or monthly one and 1% of a budget, and keeps 5% free, or 15% in `saving`. `reserve` on a target replaces that reserve, and `rproxy route set` has flags for the other values.
 
-**Sessions.** OMP and OpenCode with their plugins, Pi and Claude Code tell rproxy which session a request belongs to. Outside `default`, a session keeps its target, even when that is used up, and changes to modes and routes affect new sessions. OMP and OpenCode need a new session if you remove that target from the route, or to switch to another route or API. In `default`, every request starts again from the first target, so a changed route also applies to running sessions. When such a route gets another mode, a running session stays with the target that answered last. Requests without a session, for example from Codex, follow the target order whatever the mode, and never use the `saving` list.
+**Sessions.** OMP and OpenCode with their plugins, Pi and Claude Code tell rproxy which session a request belongs to. Outside `default`, a session keeps its target, even when that is used up, and changes to modes and routes affect new sessions. OMP and OpenCode need a new session if you remove that target from the route, or to switch to another route or API. In `default`, every request starts again from the first target, so a changed route also applies to running sessions. When such a route gets another mode, a running session stays with the target that answered last. A session that was bound under another mode keeps its target when the route goes back to `default`. Requests without a session, for example from Codex, follow the target order whatever the mode, and never use the `saving` list.
 
-**Fallback.** On a 429, 500, 502, 503, 504 or 529, a failed connection or spent OpenRouter credits, rproxy tries the other targets, each at most once. It stops once output has started, and outside `default` only the first request of a session can move. A request also stays where it is if its history cannot move, for example with encrypted reasoning, or with tool calls in Messages history when the next target has another provider. Targets that cannot carry a request, for example because of an image or a stored response, are skipped. If none can, the client gets a 400 that says why.
+**Fallback.** On a 429, 500, 502, 503, 504 or 529, a failed connection or spent OpenRouter credits, rproxy tries the other targets, each at most once. It stops once output has started, and outside `default` a session can move only until a target has answered it. A request also stays where it is if its history cannot move, for example with encrypted reasoning, or with tool calls in Messages history when the next target has another provider. Targets that cannot carry a request, for example because of an image or a stored response, are skipped. If none can, the client gets a 400 that says why.
+
+In `default`, a session whose history cannot move goes on at the target that last answered it if the first target is used up, cannot be used or fails. That target must still be on the route, and paid use needs the same consent as always.
 
 ### Usage and paid use
 
@@ -169,18 +171,20 @@ The server reads usage in the background: Meridian and Ollama Cloud every 60 sec
 
 Use that rproxy knows to cost extra money needs `allow_paid` on both the connection and the route.
 
-- **Claude and ChatGPT** usage comes from Meridian 1.83.0 or newer. If it is unknown, rproxy still uses the target. A ChatGPT seat whose plan is used up can go on with purchased credits, so rproxy refuses it without paid consent, unless its credits policy in Meridian is `never`. With unknown usage it cannot tell.
+- **Claude and ChatGPT** usage comes from Meridian 1.83.0 or newer. A ChatGPT seat whose plan is used up can go on with purchased credits, so rproxy refuses it without paid consent, unless its credits policy in Meridian is `never`. A used-up plan counts as used up until it resets or a newer reading shows usage left, even if later readings fail. After a restart of the server, rproxy does not know about it until the first reading.
+- **Unknown usage** does not stop Claude and ChatGPT targets in `default`, `intelligent` and `spread`. `saving` does not use them until their usage is known.
 - **Several accounts in Meridian.** Add one connection for each, for example `rproxy connection add work meridian --profile work`. Without `profile`, modes other than `default` skip the target (`profile_required`) if several accounts could serve it, and `default` runs with unknown usage. A running session that was not yet tied to an account can move when you set `profile` later.
-- **The built-in ChatGPT login** reports no usage, so it is always unknown.
+- **The built-in ChatGPT login** reports no usage, so it is always unknown, and `saving` never chooses it.
 - **Ollama Cloud and OpenCode Go** also work without `allow_paid` if you confirm with `--included-only-confirmed` on the connection that the account cannot bill beyond its allowance. rproxy then uses them only while a fresh reading shows allowance left.
 - **OpenRouter** costs money on every call, so it always needs `allow_paid` on both. `monthly_budget_usd` stops requests once the key has spent that much in the calendar month (UTC), or while spending cannot be read. It goes by the last reading, so it can overshoot slightly. The limit you set on the key at OpenRouter is the hard cap.
 
-If you allow paid use, a target whose included allowance is used up keeps its place in `default`, comes last in `intelligent` and `spread`, and is not used in `saving`. A request without a session follows the target order, so it may use that target even on a `saving` route. OpenRouter has no included allowance. With budget left it counts as a target with enough usage, so every mode can choose it, `saving` too, even while a subscription still has some left. To use it only as a last resort, put it last on a `default` route.
+If you allow paid use, a target whose included allowance is used up keeps its place in `default`, comes last in `intelligent` and `spread`, and is not chosen for a new session in `saving`. A running session stays on its target in every mode but `default`, so it can start to cost money there if you allowed paid use on both. A request without a session follows the target order, so it may use that target even on a `saving` route. OpenRouter has no included allowance. While its budget lasts it counts as a target with enough usage, so `intelligent` and `spread` treat it like a subscription with plenty left, and `saving` can choose it too. To use it only as a last resort, put it last on a `default` route.
 
 **When rproxy refuses.**
 
 - A 429 that says every target is exhausted comes from rproxy. The targets are used up, or the request would cost money you did not allow. It names the earliest reset if that is known.
-- A 503 means that no target can be used now. This also happens for a short time after a restart or a new connection, while model lists, usage or accounts are being read. A resumed session can get it too, or a 409 in OMP and OpenCode, although other targets are ready. Wait a few seconds and retry. If it stays, `rproxy route explain` shows the reason.
+- A 503 means that no target can be used now. This also happens for a short time after a restart or a new connection, while model lists, usage or accounts are being read. A running session can get it although other targets are ready, because it waits for its own target. Wait a few seconds and retry. If it stays, `rproxy route explain` shows the reason.
+- A 409 means that the session cannot go on, for example because its target was removed or its route changed. If a retry gives it again, start a new session.
 
 ### Check a provider
 
@@ -205,21 +209,21 @@ rproxy settings migrate --dry-run
 rproxy settings migrate
 ```
 
-The preview shows every route before and after, and what clients set to `genius` or `ultra` will get. Nothing changes until you confirm. Your old file is kept beside the new one as `settings.v0.TIME.json`. A running server restarts in the background with the environment of this shell, so set your provider keys there first. Active streams end.
+The preview shows every route before and after, and what clients set to `genius` or `ultra` will get. Nothing changes until you confirm, or add `--yes` in a script. Your old file is kept beside the new one as `settings.v0.TIME.json`. A running server restarts in the background with the environment of this shell, so set your provider keys there first. Active streams end. A server that uses the same file with another `PROXY_ADDR` is not restarted, so stop it before you migrate.
 
 - **Genius now means the former Ultra,** and the former Genius is now Smart. If Ultra had no model, Genius keeps its model and Smart gets a copy. A client set to `ultra` gets Genius for now, so select `genius` instead.
 - **Fallback now tries every target** of a route, not only a second one.
-- **The migration stops with instructions** if you already have an alias or route called `smart`, or a `pinned` route with several targets.
+- **The migration stops with instructions** if you already have an alias or route called `smart`, a `pinned` route with several targets, or a named route with the model `auto` on a `chatgpt` connection. It also stops if a server runs and this shell lacks a provider key that the server needs.
 
 Afterwards, run Connect again for clients with a static configuration, run `rproxy install codex` again if you use it, and restart sessions that ran on `ultra` or `genius`.
 
-To go back, stop the server and restore the backup. rproxy 0.3.0 cannot read version 1 settings. It may also be unable to open the new session store, so move that away if it exists. Changes made since the migration are lost. Replace `TIME` with the number in the name of your backup, and uninstall a Homebrew version after stopping it.
+To go back, stop the server and restore the backup. rproxy 0.3.0 cannot read version 1 settings. It may also be unable to open the new session store, so the commands move that away if it exists. Changes made since the migration are lost. Replace `TIME` with the number in the name of your backup, and uninstall a Homebrew version after stopping it.
 
 ```sh
 rproxy stop
-cd ~/.config/rproxy
+cd "${XDG_CONFIG_HOME:-$HOME/.config}/rproxy"
 cp -p settings.v0.TIME.json settings.json
-mv session-routes.json session-routes.new.json
+if [ -e session-routes.json ]; then mv session-routes.json session-routes.new.json; fi
 cargo install --git https://github.com/LennardZuendorf/proxy --tag v0.3.0 --locked --force rproxy
 rproxy start
 ```
@@ -245,7 +249,7 @@ For upstream Pi, link the local package with `pi install "$PWD/plugins/pi"` and 
 
 ## Codex CLI profile
 
-Codex needs a route whose only target is a ChatGPT model, on Meridian or on the built-in login.
+Codex needs a route without a `saving` list whose only target is a ChatGPT model, on Meridian or on the built-in login.
 
 ```sh
 rproxy install codex --dry-run
