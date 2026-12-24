@@ -799,6 +799,20 @@ impl Snapshot {
         })
     }
 
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The file as read. `None` if there was none.
+    pub fn bytes(&self) -> Option<&[u8]> {
+        self.bytes.as_deref()
+    }
+
+    /// Whether the file still is what was read. `save` checks this again.
+    pub fn unchanged(&self) -> io::Result<bool> {
+        Ok(read_optional(&self.path)?.as_deref() == self.bytes())
+    }
+
     /// Fails for a 0.3.0 file, which only the migration may replace.
     pub fn check_writable(&self) -> io::Result<()> {
         if self.legacy.is_none() {
@@ -815,7 +829,7 @@ impl Snapshot {
         self.settings.validate()?;
         let mut bytes = serde_json::to_vec_pretty(&self.settings)?;
         bytes.push(b'\n');
-        replace_if_unchanged(&self.path, self.bytes.as_deref(), &bytes)
+        replace_if_unchanged(&self.path, self.bytes(), &bytes)
     }
 }
 

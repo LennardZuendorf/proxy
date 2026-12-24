@@ -285,6 +285,12 @@ mod unix {
         }
     }
 
+    /// Whether a server of this profile runs, starts or stops, in the background
+    /// or in a terminal.
+    pub fn running() -> io::Result<bool> {
+        Ok(!try_lock(&lock_file(&Paths::new()?.owner)?)?)
+    }
+
     pub async fn command(action: &str) -> Result<(), Box<dyn std::error::Error>> {
         let action = action.to_owned();
         Ok(tokio::task::spawn_blocking(move || dispatch(&action)).await??)
@@ -292,7 +298,7 @@ mod unix {
 }
 
 #[cfg(unix)]
-pub use unix::{Control, command};
+pub use unix::{Control, command, running};
 
 #[cfg(not(unix))]
 pub struct Control;
@@ -306,6 +312,20 @@ impl Control {
     pub async fn serve(&self) -> std::io::Result<()> {
         std::future::pending().await
     }
+}
+
+/// Without background control, a server that answers cannot be stopped from here.
+#[cfg(not(unix))]
+pub fn running() -> std::io::Result<bool> {
+    let address = crate::address("PROXY_ADDR", "127.0.0.1:8788")
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let wait = std::time::Duration::from_secs(1);
+    if std::net::TcpStream::connect_timeout(&address, wait).is_ok() {
+        return Err(std::io::Error::other(format!(
+            "A server answers on {address}. Stop rproxy, then try again. Nothing was changed."
+        )));
+    }
+    Ok(false)
 }
 
 #[cfg(not(unix))]

@@ -10,12 +10,12 @@ use std::{
 };
 
 use crate::{
-    HttpClient, address, connect, meridian, service,
+    HttpClient, address, connect, meridian, migrate, service,
     settings::{self, Provider, Settings, Snapshot, Target},
 };
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-fn prompt(label: &str) -> io::Result<String> {
+pub(crate) fn prompt(label: &str) -> io::Result<String> {
     print!("{label} ");
     io::stdout().flush()?;
     let mut input = String::new();
@@ -247,9 +247,14 @@ pub async fn test(settings: &Settings, name: &str) -> Result<()> {
 }
 
 pub async fn run() -> Result<()> {
+    let args: Vec<_> = std::env::args().skip(2).collect();
+    if let [action, rest @ ..] = args.as_slice()
+        && action == "migrate"
+    {
+        return migrate::command(rest).await;
+    }
     let path = settings::path()?;
     let initial = Snapshot::read(path.clone())?;
-    let args: Vec<_> = std::env::args().skip(2).collect();
     if !args.is_empty() {
         let mut snapshot = initial;
         return match args.as_slice() {
@@ -267,7 +272,7 @@ pub async fn run() -> Result<()> {
                 println!("Saved {name}.");
                 Ok(())
             }
-            _ => Err("Usage: rproxy settings [list | test ALIAS | set ALIAS PROVIDER/MODEL [FALLBACK_PROVIDER/MODEL]]".into()),
+            _ => Err("Usage: rproxy settings [list | test ALIAS | set ALIAS PROVIDER/MODEL [FALLBACK_PROVIDER/MODEL] | migrate [--dry-run] [--yes]]".into()),
         };
     }
     loop {

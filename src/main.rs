@@ -5,6 +5,7 @@ mod hosted;
 mod install;
 mod menu;
 mod meridian;
+mod migrate;
 mod named_routes;
 mod ollama_cloud;
 mod opencode_go;
@@ -271,6 +272,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
   aliases [--json | --catalog]        List alias mappings or discover client models
   install [CLIENT] [--dry-run]       Install or preview OMP, OpenCode, Pi, or Codex CLI
   provider connect [meridian|chatgpt]  Configure provider routes
+  settings migrate [--dry-run] [--yes]  Convert a 0.3.0 settings file
   models [--json]                     Discover providers and models
 
 Run without arguments to start the router. Use login chatgpt to connect your account.";
