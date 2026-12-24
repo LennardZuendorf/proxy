@@ -10,6 +10,16 @@ use std::{
 /// The bucket of a ChatGPT seat whose plan is used up although no window says so.
 const CREDITS: &str = "credits";
 
+/// When Meridian lets a seat with a used-up plan go on with purchased credits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreditsPolicy {
+    Never,
+    /// Only once no other seat has plan usage left.
+    Reserve,
+    /// At once: the seat keeps its place before seats with plan usage left.
+    Immediately,
+}
+
 #[derive(Clone, Debug)]
 pub struct ProfileUsage {
     /// May hold an e-mail address, so it goes only into the profile header.
@@ -17,8 +27,7 @@ pub struct ProfileUsage {
     pub chatgpt: bool,
     /// Meridian says that the plan of the seat is used up.
     pub plan_spent: bool,
-    /// The seat may go on with purchased credits once its plan is used up.
-    pub uses_credits: bool,
+    pub credits: CreditsPolicy,
     pub observation: Observation,
 }
 
@@ -51,7 +60,7 @@ impl ProfileUsage {
 
     /// Whether a request may cost credits now, because the plan has nothing left.
     pub fn spends(&self, now: SystemTime) -> bool {
-        self.uses_credits && self.used_up(now)
+        self.credits != CreditsPolicy::Never && self.used_up(now)
     }
 
     /// Whether the plan has nothing left, as far as is known.
@@ -115,9 +124,13 @@ pub fn parse(value: &Value, now: SystemTime) -> Result<Vec<ProfileUsage>, &'stat
                 id: id.to_owned(),
                 chatgpt,
                 plan_spent: chatgpt && (says("planSpent") || says("servingOnCredits")),
-                // The other policies, `reserve` and `immediately`, spend.
-                uses_credits: chatgpt
-                    && entry.get("creditsPolicy").and_then(Value::as_str) != Some("never"),
+                credits: match entry.get("creditsPolicy").and_then(Value::as_str) {
+                    _ if !chatgpt => CreditsPolicy::Never,
+                    Some("never") => CreditsPolicy::Never,
+                    Some("reserve") => CreditsPolicy::Reserve,
+                    // A Meridian that does not say may do the same as `immediately`.
+                    _ => CreditsPolicy::Immediately,
+                },
                 observation: observation(entry, now),
             })
         })
@@ -362,7 +375,8 @@ mod tests {
             entry["servingOnCredits"] = true.into();
             let profile = read(entry);
             assert_eq!(profile.chatgpt, gpt);
-            assert_eq!((profile.plan_spent, profile.uses_credits), (gpt, gpt));
+            assert_eq!(profile.plan_spent, gpt);
+            assert_eq!(profile.credits == CreditsPolicy::Never, !gpt);
             assert_eq!(profile.serves("gpt-6"), gpt);
             assert_eq!(profile.serves("claude-opus-5-6"), !gpt);
             assert_eq!(profile.serves("auto"), !gpt);

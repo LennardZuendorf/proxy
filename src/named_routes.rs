@@ -315,6 +315,13 @@ fn exhausted(
         .filter(|&at| at > now)
         .min();
     let mut message = "Every target that can take this request is exhausted.".to_owned();
+    // Without a profile, Meridian may pick a seat that spends although another need not.
+    if items.iter().any(|item| {
+        matches!(item.transport, Transport::Native { profile: None, .. })
+            && permitted(proxy, item).is_err()
+    }) {
+        message = "Every target that can take this request is exhausted or would spend purchased credits. Set a `profile` with usage left on the connection, or allow paid use on the connection and the route.".to_owned();
+    }
     if let Some(at) = reset.and_then(|at| at.duration_since(UNIX_EPOCH).ok()) {
         message = format!("{message} The earliest reset is {}.", utc(at.as_secs()));
     }

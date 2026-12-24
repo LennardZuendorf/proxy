@@ -595,6 +595,45 @@ def untied_sessions(binary):
             assert daemon.sent(route, f'held-{route}', 'continue') == (GPT, 'grace')
 
 
+def spent_seat_stays_first(binary):
+    """Meridian keeps a used-up seat first if it may spend at once, whatever other seats have left."""
+    settings = consent('gpt', new={'targets': targets('gpt')},
+                       **{'new-paid': {'allow_paid': True, 'targets': targets('gpt-paid')}})
+    healthy = profile('hopper', kind='chatgpt', creditsPolicy='immediately')
+    answers = usage()
+    del answers[MERIDIAN]
+    with router(binary, settings, answers) as daemon:
+        for route in ('free', 'paid'):
+            daemon.ready(route, ['unknown_quota'])
+            assert daemon.sent(route, f'held-{route}') == (GPT, None)
+        free = (('new', 'fresh'), ('new',), ('free', 'held-free', 'continue'))
+        for fields, spends in (({'creditsPolicy': 'reserve'}, False), ({'creditsPolicy': 'never'}, False),
+                               ({}, True), ({'creditsPolicy': None}, True), ({'creditsPolicy': 'fixture'}, True),
+                               ({'creditsPolicy': 'immediately'}, True)):
+            answers[MERIDIAN] = {'profiles': [profile('grace', 1, 'chatgpt', planSpent=True, **fields), healthy]}
+            daemon.start()
+            daemon.ready('new', ['exhausted' if spends else 'unknown_quota'])
+            for args in free:
+                if not spends:
+                    assert daemon.sent(*args) == (GPT, None), fields
+                    continue
+                status, data, posts = daemon.send(*args)
+                assert (status, posts) == (429, []), (fields, args, status, data, posts)
+                message = data['error']['message']
+                assert '`profile`' in message and 'paid use' in message, message
+                assert 'grace' not in message and 'hopper' not in message, message
+            # Consent on both levels covers it.
+            for args in (('new-paid', 'fresh-paid'), ('paid', 'held-paid', 'continue')):
+                assert daemon.sent(*args) == (GPT, None), fields
+
+        # So does the profile of the other seat, for the running session too.
+        settings['connections']['gpt'] = {**CONNECTIONS['gpt'], 'profile': 'hopper'}
+        daemon.configure(settings)
+        daemon.ready('new', ['preferred'])
+        for args in free:
+            assert daemon.sent(*args) == (GPT, 'hopper')
+
+
 def spent_plan(binary):
     """A spent ChatGPT plan goes on with credits, unless the seat's policy forbids it."""
     settings = consent('gpt', first={'targets': targets('gpt', 'claude')},
@@ -710,7 +749,7 @@ def verify(binary):
 if __name__ == '__main__':
     program = os.path.abspath(sys.argv[1])
     scenarios = (nearly_empty, profiles, sessions, old_meridian, malformed, slow_reads, budgets, credits,
-                 spent_allowance, slow_first_target, untied_sessions, spent_plan, unread_claude,
+                 spent_allowance, slow_first_target, untied_sessions, spent_seat_stays_first, spent_plan, unread_claude,
                  passed_reset, reads_only_what_routes_use, verify)
     chosen = sys.argv[2:]
     with ThreadPoolExecutor(1) as pool:

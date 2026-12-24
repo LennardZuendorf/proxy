@@ -1,7 +1,7 @@
 use crate::{
     Proxy,
     hosted::{HostedConnection, HostedError, HostedProvider, ModelCapabilities, Protocol},
-    meridian_usage::ProfileUsage,
+    meridian_usage::{CreditsPolicy, ProfileUsage},
     openrouter::NO_BUDGET,
     quota::{Freshness, Observation, QuotaAccountKey, QuotaCache, QuotaSnapshot, ReadError},
     settings::{Connection, ConnectionProvider, Settings},
@@ -265,9 +265,9 @@ pub enum NativeUsage {
     },
     /// Why nothing is known, for the user.
     Unknown(&'static str),
-    /// Several profiles could serve the model, and the connection names none. Meridian
-    /// prefers one with plan usage left, so a request `spends` if none has any and at
-    /// least one uses credits.
+    /// Several profiles could serve the model, and the connection names none. A request
+    /// `spends` if a used-up one goes on with credits at once, or if none has plan usage
+    /// left and at least one uses credits.
     ProfileRequired { spends: bool },
 }
 
@@ -303,9 +303,11 @@ impl MeridianUsage {
             [] => return NativeUsage::Unknown("Meridian reports no usage for this profile."),
             [profile] => profile,
             several => {
+                let last = several.iter().all(|p| p.used_up(now));
                 return NativeUsage::ProfileRequired {
-                    spends: several.iter().all(|p| p.used_up(now))
-                        && several.iter().any(|p| p.spends(now)),
+                    spends: several.iter().any(|p| {
+                        p.spends(now) && (last || p.credits == CreditsPolicy::Immediately)
+                    }),
                 };
             }
         };
