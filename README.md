@@ -150,19 +150,7 @@ OMP 19.6.1 and OpenCode 2.5.1 use smart routing automatically for primary reques
 
 A hosted target becomes eligible after its first successful background catalog refresh. After startup, restart, or adding a connection, a named route with no eligible target can return HTTP 503. A resumed bound session can receive HTTP 409 during that window.
 
-The following tests use loopback fixtures.
-
-```sh
-python3 tests/quota_identity.py target/debug/rproxy --fixture
-python3 tests/quota_routing.py target/debug/rproxy
-python3 tests/smart_quota_routing.py target/debug/rproxy
-python3 tests/corrupt_session_store.py target/debug/rproxy
-python3 tests/native_quota_routing.py target/debug/rproxy
-python3 tests/smoke_claude_code.py target/debug/rproxy
-python3 tests/smoke_omp_opencode.py target/debug/rproxy
-```
-
-The native routing fixtures verify a pinned Claude profile and direct ChatGPT workspace using fixture-only flags. Live native forecasts remain gated. The two smoke tests run installed clients on macOS with temporary configuration and a sandbox closed to external connections. They cover Messages requests and client-owned Read tool loops.
+The native routing fixtures verify a pinned Claude profile and direct ChatGPT workspace using fixture-only flags. Live native forecasts remain gated. [Verification](docs/verification.md) covers every test.
 
 ## Native local plugin installation
 
@@ -212,31 +200,16 @@ Update its `baseUrl` if the listener changes. Copy [icon-512.png](assets/brand/i
 
 On macOS and Linux, `rproxy start` launches a background process. Use `rproxy status`, `rproxy stop`, and `rproxy restart` from any terminal. Running `rproxy` without arguments serves in the foreground. An externally started Meridian remains running when rproxy stops.
 
-**When GitHub Actions is unavailable.** `task verify -- --pr <n>` ([docs/verification.md](docs/verification.md)) runs the gate on the machine that invokes it and publishes `vm/lint`, `vm/tests`, `vm/gateway` and `vm/secret-scan` as commit statuses on a pull request's head SHA. A check that did not run (for example the client-gateway arm without its pinned harnesses) posts `pending`, never `success`.
-
-The integration suites use isolated processes and loopback fixtures.
+The checks, as CI runs them ([docs/verification.md](docs/verification.md)):
 
 ```sh
-cargo test --locked
-cargo build --locked
-python3 tests/meridian_loopback.py target/debug/rproxy
-python3 tests/meridian_lifecycle.py target/debug/rproxy
-python3 tests/rig_chatgpt.py target/debug/rproxy
-python3 tests/settings_routing.py target/debug/rproxy
-python3 tests/background_control.py target/debug/rproxy
-python3 tests/aliases_cli.py target/debug/rproxy
-python3 tests/provider_setup.py target/debug/rproxy --network
-```
-
-The host smoke tests use temporary homes and loopback fixtures. Named route discovery and tool round trips were verified with OMP 19.6.1, OpenCode 2.5.1, and Pi 1.10.0. The Codex wire fixture uses macOS sandboxing.
-
-```sh
-python3 tests/client_plugins.py target/debug/rproxy --installation native
-python3 tests/client_plugins.py target/debug/rproxy --installation rproxy
-python3 tests/plugin_gateway.py target/debug/rproxy
-python3 tests/plugin_session_lifecycle.py target/debug/rproxy
-python3 tests/pi_plugin.py target/debug/rproxy --pi "$(command -v pi)"
-python3 tests/codex_profile.py target/debug/rproxy --codex "$(command -v codex)"
+task check            # what a pull request runs for your changes
+task check -- --all   # everything
+task lint             # format, clippy, UI types and bundle, shell and workflow syntax, secret scan
+task test             # unit and integration tests, menu bar crate
+task e2e              # the pinned OMP, OpenCode, Pi and Claude Code against the built binary
+task spec             # docs/spec
+task audit            # known-vulnerable dependencies (weekly in CI)
 ```
 
 ## Release for Homebrew
@@ -245,7 +218,7 @@ The full procedure, the workflow's guarantees and its failure modes are in
 [`docs/spec/areas/release.md`](docs/spec/areas/release.md). In short:
 
 1. open a PR that changes **only** `Cargo.toml` and `Cargo.lock`;
-2. merge it when both CI legs pass;
+2. merge it when the `ci` check passes;
 3. tag the merged commit `v<version>` and push the tag.
 
 The Release workflow builds the four archives, publishes them with

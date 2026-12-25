@@ -18,8 +18,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  resolve:
+  plan:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
       sha: ${{ steps.candidate.outputs.sha }}
       version: ${{ steps.candidate.outputs.version }}
@@ -50,7 +51,9 @@ jobs:
           printf 'sha=%s\nversion=%s\ntag=%s\n' "$sha" "$version" "$tag" >> "$GITHUB_OUTPUT"
 
   build:
-    needs: resolve
+    name: build (${{ matrix.target }})
+    needs: plan
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -66,29 +69,27 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       TARGET: ${{ matrix.target }}
-      VERSION: ${{ needs.resolve.outputs.version }}
+      VERSION: ${{ needs.plan.outputs.version }}
       MACOSX_DEPLOYMENT_TARGET: '15.0'
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.resolve.outputs.sha }}
+          ref: ${{ needs.plan.outputs.sha }}
           persist-credentials: false
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
       - name: Test release packaging
         run: |
-          python3 tests/release_packaging.py
-          python3 tests/release_publish.py
-          python3 -m unittest scripts/test_update_homebrew.py
+          python3 -m unittest discover -s scripts -p 'test_*.py'
       - name: Build and test
         run: |
           set -euo pipefail
           cargo test --release --locked --target "$TARGET"
           cargo build --release --locked --target "$TARGET"
           binary="target/$TARGET/release/rproxy"
-          for test in meridian_loopback meridian_lifecycle rig_chatgpt settings_routing background_control; do
-            python3 "tests/$test.py" "$binary"
+          for test in meridian_loopback meridian_lifecycle chatgpt_responses settings_routing background_control; do
+            python3 "tests/integration/$test.py" "$binary"
           done
       - name: Check Linux compatibility floor
         if: runner.os == 'Linux'
@@ -112,12 +113,13 @@ jobs:
           if-no-files-found: error
 
   assemble:
-    needs: [resolve, build]
+    needs: [plan, build]
+    timeout-minutes: 10
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.resolve.outputs.sha }}
+          ref: ${{ needs.plan.outputs.sha }}
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
@@ -126,7 +128,7 @@ jobs:
           merge-multiple: true
       - name: Verify candidate
         env:
-          VERSION: ${{ needs.resolve.outputs.version }}
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
           python3 scripts/package-release.py checksums "$VERSION" dist
           python3 scripts/package-release.py verify "$VERSION" dist
@@ -138,19 +140,20 @@ jobs:
 
   publish:
     if: github.event_name == 'push' && github.repository == 'LennardZuendorf/proxy'
-    needs: [resolve, assemble]
+    needs: [plan, assemble]
+    timeout-minutes: 15
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.resolve.outputs.sha }}
+          ref: ${{ needs.plan.outputs.sha }}
           fetch-depth: 0
       - name: Recheck source tag
         env:
-          TAG: ${{ needs.resolve.outputs.tag }}
-          SHA: ${{ needs.resolve.outputs.sha }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          SHA: ${{ needs.plan.outputs.sha }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -167,22 +170,21 @@ jobs:
       - name: Publish and verify public downloads
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.resolve.outputs.version }}
-          TAG: ${{ needs.resolve.outputs.tag }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          TAG: ${{ needs.plan.outputs.tag }}
         run: python3 scripts/publish-release.py "$TAG" "$VERSION" dist
 
-  brew-linux-arm:
-    name: Homebrew smoke test (Linux arm64)
-    needs: [resolve, publish]
+  smoke:
+    needs: [plan, publish]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
     env:
-      VERSION: ${{ needs.resolve.outputs.version }}
+      VERSION: ${{ needs.plan.outputs.version }}
       HOMEBREW_NO_AUTO_UPDATE: "1"
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.resolve.outputs.sha }}
+          ref: ${{ needs.plan.outputs.sha }}
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
@@ -205,35 +207,24 @@ jobs:
           marker="$XDG_CONFIG_HOME/rproxy/settings.json"
           printf '{}\n' > "$marker"
 
+          packaging/homebrew/render dist "$RUNNER_TEMP/rendered"
           brew tap --custom-remote LennardZuendorf/tap "$PWD/tap"
           if grep -qx trust <<< "$(brew commands --quiet)"; then
             brew trust --tap LennardZuendorf/tap
           fi
-          if [[ -f tap/Formula/rproxy.rb ]]; then
-            result=$(python3 scripts/update-homebrew.py update "$VERSION" dist/SHA256SUMS tap)
-            if [[ "$result" == older ]]; then
-              exit 0
-            fi
-            brew install "$token"
-            if [[ "$result" == changed ]]; then
-              cp tap/Formula/rproxy.rb "$(brew --repository LennardZuendorf/tap)/Formula/rproxy.rb"
-              brew upgrade "$token"
-            fi
-          else
-            python3 scripts/update-homebrew.py bootstrap "$VERSION" dist/SHA256SUMS tap
-            cp tap/Formula/rproxy.rb "$(brew --repository LennardZuendorf/tap)/Formula/rproxy.rb"
-            brew install "$token"
-          fi
+          formulae="$(brew --repository LennardZuendorf/tap)/Formula"
+          mkdir -p "$formulae"
+          cp "$RUNNER_TEMP/rendered/Formula/rproxy.rb" "$formulae/rproxy.rb"
+          brew install "$token"
           brew test "$token"
           test "$("$(brew --prefix "$token")/bin/rproxy" --version)" = "rproxy $VERSION"
           test "$(cat "$marker")" = '{}'
           brew uninstall "$token"
           test "$(cat "$marker")" = '{}'
 
-  notify:
-    name: Notify the Homebrew tap
+  notify-tap:
     if: github.event_name == 'push'
-    needs: [publish, brew-linux-arm]
+    needs: [publish, smoke]
     # The tap's shared notify: dispatch only, never wait for the tap (homebrew-tap README,
     # "How releases arrive"). A missing token or a failed dispatch fails this job; re-run it.
     uses: LennardZuendorf/homebrew-tap/.github/workflows/notify.yml@main
