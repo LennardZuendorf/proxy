@@ -1050,6 +1050,15 @@ async fn dispatch(
     // A probe after a 502 can outlast an allowance window. Finish it before
     // checking the cached balance for the actual send.
     if item.provider == ConnectionProvider::Meridian {
+        let tried = |model: &String| {
+            attempts
+                .get(account)
+                .is_some_and(|sent| sent.contains(model))
+        };
+        // A known duplicate needs no probe, even after a 502 invalidated readiness.
+        if tried(&model) {
+            return None;
+        }
         if let Err(status) = proxy.ready_meridian().await {
             return Some((
                 api_error(
@@ -1081,12 +1090,9 @@ async fn dispatch(
                     ));
                 }
             };
-        }
-        if attempts
-            .get(account)
-            .is_some_and(|sent| sent.contains(&model))
-        {
-            return None;
+            if tried(&model) {
+                return None;
+            }
         }
     }
     // A previous attempt can take long enough for the user to revoke consent

@@ -953,12 +953,16 @@ mod tests {
         assert_eq!(freshness(Some(20.0), now), Freshness::Unavailable);
         let unlimited = json!({"data": {"limit": null, "usage_monthly": 5}});
         *context.key.write().unwrap() = Some((now, unlimited));
+        assert_eq!(freshness(Some(20.0), now), Freshness::Unavailable);
+        assert!(cache.invalidate(&context.account, context.generation, now));
         assert_eq!(freshness(Some(20.0), later(120)), Freshness::Fresh);
         assert_eq!(freshness(Some(20.0), later(121)), Freshness::Stale);
         // Each connection applies its own budget to the key they share.
         let left = |budget| context.usage(&cache, budget, now).0.buckets[0].remaining_percent;
         assert_eq!((left(Some(20.0)), left(Some(5.0))), (Some(75.0), Some(0.0)));
         assert_eq!(context.usage(&cache, None, now).1, Some(NO_BUDGET));
+        assert!(cache.retire(&context.account, context.generation, now));
+        assert_eq!(freshness(Some(20.0), now), Freshness::Unavailable);
 
         let body = json!({"profiles": [{"id": "work", "fetchedAt": 1,
             "windows": [{"type": "five_hour", "utilization": 0.5}]}]});
