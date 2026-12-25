@@ -143,7 +143,7 @@ if args.installation == 'rproxy':
         assert result.returncode == 0, (result.stdout, result.stderr)
         assert 'rproxy/genius' in client('opencode', '--standalone', 'models')
         assert 'genius' in client('omp', 'models', 'list')
-        assert 'rproxy: Inspect and configure rproxy aliases and providers.' in client('omp', 'render-system', '-p', '--model', 'rproxy/genius', '--no-project')
+        assert 'rproxy: Inspect and configure rproxy routes and connections.' in client('omp', 'render-system', '-p', '--model', 'rproxy/genius', '--no-project')
     with tempfile.TemporaryDirectory(prefix='rproxy conflict ') as tmp:
         base = Path(tmp)
         env = {'HOME': tmp, 'PATH': HOST_PATH,
@@ -231,7 +231,7 @@ providers:
         terminal('1\nq\n')
         assert not settings.exists()
         terminal('1\nmeridian\ne\ngenius\ns\nmeridian/opus\nk\ns\nf\ny\n')
-        assert json.loads(settings.read_text())['aliases']['genius']['primary'] == {'provider':'meridian','model':'opus'}
+        assert json.loads(settings.read_text())['routes']['genius']['targets'] == [{'connection':'meridian','model':'opus'}]
     print('standalone installer passed')
     raise SystemExit(0)
 for host in ('omp', 'opencode'):
@@ -296,20 +296,21 @@ with tempfile.TemporaryDirectory(prefix='rproxy-native-') as tmp:
     refreshed = omp()
     assert 'stale' not in refreshed and 'untouched' in refreshed and 'genius' in refreshed
     rendered = run('omp', 'render-system', '-p', '--model', 'rproxy/genius', '--no-project')
-    assert 'rproxy: Inspect and configure rproxy aliases and providers.' in rendered
+    assert 'rproxy: Inspect and configure rproxy routes and connections.' in rendered
     settings_path = base / 'config/rproxy/settings.json'
     settings = json.loads(settings_path.read_text())
-    del settings['aliases']['custom']
+    del settings['routes']['custom']
     settings_path.write_text(json.dumps(settings))
     cli('alias', 'set', 'genius', '--fallback', 'chatgpt/model')
     cli('alias', 'set', 'fresh', '--primary', 'meridian/sonnet')
     settings = json.loads(settings_path.read_text())
-    settings['connections'] = {'cloud': {'provider': 'ollama-cloud'}, 'go': {'provider': 'opencode-go'}}
-    settings['routes'] = {
-        'named-messages': {'preferred': [{'connection': 'cloud', 'model': 'fixture'}]},
-        'named-responses': {'preferred': [{'connection': 'cloud', 'model': 'fixture'},
-                                          {'connection': 'go', 'model': 'fixture'}]},
-    }
+    settings['connections'].update({'cloud': {'provider': 'ollama-cloud'}, 'go': {'provider': 'opencode-go'}})
+    settings['routes'].update({
+        'named-messages': {'targets': [{'connection': 'cloud', 'model': 'fixture'},
+                                       {'connection': 'go', 'model': 'fixture'}]},
+        'named-responses': {'targets': [{'connection': 'cloud', 'model': 'fixture'},
+                                        {'connection': 'chatgpt', 'model': 'fixture'}]},
+    })
     settings_path.write_text(json.dumps(settings))
     expected = {'genius', 'fresh', 'named-messages', 'named-responses'}
     assert expected == {row['id'] for row in json.loads(cli('aliases', '--catalog'))['models']}

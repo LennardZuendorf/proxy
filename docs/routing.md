@@ -4,7 +4,7 @@
 
 ## Aliases
 
-Homebrew v0.3.0 and main use aliases for Claude via Meridian and the
+Homebrew v0.3.0 and [earlier main](versions.md#identify-your-build) use aliases for Claude via Meridian and the
 built-in ChatGPT login. The four default names are `ultra`, `genius`,
 `responsive` and `efficient`. You choose the name in your agent. Proxy
 does not inspect the prompt to decide how difficult the task is.
@@ -33,7 +33,7 @@ A **route** has a name and a list of **targets**. Each target pairs a
 connection with a model ID. For example, `office/sonnet` means model
 `sonnet` on the `office` connection.
 
-On Homebrew v0.3.0 and main, [named routes](providers.md#ollama-cloud-and-opencode-go) are a
+On Homebrew v0.3.0 and [earlier main](versions.md#identify-your-build), [named routes](providers.md#ollama-cloud-and-opencode-go) are a
 separate JSON feature with `preferred` targets and modes `default`,
 `intelligent`, `saving` and `pinned`. Those modes do not control aliases.
 Use `rproxy route explain cloud-code --json` with the server running for
@@ -44,7 +44,7 @@ a named route. Live included-only routing is unavailable on either build.
 The rest of this guide uses the **[preview build](versions.md#build-from-source)
 with version 1 settings**. [Migrate an existing file](upgrade.md) before
 editing. See the [two-tier example](versions.md#preview-example) for a Claude and ChatGPT setup.
-A new configuration starts with four empty routes. Custom names
+A fresh version 1 configuration starts with four empty routes. Custom names
 need at least one target.
 
 | Tier | Example use | Meridian suggestion if available |

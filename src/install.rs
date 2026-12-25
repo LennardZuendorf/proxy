@@ -496,7 +496,7 @@ fn omp_config(path: PathBuf) -> Result<Option<Config>> {
             after: root.to_string(),
         }));
     }
-    let file = YamlFile::from_str(text)?;
+    let file = YamlFile::from_str(text).map_err(|_| "Invalid OMP YAML")?;
     if file.documents().count() != 1 {
         return Err("Expected one OMP YAML document".into());
     }

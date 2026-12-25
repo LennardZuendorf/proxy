@@ -1,10 +1,13 @@
 use crate::{
     Proxy,
-    hosted::{HostedConnection, HostedError, HostedProvider, ModelCapabilities},
-    quota::{Freshness, Observation, QuotaAccountKey, QuotaSnapshot, ReadError},
+    hosted::{HostedConnection, HostedError, HostedProvider, ModelCapabilities, Protocol},
+    meridian_usage::{CreditsPolicy, ODD_ID, ProfileUsage},
+    openrouter::NO_BUDGET,
+    quota::{Freshness, Observation, QuotaAccountKey, QuotaCache, QuotaSnapshot, ReadError},
     settings::{Connection, ConnectionProvider, Settings},
 };
 use rig_core::providers::openai::OpenAIConfig;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
@@ -19,6 +22,10 @@ const CATALOG_INTERVAL: Duration = Duration::from_secs(60);
 const CATALOG_LIFETIME: Duration = Duration::from_secs(300);
 const BOUND_CATALOG_LIFETIME: Duration = Duration::from_secs(900);
 const NATIVE_INTERVAL: Duration = Duration::from_secs(30);
+const MERIDIAN_INTERVAL: Duration = Duration::from_secs(60);
+/// The shortest time between two usage reads that `QuotaCache` allows.
+const READ_RETRY: Duration = Duration::from_secs(30);
+const USAGE_LIFETIME: Duration = Duration::from_secs(120);
 
 #[derive(Default)]
 struct Catalog {
@@ -31,12 +38,77 @@ pub struct HostedContext {
     pub account: QuotaAccountKey,
     pub generation: u64,
     catalog: RwLock<Catalog>,
+    /// The last readable report on an OpenRouter key. Connections that share a key
+    /// may have different budgets, so each applies its own.
+    key: RwLock<Option<(SystemTime, Value)>>,
 }
 
 impl HostedContext {
+    /// The cached usage of a connection, and why there is none if the provider said so.
+    pub fn usage(
+        &self,
+        cache: &QuotaCache,
+        monthly_budget: Option<f64>,
+        now: SystemTime,
+    ) -> (QuotaSnapshot, Option<&'static str>) {
+        let Some(mut snapshot) = cache.snapshot(&self.account, self.generation, now) else {
+            // A retired generation cannot reuse its private OpenRouter key reading.
+            return (unavailable(self.account.clone(), self.generation), None);
+        };
+        let mut reason = None;
+        if self.transport.provider() == HostedProvider::Openrouter {
+            snapshot.buckets.clear();
+            snapshot.freshness = Freshness::Unavailable;
+            if let Some((read_at, value)) = &*self.key.read().unwrap() {
+                match self
+                    .transport
+                    .normalize_usage(value, monthly_budget, *read_at)
+                {
+                    Ok(mut seen) => {
+                        seen.age(now);
+                        snapshot.buckets = seen.buckets;
+                        snapshot.freshness = seen.freshness;
+                    }
+                    Err(NO_BUDGET) => reason = Some(NO_BUDGET),
+                    Err(_) => {}
+                }
+            }
+        }
+        (snapshot, reason)
+    }
+
+    async fn read_usage(&self) -> Result<Observation, ReadError> {
+        let failed = |retry_at| ReadError { retry_at };
+        let value = self
+            .transport
+            .read_usage()
+            .await
+            .map_err(|error| match error {
+                HostedError::Throttled { retry_at } | HostedError::Exhausted { retry_at } => {
+                    failed(retry_at)
+                }
+                _ => failed(None),
+            })?;
+        let now = SystemTime::now();
+        let seen = match self.transport.normalize_usage(&value, None, now) {
+            // The report is readable. It only has nothing to measure against.
+            Err(NO_BUDGET) => Observation {
+                buckets: vec![],
+                freshness: Freshness::Unavailable,
+                observed_at: now,
+            },
+            seen => seen.map_err(|_| failed(None))?,
+        };
+        if self.transport.provider() == HostedProvider::Openrouter {
+            *self.key.write().unwrap() = Some((now, value));
+        }
+        Ok(seen)
+    }
+
     pub fn compatible(
         &self,
         model: &str,
+        protocol: Protocol,
         tools: bool,
         effort: Option<&str>,
         bound: bool,
@@ -61,7 +133,22 @@ impl HostedContext {
         let Some(caps) = models.get(model) else {
             return Err("model_not_found");
         };
-        caps.compatible(self.transport.provider(), tools, effort)
+        caps.compatible(self.transport.provider(), protocol, tools, effort)
+    }
+
+    /// Whether the provider and the model take the body, or what is wrong with it.
+    pub fn accepts(
+        &self,
+        model: &str,
+        protocol: Protocol,
+        body: &serde_json::Value,
+    ) -> Result<(), &'static str> {
+        self.transport.accepts(protocol, body)?;
+        let catalog = self.catalog.read().unwrap();
+        let models = catalog.data.as_ref().map(|(_, models)| models);
+        models
+            .and_then(|models| models.get(model))
+            .map_or(Ok(()), |caps| caps.accepts(body))
     }
 }
 
@@ -77,10 +164,13 @@ impl HostedSpec {
         let provider = match connection.provider {
             ConnectionProvider::Ollama => HostedProvider::Ollama,
             ConnectionProvider::OpencodeGo => HostedProvider::Go,
+            ConnectionProvider::Openrouter => HostedProvider::Openrouter,
             _ => return Err("provider_unsupported"),
         };
         let fixture = std::env::var("RPROXY_QUOTA_TEST_BASE_URL").ok();
-        if !paid && !(connection.included_only_confirmed && fixture.is_some()) {
+        // OpenRouter has no included allowance.
+        let included = provider != HostedProvider::Openrouter && connection.included_only_confirmed;
+        if !paid && !included {
             return Err("billing_ineligible");
         }
         let credential = connection
@@ -99,10 +189,7 @@ impl HostedSpec {
         digest.update(endpoint.as_bytes());
         digest.update([0]);
         digest.update(credential.as_bytes());
-        let mut identity = String::from("hosted-v1-");
-        for byte in digest.finalize() {
-            write!(identity, "{byte:02x}").expect("writing to a String cannot fail");
-        }
+        let identity = format!("hosted-v1-{}", hex(&digest.finalize()));
         let account = QuotaAccountKey {
             provider: provider_name,
             account: identity,
@@ -168,10 +255,178 @@ impl NativeSnapshot {
 
 type NativeView = Arc<RwLock<Option<NativeSnapshot>>>;
 
+/// What is known about the usage of a native target.
+pub enum NativeUsage {
+    /// Inference belongs to the same account if it is pinned to this profile.
+    Known {
+        profile: String,
+        no_credits: bool,
+        snapshot: QuotaSnapshot,
+        /// A request may cost purchased credits.
+        spends: bool,
+    },
+    /// Nothing current is known.
+    Unknown {
+        /// Why, for the user.
+        note: &'static str,
+        /// The plan was used up before that, so a request may cost purchased credits.
+        spends: bool,
+    },
+    /// Several profiles could serve the model, and the connection names none. A request
+    /// `spends` if a used-up one goes on with credits at once, or if none has plan usage
+    /// left and at least one uses credits.
+    ProfileRequired { spends: bool },
+}
+
+const LOGIN: &str = "The ChatGPT login does not report usage.";
+const NOT_READ: &str = "Usage has not been read from Meridian yet.";
+const NO_PROFILE: &str = "Meridian reports no usage for this profile.";
+const WRONG_PROFILE: &str = "This profile does not serve the model.";
+pub const SEVERAL_PROFILES: &str =
+    "Meridian has several profiles. Set a profile on the connection.";
+
+/// The last Meridian read, which serves every connection.
+#[derive(Default)]
+struct MeridianUsage {
+    read_at: Option<SystemTime>,
+    profiles: Vec<ProfileUsage>,
+    /// Used-up profiles that the last read did not list.
+    gone: Vec<ProfileUsage>,
+    problem: Option<&'static str>,
+}
+
+impl MeridianUsage {
+    fn current(&self, now: SystemTime) -> bool {
+        self.read_at
+            .is_some_and(|at| now.duration_since(at).unwrap_or_default() <= USAGE_LIFETIME)
+    }
+
+    /// Take a new read. What was used up stays so until the new read says otherwise.
+    fn update(&mut self, mut profiles: Vec<ProfileUsage>, now: SystemTime) {
+        self.forget_reading(now);
+        for profile in &mut profiles {
+            for old in &self.gone {
+                if old.same(profile) {
+                    profile.remember(old, now);
+                }
+            }
+        }
+        (self.gone).retain(|old| !profiles.iter().any(|p| p.same(old)));
+        self.read_at = Some(now);
+        self.profiles = profiles;
+    }
+
+    /// Drop the last read, except for what is used up.
+    fn forget_reading(&mut self, now: SystemTime) {
+        self.gone.append(&mut self.profiles);
+        self.gone.retain(|p| p.used_up(now, None));
+        self.read_at = None;
+        self.problem = None;
+    }
+
+    /// The profiles that could serve the connection's Claude or `chatgpt` models.
+    fn candidates(&self, connection: &Connection, chatgpt: bool) -> Vec<&ProfileUsage> {
+        Self::matching(&self.profiles, connection, chatgpt)
+    }
+
+    fn matching<'a>(
+        profiles: &'a [ProfileUsage],
+        connection: &Connection,
+        chatgpt: bool,
+    ) -> Vec<&'a ProfileUsage> {
+        let Some(name) = &connection.profile else {
+            return profiles.iter().filter(|p| p.chatgpt == chatgpt).collect();
+        };
+        let named = profiles.iter().filter(|p| p.id == *name);
+        // The one of the other kind stays only to say that it does not serve the model.
+        let serving: Vec<_> = named.clone().filter(|p| p.chatgpt == chatgpt).collect();
+        if serving.is_empty() {
+            named.take(1).collect()
+        } else {
+            serving
+        }
+    }
+
+    /// Whether a request may cost credits, by all that is known to be used up. That does
+    /// not need a current read.
+    fn spends(&self, connection: &Connection, model: &str, now: SystemTime) -> bool {
+        let chatgpt = crate::settings::is_gpt(model);
+        let mut seats = self.candidates(connection, chatgpt);
+        // A single usable profile will be pinned. With a pool, omitted seats
+        // can still serve the request, even after a successful partial read.
+        if seats.len() != 1 || seats[0].problem.is_some() || seats[0].chatgpt != chatgpt {
+            seats.extend(Self::matching(&self.gone, connection, chatgpt));
+        }
+        seats.retain(|p| p.chatgpt == chatgpt);
+        // Meridian picks the seat. A used-up one comes last, unless it goes on at once.
+        let last = seats.iter().all(|p| p.used_up(now, Some(model)));
+        (seats.iter())
+            .any(|p| p.spends(now, model) && (last || p.credits == CreditsPolicy::Immediately))
+    }
+
+    fn of(&self, connection: &Connection, model: &str, now: SystemTime) -> NativeUsage {
+        let chatgpt = crate::settings::is_gpt(model);
+        let spends = self.spends(connection, model, now);
+        let unknown = |note| NativeUsage::Unknown { note, spends };
+        if !self.current(now) {
+            return unknown(self.problem.unwrap_or(NOT_READ));
+        }
+        let profile = match self.candidates(connection, chatgpt).as_slice() {
+            [] => return unknown(NO_PROFILE),
+            [profile] => *profile,
+            _ => return NativeUsage::ProfileRequired { spends },
+        };
+        if profile.problem == Some(ODD_ID) {
+            return unknown(ODD_ID);
+        }
+        let Some(seen) = profile.snapshot(model, now) else {
+            return unknown(WRONG_PROFILE);
+        };
+        NativeUsage::Known {
+            profile: profile.id.clone(),
+            no_credits: profile.credits == CreditsPolicy::Never
+                && profile.problem.is_none()
+                && now.duration_since(seen.observed_at).unwrap_or_default() <= USAGE_LIFETIME,
+            snapshot: QuotaSnapshot {
+                account: meridian_account(&profile.id),
+                generation: 0,
+                buckets: seen.buckets,
+                freshness: seen.freshness,
+                blocks: vec![],
+            },
+            spends,
+        }
+    }
+}
+
+/// Why the usage of a connection is not known: a reason name, and a sentence if it needs one.
+pub type Unread = (&'static str, Option<&'static str>);
+
+/// An opaque account for a profile, whose ID may be an e-mail address.
+pub fn meridian_account(profile: &str) -> QuotaAccountKey {
+    let mut digest = Sha256::new();
+    digest.update(b"rproxy-meridian-profile-v1\0");
+    digest.update(profile.as_bytes());
+    QuotaAccountKey {
+        provider: "Meridian".into(),
+        account: format!("meridian-v1-{}", hex(&digest.finalize())),
+        workspace: None,
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut text = String::new();
+    for byte in bytes {
+        write!(text, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    text
+}
+
 #[derive(Clone, Default)]
 pub struct ProviderRuntime {
     hosted: Arc<RwLock<HashMap<QuotaAccountKey, Arc<HostedContext>>>>,
     native: Arc<RwLock<HashMap<NativeKey, NativeView>>>,
+    meridian: Arc<RwLock<MeridianUsage>>,
     paid_go: Arc<Mutex<HashSet<QuotaAccountKey>>>,
 }
 
@@ -197,10 +452,75 @@ impl ProviderRuntime {
             .ok_or("catalog_pending")
     }
 
-    pub fn native(&self, connection: &Connection) -> Option<NativeSnapshot> {
+    /// The verified account of a native fixture. `None` outside fixtures.
+    pub fn native_fixture(
+        &self,
+        connection: &Connection,
+    ) -> Option<Result<NativeSnapshot, &'static str>> {
         let key = NativeKey::for_connection(connection)?;
-        let view = self.native.read().unwrap().get(&key).cloned()?;
-        view.read().unwrap().clone()
+        let view = self.native.read().unwrap().get(&key).cloned();
+        let snapshot = view.and_then(|view| view.read().unwrap().clone());
+        Some(snapshot.ok_or("account_unverified"))
+    }
+
+    /// The cached usage of the account that serves a model on a native connection.
+    pub fn native_usage(
+        &self,
+        connection: &Connection,
+        model: &str,
+        now: SystemTime,
+    ) -> NativeUsage {
+        if connection.provider != ConnectionProvider::Meridian {
+            return NativeUsage::Unknown {
+                note: LOGIN,
+                spends: false,
+            };
+        }
+        (self.meridian.read().unwrap()).of(connection, model, now)
+    }
+
+    /// Every window of the profile that serves a native connection's Claude or `chatgpt`
+    /// models, also when the reading is stale, and why there is no newer one.
+    pub fn native_windows(
+        &self,
+        connection: &Connection,
+        chatgpt: bool,
+        now: SystemTime,
+    ) -> Result<(Observation, Option<&'static str>), Unread> {
+        let unknown = |usage| Err(("unknown_quota", Some(usage)));
+        if connection.provider != ConnectionProvider::Meridian {
+            return unknown(LOGIN);
+        }
+        let usage = self.meridian.read().unwrap();
+        if usage.read_at.is_none() {
+            return unknown(usage.problem.unwrap_or(NOT_READ));
+        }
+        match usage.candidates(connection, chatgpt).as_slice() {
+            [] => unknown(NO_PROFILE),
+            [profile] if profile.chatgpt != chatgpt => unknown(WRONG_PROFILE),
+            [profile] if profile.problem == Some(ODD_ID) => unknown(ODD_ID),
+            [profile] => {
+                let problem = usage.problem.or(profile.problem);
+                Ok((profile.windows(now, |_| true), problem))
+            }
+            _ => Err(("profile_required", Some(SEVERAL_PROFILES))),
+        }
+    }
+
+    /// The profile behind an account that `meridian_account` made, which serves `model`.
+    pub fn meridian_profile(&self, account: &str, model: &str) -> Result<String, &'static str> {
+        let usage = self.meridian.read().unwrap();
+        let known = (usage.profiles.iter())
+            .filter(|p| p.problem != Some(ODD_ID))
+            .find(|p| meridian_account(&p.id).account == account);
+        // Meridian leaves Claude out while its default profile has no reading.
+        let unread = crate::settings::is_gpt(model) || usage.profiles.iter().all(|p| p.chatgpt);
+        match known {
+            Some(profile) => Ok(profile.id.clone()),
+            None if usage.current(SystemTime::now()) && !unread => Err("profile_missing"),
+            None if usage.problem.is_some() || usage.read_at.is_some() => Err("usage_unreadable"),
+            None => Err("account_unverified"),
+        }
     }
 
     pub fn record_paid_go(&self, account: QuotaAccountKey) {
@@ -213,6 +533,7 @@ impl ProviderRuntime {
         let mut tasks = JoinSet::new();
         let mut hosted_tasks = HashMap::new();
         let mut native_tasks = HashMap::new();
+        let mut meridian_task: Option<tokio::task::AbortHandle> = None;
         let mut generation = 0;
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -222,7 +543,22 @@ impl ProviderRuntime {
             let Ok(settings) = crate::settings::load() else {
                 continue;
             };
-            let (hosted, native) = desired(&settings);
+            let Desired {
+                hosted,
+                native,
+                meridian,
+            } = desired(&settings);
+
+            if !meridian {
+                if let Some(task) = meridian_task.take() {
+                    task.abort();
+                    let mut usage = self.meridian.write().unwrap();
+                    usage.forget_reading(SystemTime::now());
+                }
+            } else if meridian_task.is_none() {
+                let task = refresh_meridian(self.meridian.clone(), proxy.clone());
+                meridian_task = Some(tasks.spawn(task));
+            }
 
             {
                 let mut entries = self.hosted.write().unwrap();
@@ -258,12 +594,12 @@ impl ProviderRuntime {
                         account: account.clone(),
                         generation,
                         catalog: RwLock::new(Catalog::default()),
+                        key: RwLock::default(),
                     });
                     entries.insert(account.clone(), context.clone());
                     let task = tasks.spawn(refresh_hosted(
                         context,
                         proxy.quota.clone(),
-                        spec.fixture.is_some(),
                         catalogs.clone(),
                         quota.clone(),
                     ));
@@ -298,16 +634,26 @@ impl ProviderRuntime {
     }
 }
 
-fn desired(settings: &Settings) -> (HashMap<QuotaAccountKey, HostedSpec>, HashSet<NativeKey>) {
+/// What the routes need read.
+struct Desired {
+    hosted: HashMap<QuotaAccountKey, HostedSpec>,
+    native: HashSet<NativeKey>,
+    meridian: bool,
+}
+
+fn desired(settings: &Settings) -> Desired {
     let mut hosted = HashMap::new();
     let mut native = HashSet::new();
+    let mut meridian = false;
     for route in settings.routes.values() {
-        for target in route.preferred.iter().chain(route.saving.iter().flatten()) {
+        for target in route.all_targets() {
             let Some(connection) = settings.connections.get(&target.connection) else {
                 continue;
             };
             if let Some(key) = NativeKey::for_connection(connection) {
                 native.insert(key);
+            } else if connection.provider == ConnectionProvider::Meridian {
+                meridian = true;
             }
             if let Ok(spec) = HostedSpec::new(connection, connection.allow_paid && route.allow_paid)
             {
@@ -315,13 +661,25 @@ fn desired(settings: &Settings) -> (HashMap<QuotaAccountKey, HostedSpec>, HashSe
             }
         }
     }
-    (hosted, native)
+    Desired {
+        hosted,
+        native,
+        meridian,
+    }
+}
+
+/// How long to wait for the next read after this many failed ones in a row. The first
+/// retry comes after `retry`, soon enough to replace the last good reading in time.
+fn pause(interval: Duration, retry: Duration, failures: u32) -> Duration {
+    match failures {
+        0 => interval,
+        _ => (retry * 2_u32.pow((failures - 1).min(8))).min(Duration::from_secs(120)),
+    }
 }
 
 async fn refresh_hosted(
     context: Arc<HostedContext>,
-    quota: crate::quota::QuotaCache,
-    fixture: bool,
+    quota: QuotaCache,
     catalogs: Arc<Semaphore>,
     quota_reads: Arc<Semaphore>,
 ) {
@@ -345,43 +703,78 @@ async fn refresh_hosted(
             }
         },
         async {
-            if !fixture {
-                return;
-            }
             let interval = if context.transport.provider() == HostedProvider::Ollama {
                 Duration::from_secs(60)
             } else {
                 Duration::from_secs(30)
             };
+            let mut failures = 0;
             loop {
-                let transport = context.transport.clone();
+                let reader = context.clone();
+                let (done, read) = tokio::sync::oneshot::channel();
                 let quota_reads = quota_reads.clone();
                 quota
                     .get_or_refresh(
                         context.account.clone(),
                         context.generation,
                         SystemTime::now(),
-                        interval,
+                        READ_RETRY,
                         SystemTime::now,
                         move || async move {
                             let _permit = quota_reads
                                 .acquire()
                                 .await
                                 .expect("runtime owns quota semaphore");
-                            transport.quota().await.map_err(|error| ReadError {
-                                retry_at: match error {
-                                    HostedError::Throttled { retry_at }
-                                    | HostedError::GoQuota { retry_at } => retry_at,
-                                    _ => None,
-                                },
-                            })
+                            let read = reader.read_usage().await;
+                            if read.is_err()
+                                && reader.transport.provider() == HostedProvider::Openrouter
+                            {
+                                *reader.key.write().unwrap() = None;
+                            }
+                            let _ = done.send(read.is_ok());
+                            read
                         },
                     )
                     .await;
-                tokio::time::sleep(interval).await;
+                match read.await {
+                    Ok(true) => failures = 0,
+                    Ok(false) => failures += 1,
+                    // The provider asked for a longer wait, so nothing was read.
+                    Err(_) => {}
+                }
+                tokio::time::sleep(pause(interval, READ_RETRY, failures)).await;
             }
         }
     );
+}
+
+async fn refresh_meridian(usage: Arc<RwLock<MeridianUsage>>, proxy: Proxy) {
+    let mut failures = 0;
+    loop {
+        let read =
+            crate::meridian::usage(&proxy.client, proxy.meridian, proxy.api_key.as_ref()).await;
+        let delay = match read {
+            Ok(profiles) => {
+                failures = 0;
+                usage.write().unwrap().update(profiles, SystemTime::now());
+                MERIDIAN_INTERVAL
+            }
+            // A failed refresh cannot keep authorizing a formerly healthy seat.
+            Err(problem) => {
+                failures += 1;
+                let mut usage = usage.write().unwrap();
+                let old = usage.problem;
+                usage.forget_reading(SystemTime::now());
+                usage.problem = Some(problem);
+                if old != Some(problem) {
+                    eprintln!("{problem}");
+                }
+                // Meridian may only be starting, so the first retries come soon.
+                pause(MERIDIAN_INTERVAL, Duration::from_secs(8), failures)
+            }
+        };
+        tokio::time::sleep(delay).await;
+    }
 }
 
 async fn refresh_native(
@@ -485,8 +878,11 @@ mod tests {
             },
             generation: 1,
             catalog: RwLock::new(Catalog::default()),
+            key: RwLock::default(),
         };
-        let admits = |model, bound, age| context.compatible(model, false, None, bound, now + age);
+        let admits = |model, bound, age| {
+            context.compatible(model, Protocol::Responses, false, None, bound, now + age)
+        };
         assert_eq!(
             admits("exact-model", false, Duration::ZERO),
             Err("catalog_pending")
@@ -534,5 +930,172 @@ mod tests {
             admits("exact-model", true, Duration::ZERO),
             Err("model_not_found")
         );
+    }
+
+    #[test]
+    fn usage_ages_until_a_readable_report_replaces_it() {
+        let now = SystemTime::now();
+        let later = |seconds| now + Duration::from_secs(seconds);
+        let context = HostedContext {
+            transport: HostedConnection::new(
+                HostedProvider::Openrouter,
+                "fixture-api",
+                Some("http://127.0.0.1:8000"),
+            )
+            .unwrap(),
+            account: meridian_account("any"),
+            generation: 1,
+            catalog: RwLock::default(),
+            key: RwLock::default(),
+        };
+        let cache = QuotaCache::default();
+        let freshness = |budget, at| context.usage(&cache, budget, at).0.freshness;
+        assert_eq!(freshness(Some(20.0), now), Freshness::Unavailable);
+        let unlimited = json!({"data": {"limit": null, "usage_monthly": 5}});
+        *context.key.write().unwrap() = Some((now, unlimited));
+        assert_eq!(freshness(Some(20.0), now), Freshness::Unavailable);
+        assert!(cache.invalidate(&context.account, context.generation, now));
+        assert_eq!(freshness(Some(20.0), later(120)), Freshness::Fresh);
+        assert_eq!(freshness(Some(20.0), later(121)), Freshness::Stale);
+        // Each connection applies its own budget to the key they share.
+        let left = |budget| context.usage(&cache, budget, now).0.buckets[0].remaining_percent;
+        assert_eq!((left(Some(20.0)), left(Some(5.0))), (Some(75.0), Some(0.0)));
+        assert_eq!(context.usage(&cache, None, now).1, Some(NO_BUDGET));
+        assert!(cache.retire(&context.account, context.generation, now));
+        assert_eq!(freshness(Some(20.0), now), Freshness::Unavailable);
+
+        let body = json!({"profiles": [{"id": "work", "fetchedAt": 1,
+            "windows": [{"type": "five_hour", "utilization": 0.5}]}]});
+        let mut usage = MeridianUsage {
+            read_at: Some(now),
+            profiles: crate::meridian_usage::parse(&body, now).unwrap(),
+            gone: vec![],
+            problem: Some("unreadable"),
+        };
+        let connection = Connection::new(ConnectionProvider::Meridian);
+        let of = |usage: &MeridianUsage, at| usage.of(&connection, "claude-opus-5-6", at);
+        // A cached read is usable up to the lifetime boundary.
+        assert!(matches!(
+            of(&usage, later(120)),
+            NativeUsage::Known { profile, .. } if profile == "work"
+        ));
+        assert!(matches!(
+            of(&usage, later(121)),
+            NativeUsage::Unknown {
+                note: "unreadable",
+                spends: false
+            }
+        ));
+        usage.profiles.push(usage.profiles[0].clone());
+        assert!(matches!(
+            of(&usage, now),
+            NativeUsage::ProfileRequired { .. }
+        ));
+    }
+
+    #[test]
+    fn a_used_up_seat_stays_so_without_a_current_read() {
+        let start = SystemTime::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let millis = |at: SystemTime| {
+            let since = at.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+            u64::try_from(since.as_millis()).unwrap()
+        };
+        let seat = |id: &str, used: f64, policy: &str, read: u64| {
+            json!({"id": id, "type": "chatgpt", "fetchedAt": millis(at(read)) - 1, "creditsPolicy": policy,
+                "windows": [{"type": "five_hour", "utilization": used, "resetsAt": millis(at(3600))},
+                            {"type": "seven_day", "utilization": 0.1, "resetsAt": null}]})
+        };
+        let update = |usage: &mut MeridianUsage, seats: Vec<Value>, read| {
+            let body = json!({"profiles": seats});
+            let profiles = crate::meridian_usage::parse(&body, at(read)).unwrap();
+            usage.update(profiles, at(read));
+        };
+        let open = Connection::new(ConnectionProvider::Meridian);
+        let mut pinned = open.clone();
+        pinned.profile = Some("work".into());
+        let spends = |usage: &MeridianUsage, connection, seconds| match usage.of(
+            connection,
+            "gpt-6",
+            at(seconds),
+        ) {
+            NativeUsage::Known { spends, .. }
+            | NativeUsage::Unknown { spends, .. }
+            | NativeUsage::ProfileRequired { spends } => spends,
+        };
+
+        let mut usage = MeridianUsage::default();
+        update(&mut usage, vec![seat("work", 1.0, "reserve", 0)], 0);
+        for connection in [&open, &pinned] {
+            for (seconds, expected) in [
+                (0, true),
+                (120, true),
+                (121, true),
+                (3599, true),
+                (3600, false),
+            ] {
+                assert_eq!(spends(&usage, connection, seconds), expected, "{seconds}");
+            }
+            // The usage itself is unknown by then.
+            assert!(matches!(
+                usage.of(connection, "gpt-6", at(121)),
+                NativeUsage::Unknown { note: NOT_READ, .. }
+            ));
+        }
+        // Reads that stop, or leave the profile out, change nothing.
+        usage.forget_reading(at(200));
+        assert!(spends(&usage, &open, 200) && spends(&usage, &pinned, 200));
+        update(&mut usage, vec![seat("home", 0.1, "reserve", 210)], 210);
+        assert!(!spends(&usage, &open, 210) && spends(&usage, &pinned, 210));
+
+        // With several seats the used-up ones count by the same rule, however old.
+        let both = |usage: &mut MeridianUsage, home: f64, policy: &str| {
+            let seats = vec![
+                seat("work", 1.0, policy, 220),
+                seat("home", home, "never", 220),
+            ];
+            update(usage, seats, 220);
+        };
+        for (home, policy, expected) in [
+            (0.1, "reserve", false),
+            (1.0, "reserve", true),
+            (0.1, "immediately", true),
+            (1.0, "never", false),
+        ] {
+            let mut independent = MeridianUsage::default();
+            both(&mut independent, home, policy);
+            for seconds in [220, 341] {
+                assert_eq!(
+                    spends(&independent, &open, seconds),
+                    expected,
+                    "{home} {policy} {seconds}"
+                );
+            }
+        }
+        update(&mut usage, vec![seat("work", 0.1, "reserve", 230)], 230);
+        assert!(!spends(&usage, &open, 230) && !spends(&usage, &pinned, 230));
+        // No profile whose ID cannot be sent is ever pinned.
+        update(&mut usage, vec![seat("a\nb", 0.1, "reserve", 240)], 240);
+        assert!(matches!(
+            usage.of(&open, "gpt-6", at(240)),
+            NativeUsage::Unknown {
+                note: ODD_ID,
+                spends: false
+            }
+        ));
+    }
+
+    #[test]
+    fn failing_reads_back_off() {
+        let delays = |interval: u64, first: u64| {
+            [0, 1, 2, 3, 9, u32::MAX].map(|failures| {
+                let secs = Duration::from_secs;
+                pause(secs(interval), secs(first), failures).as_secs()
+            })
+        };
+        // One failed read is made up for before the last good one is stale.
+        assert_eq!(delays(30, 30), [30, 30, 60, 120, 120, 120]);
+        assert_eq!(delays(60, 30), [60, 30, 60, 120, 120, 120]);
+        assert_eq!(delays(60, 8), [60, 8, 16, 32, 120, 120]);
     }
 }

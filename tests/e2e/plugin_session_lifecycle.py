@@ -424,12 +424,14 @@ def run(binary):
                 upstream_before = len(upstream.calls)
                 wire.lookup_status = 503
                 try:
-                    host_run(*default_args, "--session", default_session, "lookup outage", expected_error="Session route is unavailable")
+                    output = host_run(*default_args, "--session", default_session, "lookup outage")
                 finally:
                     wire.lookup_status = None
+                assert ANSWER in output, output
+                # The daemon observed this session, so its `continue` routes unbound.
                 calls = primary(wire.calls[before:], "default-messages", "opencode")
-                assert states(calls) == [("continue", 409, None)], states(calls)
-                assert len(upstream.calls) == upstream_before
+                assert states(calls) == [("continue", 200, None)], states(calls)
+                assert len(upstream.calls) == upstream_before + 1
 
                 before = len(wire.calls)
                 recovered = host_run(*default_args, "--session", default_session, "lookup recovered")
@@ -443,10 +445,11 @@ def run(binary):
                 settings.write_text(json.dumps(config))
                 before = len(wire.calls)
                 upstream_before = len(upstream.calls)
-                host_run(*default_args, "--session", default_session, "resume without binding", expected_error="Session route is unavailable")
+                output = host_run(*default_args, "--session", default_session, "resume after the mode change")
+                assert ANSWER in output, output
                 calls = primary(wire.calls[before:], "default-messages", "opencode")
-                assert states(calls) == [("continue", 409, None)], states(calls)
-                assert len(upstream.calls) == upstream_before
+                assert states(calls) == [("continue", 200, "1")], states(calls)
+                assert len(upstream.calls) == upstream_before + 1
 
                 wire.lookup_status = 404
                 before = len(wire.calls)
@@ -454,7 +457,7 @@ def run(binary):
                 assert ANSWER in output, output
                 calls = primary(wire.calls[before:], "default-messages", "opencode")
                 assert calls and all(state is None and marker is None for state, _, marker in states(calls)), states(calls)
-                print("default-route success, lookup recovery, missing binding rejection and older gateway compatibility passed", flush=True)
+                print("default-route success, lookup outage, mode change and older gateway compatibility passed", flush=True)
             finally:
                 router.terminate()
                 router.wait(timeout=5)

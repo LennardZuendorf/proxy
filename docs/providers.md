@@ -3,7 +3,7 @@
 [Proxy](../README.md) · [Agents](agents.md) · [Routing](routing.md) · [Upgrade](upgrade.md)
 
 Choose which account should serve your requests. **Release** means Homebrew
-v0.3.0. Follow release instructions on **main**, where [plugins](agents.md#protocols-and-sessions)
+v0.3.0. Follow release instructions on **earlier main at `cd90d19`**, where [plugins](agents.md#protocols-and-sessions)
 also discover named routes. **Preview** means the [Solid base preview](versions.md#build-from-source)
 with version 1 settings. Each recipe stands alone. Replace uppercase model
 IDs with exact IDs your account supports. After mapping a model, run
@@ -111,7 +111,7 @@ Get an API key from the provider and set the matching variable in the table
 above. Use a model ID from that provider’s catalog. `rproxy models` only
 lists Meridian models and built-in ChatGPT candidates.
 
-**Release and main.** The server does not refresh live allowance for routing. Use
+**Release and earlier main.** The server does not refresh live allowance for routing. Use
 `rproxy quota verify ollama-cloud --json` or `rproxy quota verify opencode-go --json`
 for a manual check.
 Live requests require paid consent. The following example
@@ -137,7 +137,7 @@ preserving existing aliases and routes. Use `opencode-go` in place of
 Use [static Connect](agents.md#static-connect) for release named routes in
 OMP or OpenCode. OpenCode Go needs a coding session ID on every request.
 Static registration alone cannot guarantee the agent sends one. Prefer
-the main or preview plugins for Go.
+the earlier main or preview plugins for Go.
 
 **Preview.** Use `--included-only-confirmed` **only after verifying that
 your account cannot bill beyond its allowance**. The flag records your
@@ -188,7 +188,7 @@ a budget nor a key limit, remaining usage is unknown.
 
 ## Spending controls
 
-On **Homebrew v0.3.0 and main**, check your Claude or ChatGPT account
+On **Homebrew v0.3.0 and earlier main**, check your Claude or ChatGPT account
 for usage, credit and overage settings. Proxy cannot see the remaining
 allowance on these accounts. A primary and its fallback may use different
 accounts. Check both before sending a prompt.
@@ -204,13 +204,15 @@ A manual quota check does not set a spending limit.
   route, `rproxy connection set cloud --allow-paid` and
   `rproxy route set cloud-code --allow-paid` **enable charges** after
   confirmation. Use `--no-allow-paid` on either to revoke that permission.
-- **Subscription usage can be unknown.** The preview can still send a
-  Meridian or built-in ChatGPT request without both permissions when it
-  has no evidence that the request will spend credits. This includes
-  startup, partial reports and restarts. A known depleted ChatGPT plan
-  can use purchased credits if Meridian permits it and Proxy has both
-  permissions. Disable overages at the provider or omit the target if
-  unexpected charges are unacceptable.
+- **ChatGPT via Meridian.** Without both permissions, use a selected seat
+  with fresh included allowance for the applicable windows or a fresh
+  policy that rules out credits. Startup, stale or partial readings, and
+  an unselected seat among multiple seats can require both permissions.
+  A depleted plan can use credits only if Meridian permits it and Proxy
+  has both permissions.
+- **Claude via Meridian and built-in ChatGPT.** Requests can proceed when
+  usage is unknown and Proxy has no evidence of a possible charge. Check
+  overage settings with the provider before routing to either account.
 - **Saving mode can spend.** OpenRouter with sufficient budget can qualify.
   A bound session can continue on credits with consent. A request without
   session identity uses the main target order. For paid fallback only,
@@ -220,7 +222,7 @@ A manual quota check does not set a spending limit.
 
 1. **Check a credential.** `rproxy quota verify NAME --json` reads usage
    with the current shell’s credentials, even without the server. Use a
-   connection name. Release and main support Ollama Cloud and Go. Preview adds
+   connection name. Release and earlier main support Ollama Cloud and Go. Preview adds
    Meridian and OpenRouter. For Meridian, check each profile separately.
 2. **Read the evidence.** Look for `"evidence": "quota_only"` and nonempty
    `windows`. `status` can still say `unavailable` because the check sends
@@ -231,7 +233,7 @@ A manual quota check does not set a spending limit.
    previews a choice from cache without sending a prompt.
 4. **Test a model only if you accept the cost.** `rproxy settings test genius`
    sends a short prompt through the running server and **may cost money**.
-   Substitute your route name. Release and main accept aliases only. Preview sends
+   Substitute your route name. Release and earlier main accept aliases only. Preview sends
    this test without routing identity, so an identified agent can choose
    differently. Check the returned provider, model and text.
 

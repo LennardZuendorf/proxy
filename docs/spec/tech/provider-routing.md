@@ -1,7 +1,7 @@
 ---
 type: tech
 applies: src/**/*.rs
-updated: 2026-12-23
+updated: 2026-12-25
 code:
   - src/hosted.rs
   - src/named_routes.rs
@@ -16,7 +16,7 @@ The daemon refreshes hosted capabilities and verified quota in background tasks.
 
 Named routes can bind the client's namespace, session ID, alias, and protocol to a target. A new request can save a provisional binding. A continuation requires an existing binding and keeps its target, including while the binding is provisional. The local binding lookup reports `bound`, `conflict`, `pending`, `unbound`, or `unmanaged` without refreshing provider data. Hosted bindings retain their target across a daemon restart with the same provider credential and endpoint. Credential or endpoint changes require a new binding. A hosted binding created by an earlier draft with a process-local account ID requires a new session.
 
-A fresh unpinned session can try one replacement after a qualifying rejection with portable history. The daemon saves the selected binding before returning success. A definitive upstream rejection of a first turn releases its quota reservation. A later client request can continue on that same provisional target. A successful response or a later stream failure ends fallback eligibility.
+Before output, a first turn on an unpinned route can try each remaining eligible target once after a qualifying rejection, subject to history portability. An unidentified request follows the main target order. The daemon saves the selected binding before returning success. A definitive upstream rejection of a first turn releases its quota reservation. A later client request can continue on that same provisional target. A successful response or a later stream failure ends fallback eligibility.
 
 ## Recorded live checks
 

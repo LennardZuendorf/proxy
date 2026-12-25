@@ -9,18 +9,17 @@ release. This page covers the differences you’ll see when building from source
 
 All three builds can report `0.3.0`. Run `command -v rproxy` and `rproxy --help`.
 
-- **Release** is [Homebrew v0.3.0](https://github.com/LennardZuendorf/homebrew-tap/blob/main/Formula/rproxy.rb).
-- **Main** adds `aliases --catalog`, Pi and Codex CLI. It still uses release settings.
-- **Preview** is the [Solid base build](#build-from-source) at `19d7406`.
-  Only this build lists `settings migrate` and `connection`.
+- **Release** is [Homebrew v0.3.0](https://github.com/LennardZuendorf/proxy/releases/tag/v0.3.0).
+- **Earlier main** at [`cd90d19`](https://github.com/LennardZuendorf/proxy/tree/cd90d19) adds `aliases --catalog`, Pi and Codex CLI. It still uses release settings.
+- **Preview** is the [build from this checkout](#build-from-source). It lists
+  `settings migrate` and `connection` and uses version 1 settings.
 
-The preview is a separate revision. Building the default branch gives you
-the main CLI. Commands marked **Preview** in the guides require the separate
-build. [Back up your settings](upgrade.md#before-you-switch) before switching.
+Commands marked **Preview** in the guides require a build with version 1
+settings. [Back up your settings](upgrade.md#before-you-switch) before switching.
 
 ## Coding agents
 
-| Agent | Release | Main | Preview |
+| Agent | Release | Earlier main | Preview |
 | --- | --- | --- | --- |
 | [Oh My Pi](agents.md#oh-my-pi) | Alias plugin or Connect | Plugin also lists named routes | Plugin or Connect for routes |
 | [OpenCode v2](agents.md#opencode) | Alias plugin or Connect | Plugin also lists named routes | Plugin or Connect for routes |
@@ -33,7 +32,7 @@ identity each agent sends and when a route can keep its model.
 
 ## Model providers
 
-| Account | Release and main | Preview |
+| Account | Release and earlier main | Preview |
 | --- | --- | --- |
 | [Claude via Meridian](providers.md#claude-via-meridian) | Claude login | Adds profile and allowance routing |
 | [ChatGPT via Meridian](providers.md#chatgpt-via-meridian) | Use the built-in login instead | GPT model on a Meridian profile |
@@ -47,7 +46,7 @@ paid target. Subscription usage can be unknown, especially after a restart.
 
 ## Tiers and fallback
 
-Homebrew and main use `ultra`, `genius`, `responsive` and `efficient`.
+Homebrew v0.3.0 and earlier main use `ultra`, `genius`, `responsive` and `efficient`.
 Each alias has a primary and at most one fallback. The preview uses
 `genius`, `smart`, `responsive` and `efficient` with ordered target lists
 and [routing modes](routing.md#routing-modes). **Migration can change
@@ -94,20 +93,10 @@ rproxy route set smart --target claude/sonnet --target gpt/gpt-6.2-sol
 
 ## Build from source
 
-Install [Rustup](https://rustup.rs/). For **main**, build from this checkout.
-To try the **[Solid base preview](https://github.com/LennardZuendorf/proxy/tree/19d7406686a06e1519dc83a16045d117213a415a)**,
-first [back up your settings](upgrade.md#before-you-switch) and open a
-separate checkout at that revision.
-
-```sh
-# Preview only
-git clone --no-checkout https://github.com/LennardZuendorf/proxy.git proxy-preview
-cd proxy-preview
-git checkout --detach 19d7406686a06e1519dc83a16045d117213a415a
-```
-
-Stop any running release before switching. In the chosen checkout, build
-and use the same shell for setup and agent launch.
+Install [Rustup](https://rustup.rs/). Before trying the routing build,
+[back up your settings](upgrade.md#before-you-switch) and stop any running
+release. Build from this checkout and use the same shell for setup and
+agent launch.
 
 ```sh
 cargo build --locked --target-dir target

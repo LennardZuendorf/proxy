@@ -244,15 +244,17 @@ def run(binary):
         cloud = {"connection": "cloud", "model": "cloud-fixture"}
         go = {"connection": "go", "model": "go-fixture"}
         settings.write_text(json.dumps({
-            "aliases": {},
+            "version": 1,
             "connections": {
                 "cloud": {"provider": "ollama-cloud", "included_only_confirmed": True},
                 "go": {"provider": "opencode-go", "included_only_confirmed": True},
+                "gpt": {"provider": "chatgpt"},
             },
             "routes": {
-                "named-messages": {"preferred": [cloud]},
-                "named-responses": {"preferred": [cloud], "saving": [go]},
-                "named-go": {"preferred": [go]},
+                "named-messages": {"targets": [cloud]},
+                # A ChatGPT target makes the route speak Responses. The saving list is not used here.
+                "named-responses": {"targets": [cloud], "saving": [{"connection": "gpt", "model": "gpt-fixture"}]},
+                "named-go": {"targets": [go]},
             },
         }))
         config = work / "opencode.json"

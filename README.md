@@ -32,7 +32,8 @@ fallback.
 Proxy runs on macOS 15+ and Linux with glibc 2.39+ (arm64 or x86_64).
 
 This example uses **Oh My Pi (OMP) and Claude** with a fresh Proxy
-configuration. You’ll need Homebrew, OMP, Claude Code, Node.js 22+ and
+configuration. For existing settings, see the [upgrade guide](docs/upgrade.md).
+You’ll need Homebrew, OMP, Claude Code, Node.js 22+ and
 a Claude account.
 [Meridian](https://github.com/rynfar/meridian#quick-start) connects Proxy
 to your Claude login. Using a different account? [Choose a provider](#model-providers).
@@ -117,7 +118,7 @@ with your provider.
 
 ## Tiers and fallback
 
-Proxy starts with four aliases for different tiers of work. Map `ultra`,
+Homebrew v0.3.0 starts with four aliases for different tiers of work. Map `ultra`,
 `genius`, `responsive` and `efficient` to the models you prefer, then
 choose a tier in your agent. Only mapped names appear.
 
@@ -135,6 +136,7 @@ primary. Remove the fallback with `rproxy alias set genius --no-fallback`.
 
 Adding ChatGPT to either position switches the alias to the Responses API.
 Reload OMP or OpenCode and start a new conversation. [Learn how fallback works](docs/routing.md#aliases).
+Builds with version 1 settings use [ordered routes and the new tier names](docs/routing.md#solid-base-preview).
 
 ## Help
 

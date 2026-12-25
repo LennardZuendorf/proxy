@@ -10,6 +10,8 @@ or for named routes in OMP and OpenCode.
 
 Building from source? [Check your build](versions.md#identify-your-build)
 before following the instructions for [Pi](#pi) or [Codex CLI](#codex-cli).
+**Earlier main** refers to `cd90d19`. **Preview** refers to builds with
+version 1 settings.
 
 **Choose one registration per agent.** Plugins read the model list when
 the agent loads. Connect writes a fixed list into the agent’s configuration.
@@ -59,7 +61,7 @@ settings. OpenCode merges them. Resolve the specific overlapping
 
 ## Pi
 
-**Development builds only.** Upstream Pi has its own plugin. Use `pi` even if OMP is
+**Earlier main and preview.** Upstream Pi has its own plugin. Use `pi` even if OMP is
 also installed. The plugin advertises text input.
 
 ```sh
@@ -70,7 +72,7 @@ pi --list-models rproxy
 
 Check for `genius`, then try `pi --model rproxy/genius -p 'Reply with PROXY_OK'`
 (**may cost money**). Expect `PROXY_OK`. A matching session ID lets Proxy remember the
-choice for that route in the preview. On main, Pi sends a coding ID
+choice for that route in the preview. On earlier main, Pi sends a coding ID
 without requesting a session binding.
 
 ## Claude Code
@@ -87,16 +89,16 @@ bare ID on the command line. `claude --model genius --print 'Reply with PROXY_OK
 window for an unfamiliar alias. Check the real model limit before relying
 on that estimate. The warning alone does not mean the request failed.
 
-The release and main list aliases that use Meridian for every target.
+Homebrew v0.3.0 and earlier main list aliases that use Meridian for every target.
 Choose Claude models. The preview lists Messages routes. A ChatGPT target
 anywhere on a preview route, even in its saving list, makes the route
 Responses-only for discovery. Use a separate Claude route. Claude Code to ChatGPT translation is planned.
 
 ## Codex CLI
 
-**Development builds only.** The profile selects a single model.
+The profile selects a single model.
 
-**Main.** Map a [built-in ChatGPT alias](providers.md#built-in-chatgpt-login)
+**Earlier main.** Map a [built-in ChatGPT alias](providers.md#built-in-chatgpt-login)
 with no fallback. A named route with the same ID hides that alias.
 
 **Preview.** Create a [ChatGPT route](providers.md#chatgpt-via-meridian)
@@ -143,8 +145,8 @@ and `chatgpt` as in [built-in login](providers.md#built-in-chatgpt-login).
   hides an alias with the same ID. Use Connect for named routes in these
   agents. Meridian-only aliases use Messages. Adding built-in ChatGPT
   switches the alias to Responses. Reload the agent after changing protocol.
-- **Main and preview.** `rproxy aliases --catalog` shows the IDs and protocols
-  used by plugins. On main, OMP and OpenCode bind primary sessions on
+- **Earlier main and preview.** `rproxy aliases --catalog` shows the IDs and protocols
+  used by plugins. On earlier main, OMP and OpenCode bind primary sessions on
   named routes. Keep the model and protocol fixed for a bound session.
   Start a new session if a resumed request has lost its binding.
 - **Preview.** All main and saving targets must support Messages

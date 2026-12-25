@@ -1,4 +1,4 @@
-# User-chosen static routes; map genius and chatgpt as shown in README.md.
+# Static routes for OMP without the plugin. Create genius and chatgpt as shown in README.md.
 providers:
   rproxy:
     baseUrl: http://127.0.0.1:8788

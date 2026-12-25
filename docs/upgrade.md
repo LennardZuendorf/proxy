@@ -22,7 +22,8 @@ uninstalling it, too. Homebrew leaves settings and credentials in place.
 ## Solid base preview
 
 The rest of this guide applies only to the [development preview](versions.md#build-from-source).
-Neither Homebrew v0.3.0 nor main has a migration command.
+Follow these steps when moving from Homebrew v0.3.0 or the earlier build
+at `cd90d19` to a build with version 1 settings.
 
 **A client set to `genius` can start using a different model.** If you
 want to keep the former Genius model after migration, select `smart`.
@@ -44,8 +45,8 @@ want to keep the former Genius model after migration, select `smart`.
    `PROXY_ADDR` using this configuration. A migration can only restart
    the instance at the current address.
 3. Keep private backups of the files below, including any client settings
-   that registration will change. Preserve file permissions. The automatic
-   backup covers only `settings.json`.
+   that registration will change. Preserve file permissions. Migration also
+   backs up the settings file and any session store.
 
 | Save if present | Default location |
 | --- | --- |
@@ -81,7 +82,9 @@ and `CHATGPT_MODEL` variables do not populate a fresh configuration.
 To save, run `rproxy settings migrate` in a terminal and confirm. Use
 `--yes` only in a script after checking the preview. The command keeps
 `settings.v0.TIME.json` beside the new file and writes version 1 once.
-Keep the printed backup path.
+A session store gets a v0.3.0-compatible `session-routes.v0.TIME.json`
+backup. If newer records were omitted from it, the full original is in
+`session-routes.before.TIME.json`. Keep the printed backup paths.
 
 **If a server is running**, migration ends active streams and attempts
 a background restart with the current shell’s environment. A missing
@@ -126,7 +129,8 @@ file before retrying. Correct the path, permissions or concurrent edit.
 **If saving succeeded and startup failed**, the settings are already
 version 1. Check `rproxy settings validate`, provider variables and the
 listener address. Retry `rproxy start`, then `rproxy status`. Running
-`rproxy` in the foreground can expose the startup error.
+`rproxy` in the foreground can expose the startup error. The migration
+error prints the restore command for rolling back while stopped.
 
 To return to v0.3.0, close agents, stop the preview and keep copies of
 your newer settings and bindings. The old binary cannot use version 1
@@ -151,8 +155,9 @@ settings. **Replace `TIME` with the number in your backup filename.**
 )
 ```
 
-1. Restore the **pre-upgrade** `session-routes.json` if available. Without
-   it, start fresh sessions.
+1. If `session-routes.v0.TIME.json` exists, copy it to
+   `session-routes.json`. Otherwise restore a compatible pre-upgrade copy
+   if you have one or start fresh sessions.
 2. Move the newer managed `plugins` directory aside before restoring its
    previous copy. The old installer can reject extra files in the newer
    package. Restore the old client registrations as well.

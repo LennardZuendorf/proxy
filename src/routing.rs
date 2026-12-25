@@ -1,5 +1,5 @@
 use crate::{
-    Proxy, api_error, chatgpt, meridian, rig_meridian,
+    Proxy, api_error, chatgpt, named_routes, rig_meridian,
     settings::{self, Provider, Target},
     strip_hop_headers,
 };
@@ -16,54 +16,9 @@ use serde_json::{Map, Value, json};
 #[derive(Clone)]
 pub(crate) struct NoFallback;
 
-fn retryable(response: &Response) -> bool {
+pub(crate) fn retryable(response: &Response) -> bool {
     response.extensions().get::<NoFallback>().is_none()
-        && matches!(
-            response.status().as_u16(),
-            429 | 500 | 502 | 503 | 504 | 529
-        )
-}
-
-// Only self-contained history can be replayed to a different provider. A tool result
-// by itself points to a call made on the original provider.
-fn stored_history(payload: &Map<String, Value>) -> bool {
-    ["previous_response_id", "conversation"]
-        .iter()
-        .any(|key| payload.get(*key).is_some_and(|v| !v.is_null()))
-        || payload.get("store") == Some(&Value::Bool(true))
-        || payload
-            .get("input")
-            .and_then(Value::as_array)
-            .is_some_and(|items| items.iter().any(|item| item["type"] == "item_reference"))
-}
-
-fn portable_history(payload: &Map<String, Value>) -> bool {
-    if stored_history(payload) {
-        return false;
-    }
-    let Some(items) = payload.get("input").and_then(Value::as_array) else {
-        return payload.get("input").is_some_and(Value::is_string);
-    };
-    let mut calls = std::collections::HashSet::new();
-    for item in items {
-        match item["type"].as_str() {
-            Some("reasoning") if !item["encrypted_content"].is_null() => return false,
-            Some("function_call" | "custom_tool_call") => {
-                if let Some(id) = item["call_id"].as_str() {
-                    calls.insert(id);
-                }
-            }
-            Some("function_call_output" | "custom_tool_call_output")
-                if !item["call_id"]
-                    .as_str()
-                    .is_some_and(|id| calls.contains(id)) =>
-            {
-                return false;
-            }
-            _ => {}
-        }
-    }
-    true
+        && named_routes::retry_status(response.status().as_u16())
 }
 
 fn upstream_headers(mut headers: HeaderMap, proxy: &Proxy) -> HeaderMap {
@@ -116,6 +71,7 @@ async fn meridian_responses(
     }
 }
 
+/// Send the native model already resolved and authorized by the route.
 pub(crate) async fn attempt(
     proxy: &Proxy,
     target: &Target,
@@ -123,68 +79,24 @@ pub(crate) async fn attempt(
     uri: &Uri,
     headers: &HeaderMap,
     payload: Map<String, Value>,
-    skip: Option<&Target>,
-) -> Option<(Response, Option<Target>)> {
-    if target.model != "auto" && skip == Some(target) {
-        return None;
-    }
-    let (provider, model, mut response) = match target.provider {
+) -> Response {
+    let model = target.model.as_str();
+    let (provider, mut response) = match target.provider {
         Provider::Meridian => {
-            if let Err(status) = proxy.ready_meridian().await {
-                return Some((
-                    api_error(
-                        status,
-                        "api_error",
-                        "Meridian is unavailable. Check its address and credentials.",
-                    ),
-                    None,
-                ));
-            }
-            let model = if target.model == "auto" {
-                match meridian::probe(&proxy.client, proxy.meridian, proxy.api_key.as_ref(), None)
-                    .await
-                {
-                    Ok(model) => model,
-                    Err(err) => {
-                        return Some((
-                            api_error(
-                                meridian::catalog_status(&err),
-                                "api_error",
-                                "Could not resolve a Meridian Opus model. Check the upstream catalog and credentials.",
-                            ),
-                            None,
-                        ));
-                    }
-                }
-            } else {
-                target.model.clone()
-            };
-            if skip.is_some_and(|prior| prior.provider == target.provider && prior.model == model) {
-                return None;
-            }
             let headers = upstream_headers(headers.clone(), proxy);
             let response = if uri.path() == "/v1/messages" {
-                rig_meridian::forward(proxy.meridian, &model, uri.clone(), headers, payload).await
+                rig_meridian::forward(proxy.meridian, model, uri.clone(), headers, payload).await
             } else {
-                meridian_responses(proxy, &model, uri, headers, payload).await
+                meridian_responses(proxy, model, uri, headers, payload).await
             };
             if response.status() == StatusCode::BAD_GATEWAY {
                 proxy
                     .meridian_verified
                     .store(false, std::sync::atomic::Ordering::Release);
             }
-            ("meridian", model, response)
+            ("meridian", response)
         }
-        Provider::Chatgpt => {
-            if skip == Some(target) {
-                return None;
-            }
-            (
-                "chatgpt",
-                target.model.clone(),
-                chatgpt::responses(&target.model, headers, payload).await,
-            )
-        }
+        Provider::Chatgpt => ("chatgpt", chatgpt::responses(model, headers, payload).await),
     };
     response.headers_mut().remove("x-rproxy-session-bound");
     response
@@ -193,16 +105,10 @@ pub(crate) async fn attempt(
     response
         .headers_mut()
         .insert("x-rproxy-provider", HeaderValue::from_static(provider));
-    if let Ok(value) = HeaderValue::from_str(&model) {
+    if let Ok(value) = HeaderValue::from_str(model) {
         response.headers_mut().insert("x-rproxy-model", value);
     }
-    Some((
-        response,
-        Some(Target {
-            provider: target.provider,
-            model,
-        }),
-    ))
+    response
 }
 
 pub(crate) async fn inference(
@@ -225,146 +131,45 @@ pub(crate) async fn inference(
             "Expected a model string.",
         );
     };
-    let Ok(mut settings) = settings::load() else {
+    let Ok(settings) = settings::load() else {
         return api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "configuration_error",
             "Invalid rproxy settings. Run rproxy settings to inspect them.",
         );
     };
-    if settings.routes.contains_key(name) {
-        return crate::named_routes::inference(
-            &proxy,
-            &settings,
-            name,
-            &uri,
-            &headers,
-            payload.clone(),
-        )
-        .await;
-    }
-    if crate::named_routes::explicit_continuation(&headers) {
+    let route = settings.resolve(name);
+    // These have never held a session, so no client can continue one on them.
+    let sessionless =
+        route.is_none_or(|(name, route)| route.targets.is_empty() || settings.is_v0_alias(name));
+    if sessionless && named_routes::explicit_continuation(&headers) {
         return api_error(
             StatusCode::CONFLICT,
             "api_error",
             "Session route changed; start a new session.",
         );
     }
-    let Some(alias) = settings.aliases.remove(name) else {
+    let Some((name, route)) = route else {
         return api_error(
             StatusCode::NOT_FOUND,
             "not_found_error",
             "Unknown model alias.",
         );
     };
-    let Some(primary_target) = alias.primary.as_ref() else {
+    if route.targets.is_empty() {
         return api_error(
             StatusCode::BAD_REQUEST,
             "configuration_error",
             &format!("Alias {name} is unmapped. Run rproxy provider connect."),
         );
-    };
-    if uri.path() == "/v1/messages" && !alias.messages() {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "This alias requires the Responses API. Run Connect to update your client.",
-        );
     }
-    let Some(fallback) = &alias.fallback else {
-        return attempt(
-            &proxy,
-            primary_target,
-            "primary",
-            &uri,
-            &headers,
-            payload,
-            None,
-        )
-        .await
-        .unwrap()
-        .0;
-    };
-    if primary_target.provider != fallback.provider && stored_history(&payload) {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "A cross-provider alias requires full Responses history, store: false and no stored item references.",
-        );
-    }
-    // Opaque state cannot also be used with a different model of the same provider.
-    let can_retry = uri.path() == "/v1/messages" || portable_history(&payload);
-    let (primary, resolved_primary) = attempt(
-        &proxy,
-        primary_target,
-        "primary",
-        &uri,
-        &headers,
-        payload.clone(),
-        None,
-    )
-    .await
-    .unwrap();
-    if can_retry
-        && retryable(&primary)
-        && let Some((response, _)) = attempt(
-            &proxy,
-            fallback,
-            "fallback",
-            &uri,
-            &headers,
-            payload,
-            resolved_primary.as_ref(),
-        )
-        .await
-    {
-        return response;
-    }
-    primary
-}
-
-pub(crate) fn alias_names(settings: &settings::Settings) -> std::collections::BTreeSet<&str> {
-    settings
-        .aliases
-        .iter()
-        .filter(|(_, alias)| alias.primary.is_some())
-        .map(|(name, _)| name)
-        .chain(settings.routes.keys())
-        .map(String::as_str)
-        .collect()
-}
-
-/// A named route can use native Messages only when every configured target has
-/// the same Messages-capable provider. Mixed routes use portable Responses.
-pub(crate) fn messages_alias(settings: &settings::Settings, name: &str) -> bool {
-    if let Some(route) = settings.routes.get(name) {
-        let mut providers = route
-            .preferred
-            .iter()
-            .chain(route.saving.iter().flatten())
-            .filter_map(|target| {
-                settings
-                    .connections
-                    .get(&target.connection)
-                    .map(|c| c.provider)
-            });
-        let Some(first) = providers.next() else {
-            return false;
-        };
-        return first != settings::ConnectionProvider::Chatgpt && providers.all(|p| p == first);
-    }
-    settings
-        .aliases
-        .get(name)
-        .is_some_and(|alias| alias.messages())
+    named_routes::inference(&proxy, &settings, name, &uri, &headers, payload).await
 }
 
 pub(crate) async fn models() -> Response {
     match settings::load() {
-        Ok(settings) => Json(
-            json!({"object":"list", "data": alias_names(&settings).into_iter().map(|name|
-            json!({"id":name,"object":"model","owned_by":"rproxy"})).collect::<Vec<_>>()}),
-        )
+        Ok(settings) => Json(json!({"object":"list", "data": settings.mapped().map(|name|
+            json!({"id":name,"object":"model","owned_by":"rproxy"})).collect::<Vec<_>>()}))
         .into_response(),
         Err(_) => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,

@@ -15,6 +15,8 @@ def event(kind, **fields):
 class Fixture(BaseHTTPRequestHandler):
     def log_message(self, *args): pass
     def do_GET(self):
+        if self.path == '/v1/usage/quota/all':
+            return self.reply(b'{"profiles":[]}', 'application/json')
         assert self.path == '/v1/models', self.path
         self.reply(json.dumps({'object':'list','data':[{'id':MODEL,'object':'model','owned_by':'anthropic'}]}).encode(), 'application/json')
     def reply(self, body, content_type):
