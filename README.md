@@ -9,6 +9,8 @@
 
 **Use the model subscriptions you already pay for across your coding agents.**
 
+[![Latest GitHub release](https://img.shields.io/github/v/release/LennardZuendorf/proxy)](https://github.com/LennardZuendorf/proxy/releases/latest)
+
 [Quick start](#quick-start) · [Agents](#coding-agents) · [Providers](#model-providers) · [Routing](#tiers-and-fallback) · [Upgrade](docs/upgrade.md#homebrew)
 
 </div>
@@ -27,8 +29,7 @@ fallback.
 
 ## Quick start
 
-This guide covers [Proxy v0.3.0](https://github.com/LennardZuendorf/proxy/releases/tag/v0.3.0)
-on macOS 15+ and Linux with glibc 2.39+ (arm64 or x86_64).
+Proxy runs on macOS 15+ and Linux with glibc 2.39+ (arm64 or x86_64).
 
 This example uses **Oh My Pi (OMP) and Claude** with a fresh Proxy
 configuration. You’ll need Homebrew, OMP, Claude Code, Node.js 22+ and
