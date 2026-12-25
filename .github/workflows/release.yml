@@ -212,7 +212,7 @@ jobs:
           test "$("$binary" --version)" = "rproxy $VERSION"
           "$binary" status --json | jq -e '.schema_version == 1 and .service.state == "stopped"'
           bash scripts/package-menu-bar.sh verify "$VERSION" "$TARGET" "$RUNNER_TEMP/apps/rproxy Menu Bar.app"
-          brew uninstall --cask --appdir="$RUNNER_TEMP/apps" "$cask"
+          brew uninstall --cask "$cask"
           test ! -d "$RUNNER_TEMP/apps/rproxy Menu Bar.app"
           if [[ -d "$(brew --cellar)/rproxy" ]]; then
             brew uninstall --formula "$formula"
