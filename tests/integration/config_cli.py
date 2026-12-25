@@ -40,8 +40,8 @@ EXAMPLE = {
 README = Path(__file__).resolve().parents[2] / 'README.md'
 OLD = {'aliases': {'genius': {'primary': {'provider': 'meridian', 'model': 'opus'}}}}
 NEW_SESSIONS = 'Changes apply to new sessions.'
-NEXT_REQUEST = 'Changes apply from the next request, except in sessions bound under another mode.'
-BOTH = 'Changes apply from the next request on `default` routes, and to new sessions on the others.'
+NEXT_REQUEST = 'Changes apply on the next request of unbound `default` sessions. Bound sessions keep their target if it remains available.'
+BOTH = 'Changes apply on the next request of unbound `default` sessions and to new sessions on other routes.'
 
 
 class Cli:
@@ -172,9 +172,10 @@ def when_changes_apply(binary):
             (('connection', 'set', 'unused', '--profile', 'work'), None),
             (('mode', 'spread'), NEW_SESSIONS)):
         with cli(binary, settings) as c:
-            output = c.ok(*args)
-            seen = [line for line in output.splitlines() if line.startswith('Changes apply')]
-            assert seen == ([expected] if expected else []), (args, output)
+            for flags in (['--dry-run'], []):
+                output = c.ok(*args, *flags)
+                seen = [line for line in output.splitlines() if line.startswith('Changes apply')]
+                assert seen == ([expected] if expected else []), (args, output)
 
 
 def readme(binary):
@@ -251,6 +252,43 @@ def targets(binary):
         assert 'saving' not in c.saved()['routes']['genius']
 
 
+def edit_target(binary):
+    with cli(binary) as c:
+        c.ok('connection', 'add', 'm', 'meridian')
+        c.ok('route', 'set', 'only', '--target', 'm/fable', '--saving-reserve', '25')
+        command = ('route', 'target', 'set', 'only', '1')
+        assert 'duplicate' in c.fails('route', 'target', 'add', 'only', 'm/fable', '--reserve', '20')
+        assert 'last target' in c.fails('route', 'target', 'remove', 'only', '1')
+        before = c.bytes()
+        preview = c.ok(*command, '--reserve', '20', '--dry-run')
+        assert c.bytes() == before and '"reserve": 20' in preview and NEXT_REQUEST in preview
+        assert 'no targets' in c.fails(*command, '--saving', '--reserve', '10')
+        c.ok('route', 'target', 'add', 'only', 'm/opus', '--saving')
+        for field, flags in [('targets', []), ('saving', ['--saving'])]:
+            edit = (*command, *flags)
+            route = c.saved()['routes']['only']
+            original = route[field][0]
+            c.ok(*edit, '--weight', '7', '--effort', 'high')
+            c.ok(*edit, '--reserve', '12.5')
+            target = {**original, 'weight': 7, 'effort': 'high', 'reserve': 12.5}
+            assert c.saved()['routes']['only'] == {**route, field: [target]}
+            assert c.json('route', 'show', 'only')['route'][field] == [target]
+            assert 'weight 7, reserve 12.5%, effort high' in c.ok('route', 'show', 'only')
+            for args, message in [((), 'flag'), (('--dry-run',), 'flag'), (('--at', '1'), '--at'),
+                                  (('--weight', '101'), f'{field}[0].weight'), (('--effort', 'two words'), f'{field}[0].effort'),
+                                  (('--reserve', 'NaN', '--dry-run'), f'{field}[0].reserve'),
+                                  (('--reserve', '-1'), f'{field}[0].reserve'), (('--weight', '2', '--weight', '3'), 'twice')]:
+                assert message in c.fails(*edit, *args)
+            before = c.bytes()
+            clear = (*edit, '--reserve', 'none', '--effort', 'none', '--weight', '1')
+            assert 'nothing was changed' in c.ok(*clear, '--dry-run') and c.bytes() == before
+            c.ok(*clear)
+            assert c.saved()['routes']['only'] == route
+        assert 'from 1 to 1' in c.fails('route', 'target', 'set', 'only', '2', '--weight', '2')
+        c.ok('route', 'target', 'add', 'only', 'm/fable', '--effort', 'low')
+        assert 'duplicate' in c.fails('route', 'target', 'set', 'only', '2', '--effort', 'none')
+
+
 def connections(binary):
     with cli(binary, EXAMPLE) as c:
         c.ok('connection', 'add', 'cloud', 'ollama-cloud', '--key-env', 'CLOUD_KEY', '--quota-group', 'team',
@@ -320,6 +358,8 @@ def typed_keys(binary):
                          ('route', 'target', 'add', secret, 'claude/opus'), ('route', 'target', 'add', 'genius', secret + '/opus'),
                          ('route', 'target', 'add', 'genius', 'claude/haiku', '--at', secret),
                          ('route', 'target', 'add', 'genius', 'claude/haiku', '--weight', secret),
+                         ('route', 'target', 'set', 'genius', '1', '--effort', secret, '--dry-run'),
+                         ('route', 'target', 'set', 'genius', '1', '--weight', secret),
                          ('route', 'target', 'remove', secret, '1'), ('route', 'target', 'remove', 'genius', secret),
                          ('route', 'target', 'move', 'genius', '1', secret), ('mode', secret), ('quota', secret),
                          ('quota', 'verify', secret, '--json'),
@@ -333,6 +373,44 @@ def typed_keys(binary):
         # A name that is only long, or has only digits after a prefix of its own, is a name.
         for name in ('claude-opus-4-10-20260101', 'task-force', '0190163d-8694-739b-aea5-966c26f8ad91'):
             c.ok('connection', 'set', 'claude', '--profile', name)
+
+
+def legacy_output(binary):
+    # A variable NAME that passes v0 validation. No environment value is needed.
+    with cli(binary, {'connections': {'cloud': {'provider': 'ollama-cloud', 'key_env': KEYS[1]}}}) as c:
+        before = c.bytes()
+        assert c.json('settings', 'validate')['format'] == '0.3.0'
+        text, data = c.ok('connection', 'list'), c.json('connection', 'list')
+        assert 'SYNTHETIC' not in text and 'SYNTHETIC' not in json.dumps(data)
+        assert '(name not shown)' in text and data['connections'][0]['key_env'] == '(name not shown)'
+        assert c.bytes() == before
+        c.write({'aliases': {'test': {'primary': {'provider': 'meridian', 'model': KEYS[0]}}},
+                 'connections': {KEYS[0]: {'provider': 'meridian', 'profile': KEYS[1], 'quota_group': KEYS[1]}},
+                 'routes': {KEYS[1]: {'preferred': [{'connection': KEYS[0], 'model': 'opus'}]}}})
+        for args in [('connection', 'list'), ('route', 'list'), ('route', 'show', KEYS[1]), ('mode',)]:
+            assert 'SYNTHETIC' not in c.ok(*args) + c.ok(*args, '--json')
+        for args in [('settings', 'list'), ('aliases',), ('aliases', '--json'), ('aliases', '--catalog')]:
+            assert 'SYNTHETIC' not in c.ok(*args), args
+        assert [m['id'] for m in c.json('aliases')['aliases']] == []
+        assert [m['id'] for m in json.loads(c.ok('aliases', '--catalog'))['models']] == ['test']
+        c.write({'version': 1, 'connections': {'m': {'provider': 'meridian'}}, 'routes': {
+            'only': {'targets': [{'connection': 'm', 'model': KEYS[0], 'effort': KEYS[1]}]}}})
+        before = c.bytes()
+        preview = c.ok('route', 'target', 'set', 'only', '1', '--reserve', '20', '--dry-run')
+        assert 'SYNTHETIC' not in preview and preview.count('(name not shown)') == 2
+        assert c.bytes() == before
+
+
+def parser_errors(binary):
+    with cli(binary, OLD) as c:
+        for truncated in ['{', '{"version": 1,}', '{"mode": "' + KEYS[1] + '"']:
+            c.path.write_text(truncated)
+            for flags in ([], ['--json']):
+                error = c.fails('settings', 'validate', *flags)
+                assert 'SYNTHETIC' not in error + c.stdout
+                assert 'invalid JSON at line 1 column' in error
+                if flags:
+                    assert json.loads(c.stdout)['error'] in error
 
 
 def keys_in_files(binary):
@@ -514,6 +592,7 @@ WRITES = [
     ('route', 'set', 'genius', '--mode', 'inherit'), ('route', 'remove', 'genius'),
     ('route', 'target', 'add', 'genius', 'gpt/gpt-6'), ('route', 'target', 'remove', 'genius', '1'),
     ('route', 'target', 'move', 'genius', '1', '2'),
+    ('route', 'target', 'set', 'genius', '1', '--weight', '2'),
     ('mode', 'spread'), ('mode', 'spread', '--all'),
 ]
 
@@ -579,6 +658,23 @@ def paid(binary):
         assert '--included-only-confirmed' in c.ok('route', 'target', 'add', 'smart', 'cloud/m')
         c.ok('connection', 'set', 'cloud', '--included-only-confirmed')
         assert note not in c.ok('route', 'set', 'cheap', '--target', 'cloud/m')
+
+
+def spending_preview(binary):
+    with cli(binary, EXAMPLE) as c:
+        before = c.bytes()
+        for args in [('connection', 'set', 'router', '--monthly-budget-usd', '8'),
+                     ('route', 'set', 'genius', '--mode', 'saving')]:
+            output = c.ok(*args, '--dry-run')
+            assert 'OpenRouter' in output and 'soft cap' in output and 'hard cap' in output
+            assert 'stale' in output and 'connection and route' in output
+            assert c.bytes() == before
+        assert 'saving' in output and 'credits' in output and 'without a session' in output
+        assert 'Paid targets: router/vendor/model' in output
+        assert 'OpenRouter' in c.ok('route', 'show', 'genius')
+        c.ok('route', 'set', 'genius', '--mode', 'saving')
+        output = c.ok('route', 'target', 'add', 'genius', 'router/vendor/model', '--saving', '--dry-run')
+        assert 'OpenRouter' in output and 'credits' in output
 
 
 def concurrent(binary):
@@ -677,7 +773,18 @@ def help_text(binary):
             assert command in c.ok('--help')
         assert '--no-allow-paid' in c.ok('connection', '--help') and 'none' in c.ok('connection', '--help')
         assert 'inherit' in c.ok('route', '--help') and 'none' in c.ok('route', '--help')
+        assert 'route target set ROUTE N' in c.ok('route', 'target', 'set', '--help')
         assert not c.path.parent.exists()
+
+
+def installer_hint(binary):
+    with cli(binary) as c:
+        output = c.ok('install', 'opencode', XDG_DATA_HOME=str(c.path.parent.parent / 'data'))
+        for tier, model in [('genius', 'fable'), ('smart', 'opus')]:
+            command = f'rproxy alias set {tier} --primary meridian/{model} --dry-run'
+            assert command in output
+            c.ok(*command.split()[1:])
+        assert not c.path.exists()
 
 
 def closed_output(binary):
@@ -717,6 +824,44 @@ def running_server(binary):
         for row in value['candidates']:
             assert f"{row['connection']}/{row['model']}" in text and row['classification'] in text and row['reason'] in text, text
         assert 'nothing' in c.fails('route', 'explain', 'nothing')
+        assert 'SYNTHETIC' not in c.ok('route', 'explain', KEYS[0], '--json')
+
+
+def live_edits(binary):
+    with daemon(binary, {'connections': {}, 'routes': {}}, usage()) as (server, c):
+        c.ok('connection', 'add', 'm', 'meridian')
+        other = 'claude-sonnet-5-6'
+        c.ok('route', 'set', 'tier', '--target', 'm/' + CLAUDE, '--target', 'm/' + other)
+        server.ready('tier', ['preferred', 'preferred'])
+        assert server.sent('tier', 'one')[0] == CLAUDE
+        move = ('route', 'target', 'move', 'tier', '2', '1')
+        assert NEXT_REQUEST in c.ok(*move, '--dry-run')
+        assert server.sent('tier', 'one', state='continue')[0] == CLAUDE
+        c.ok(*move)
+        assert server.sent('tier', 'one', state='continue')[0] == other
+        c.ok('route', 'set', 'tier', '--mode', 'intelligent')
+        c.ok('route', 'target', 'set', 'tier', '1', '--reserve', '100')
+        assert server.sent('tier', 'one', state='continue')[0] == other
+        assert server.sent('tier', 'two')[0] == CLAUDE
+        c.ok('route', 'set', 'tier', '--mode', 'default')
+        assert server.sent('tier', 'two', state='continue')[0] == CLAUDE
+        c.ok('route', 'set', 'tier', '--mode', 'saving')
+        c.ok('route', 'target', 'add', 'tier', 'm/' + other, '--saving')
+        assert server.sent('tier', 'three')[0] == other
+        c.ok('route', 'target', 'set', 'tier', '1', '--saving', '--reserve', '100')
+        # The reserve makes this target tight, with no eligible alternative.
+        server.refused(503, 'tier', 'four')
+        assert server.sent('tier', 'three', state='continue')[0] == other
+        assert server.sent('tier')[0] == other
+        # Effort is part of the bound target identity. Warn before such a change.
+        edit = ('route', 'target', 'set', 'tier', '2', '--effort', 'high')
+        assert 'require a new session' in c.ok(*edit, '--dry-run')
+        output = c.ok(*edit)
+        assert output.index('require a new session') < output.index('Saved route')
+        server.refused(409, 'tier', 'two', state='continue')
+        assert c.json('route', 'sessions')['sessions']
+        output = c.ok('route', 'remove', 'tier', '--dry-run')
+        assert 'cannot continue' in output and 'keep their target' not in output
 
 
 def quota(binary):
@@ -758,6 +903,12 @@ def quota(binary):
 
         output = c.ok('quota')
         assert '75%' in output and 'unknown' in output and 'five_hour' in output, output
+        for args in [('quota',), ('route', 'explain', 'all')]:
+            text = c.ok(*args)
+            assert all(s in text for s in ('75%', 'five_hour', window['resets_at'], 'AGE', 'unknown_quota'))
+            connections = {row['connection']: row for row in c.json(*args)['connections']}
+            assert connections['claude']['windows'][0]['remaining_percent'] == 75
+            assert ('unused' in connections) == (args == ('quota',))
         # Looking at usage reads nothing, and says nothing about the accounts.
         assert len(server.state['gets']) == reads, server.state['gets'][reads:]
         for text in (output, c.ok('quota', '--json'), json.dumps(value)):
@@ -785,6 +936,9 @@ def quota(binary):
         assert (unlimited['state'], unlimited['reason'], unlimited['windows']) == ('unknown', 'no_budget', []), unlimited
         output = c.ok('quota')
         assert 'stale' in output and 'unknown' in output and 'no_budget' in output, output
+        output = c.ok('route', 'explain', 'all')
+        assert all(s in output for s in ('stale_quota', 'unknown', 'no_budget', '90%', 'five_hour'))
+        assert c.json('route', 'explain', 'all')['connections'][0]['windows'][0]['age_seconds'] >= 600
         # Several profiles, and none configured.
         old[MERIDIAN] = {'profiles': [profile('ada@example.test'), profile('hopper')], 'asOf': 1}
         server.start()
@@ -846,7 +1000,8 @@ def openrouter_catalog(binary):
         assert output.count('not checked') == 1 and 'OPENROUTER_API_KEY is not set' in output, output
         assert len(server.state['gets']) == reads and server.state['posts'] == []
         output = c.ok('route', 'target', 'add', 'smart', 'router/vendor/c', RPROXY_QUOTA_TEST_BASE_URL='http://127.0.0.1:9')
-        assert 'not checked' in output and 'could not be reached' in output and 'key' not in output.lower(), output
+        warning = next(line for line in output.splitlines() if 'not checked' in line)
+        assert 'could not be reached' in warning and 'key' not in warning.lower(), output
         server.state['rows'] = 401
         output = c.ok('route', 'target', 'add', 'smart', 'router/vendor/d')
         assert 'not checked' in output and 'refused the key' in output, output
@@ -854,8 +1009,10 @@ def openrouter_catalog(binary):
 
 if __name__ == '__main__':
     program = os.path.abspath(sys.argv[1])
-    scenarios = (example, when_changes_apply, readme, targets, connections, typed_keys, keys_in_files, routes, modes, dry_run, paid, concurrent, validate, old_format, json_output,
-                 help_text, closed_output, running_server, quota, blocked, openrouter_catalog)
+    scenarios = (example, when_changes_apply, readme, targets, edit_target, connections, typed_keys, legacy_output,
+                 parser_errors, keys_in_files, routes, modes, dry_run, paid, spending_preview, concurrent, validate,
+                 old_format, json_output, help_text, installer_hint, closed_output, running_server, live_edits, quota,
+                 blocked, openrouter_catalog)
     for scenario in scenarios:
         if not sys.argv[2:] or scenario.__name__ in sys.argv[2:]:
             scenario(program)

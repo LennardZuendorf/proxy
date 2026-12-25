@@ -4,7 +4,9 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::{
-    settings::{self, RouteConfig, RouteTarget, Settings, Snapshot, TIERS, Target},
+    config_cli::shown_target,
+    settings::{self, RouteConfig, Settings, Snapshot, TIERS, Target},
+    settings_shape::{looks_like_key, shown},
     settings_v0,
 };
 
@@ -14,7 +16,7 @@ pub fn table(settings: &Settings) {
     println!("{:<20} {:<38} FALLBACK", "ALIAS", "PRIMARY");
     for (name, route) in &settings.routes {
         let [primary, fallback] = columns(route).map(|column| column.unwrap_or_else(|| "—".into()));
-        println!("{name:<20} {primary:<38} {fallback}");
+        println!("{:<20} {primary:<38} {fallback}", shown(name));
     }
 }
 
@@ -24,9 +26,9 @@ pub(crate) fn columns(route: &RouteConfig) -> [Option<String>; 2] {
         Some((primary, fallbacks)) => (Some(primary), fallbacks),
         None => (None, &[][..]),
     };
-    let names: Vec<_> = fallbacks.iter().map(RouteTarget::to_string).collect();
+    let names: Vec<_> = fallbacks.iter().map(shown_target).collect();
     [
-        primary.map(RouteTarget::to_string),
+        primary.map(shown_target),
         (!names.is_empty()).then(|| names.join(", ")),
     ]
 }
@@ -59,7 +61,15 @@ fn label<'a>(settings: &Settings, name: &'a str) -> &'a str {
 /// The `aliases --json` form of a route. Released plugins reject the whole list
 /// if one row breaks their rules, so a route that cannot follow them is left out.
 fn row(settings: &Settings, name: &str, route: &RouteConfig) -> Option<serde_json::Value> {
-    if route.saving.is_some() || route.targets.len() > 2 {
+    // Omit unsafe legacy IDs instead of giving clients a redacted ID to call.
+    if route.saving.is_some()
+        || route.targets.len() > 2
+        || looks_like_key(name)
+        || route
+            .targets
+            .iter()
+            .any(|target| looks_like_key(&target.model))
+    {
         return None;
     }
     let targets = route
@@ -141,7 +151,7 @@ pub fn run(command: &str, args: &[String]) -> Result<()> {
         }
         ("aliases", [flag]) if flag == "--catalog" => {
             let addr = crate::address("PROXY_ADDR", "127.0.0.1:8788")?;
-            let models = catalog(&snapshot.settings).collect::<Vec<_>>();
+            let models = catalog(&snapshot.settings).filter(|m| !looks_like_key(m.id)).collect::<Vec<_>>();
             let value = json!({
                 "schema_version": 1,
                 "gateway": format!("http://{addr}"),

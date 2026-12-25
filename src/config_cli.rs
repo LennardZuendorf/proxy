@@ -8,7 +8,7 @@ use crate::{
         self, Connection, ConnectionProvider, PolicyValues, RouteConfig, RouteMode, RouteTarget,
         Settings, Snapshot, invalid, valid_key_env,
     },
-    settings_shape::{looks_like_key, shown},
+    settings_shape::{looks_like_key, redact_targets, shown, shown_id},
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -35,13 +35,16 @@ PROVIDER is meridian, chatgpt, ollama-cloud, opencode-go or openrouter.
   --included-only-confirmed    The account cannot bill beyond its included allowance
   --allow-paid                 Allow requests that cost money. Asks first, or needs --confirm-paid
 
-The value none removes a setting. --no-allow-paid and --no-included-only-confirmed turn one off.";
+The value none removes a setting. --no-allow-paid and --no-included-only-confirmed turn one off.
+Confirm paid use separately on the connection and route. An OpenRouter budget is a local soft cap.
+Missing or stale spending data blocks a budgeted request. The key limit is the hard cap.";
 
 const ROUTE: &str = "Usage: rproxy route list [--json]
        rproxy route show NAME [--json]
        rproxy route set NAME FLAGS [--dry-run]
        rproxy route remove NAME [--dry-run]
        rproxy route target add ROUTE CONNECTION/MODEL [--weight N] [--reserve P] [--effort E] [--at N] [--saving] [--dry-run]
+       rproxy route target set ROUTE N [--weight N] [--reserve P] [--effort E] [--saving] [--dry-run]
        rproxy route target remove ROUTE N [--saving] [--dry-run]
        rproxy route target move ROUTE N POSITION [--saving] [--dry-run]
        rproxy route explain ROUTE [--mode MODE] [--protocol messages|responses] [--tools] [--json]
@@ -56,7 +59,11 @@ const ROUTE: &str = "Usage: rproxy route list [--json]
                                Percentage of such a window that one session is expected to use
 
 Targets and positions count from 1, as route show prints them. --saving selects the list for the
-saving mode. The value none returns a percentage to its default. --no-allow-paid turns paid use off.";
+saving mode. Target set changes only the flags supplied. Use weight 1 to 100 (default 1), reserve
+0 to 100 percent, or an effort such as high. Use --reserve none or --effort none to clear an override.
+The value none returns a percentage to its default. --no-allow-paid turns paid use off.
+Confirm paid use separately on the connection and route. Even in saving mode, OpenRouter can cost
+money, bound sessions can use credits and requests without a session follow the main target order.";
 
 const MODE: &str = "Usage: rproxy mode [--json]
        rproxy mode default|intelligent|spread [--all] [--dry-run]
@@ -66,7 +73,9 @@ it, unless --all makes them follow the global mode. rproxy route set NAME --mode
 
 const VALIDATE: &str = "Usage: rproxy settings validate [FILE] [--json]";
 
-const HARD_CAP: &str = "OpenRouter bills every request. monthly_budget_usd is a soft cap, because running requests can overshoot it. A limit on the OpenRouter key itself is the hard cap.";
+const CONSENT: &str = "Paid use requires separate confirmation on the connection and route.";
+const HARD_CAP: &str = "OpenRouter bills every request. monthly_budget_usd is a local soft cap. Concurrent requests can overshoot it. A configured budget blocks requests when spent or when usage is missing or stale. The key limit at OpenRouter is the hard cap.";
+const SAVING: &str = "In saving mode, new sessions skip subscriptions with no included allowance left. OpenRouter can still qualify with enough budget. Bound sessions can use credits. Requests without a session follow the main target order and can spend too.";
 
 /// `args` starts with the command: connection, route, mode or settings.
 pub async fn command(args: Vec<String>) -> Result<()> {
@@ -274,15 +283,31 @@ impl Edit {
             say("No changes.");
             return Ok(());
         }
-        let (paid, openrouter) = newly_paid(&self.before, after);
+        if let Some(note) = applies(&self.before, after) {
+            say(note);
+        }
+        if let Some(name) = route
+            && let Some(old) = self.before.routes.get(name)
+            && let Some(new) = after.routes.get(name)
+            && old
+                .all_targets()
+                .any(|target| !contains_target(new, target))
+        {
+            say(
+                "Removing a target or changing its effort can require a new session for clients bound to it.",
+            );
+        }
+        let paid = newly_paid(&self.before, after);
+        let changed_openrouter = after.connections.iter().any(|(name, c)| {
+            c.provider == ConnectionProvider::Openrouter
+                && self.before.connections.get(name) != Some(c)
+        });
+        spending_notes(after, route, changed_openrouter, !paid.is_empty());
         if !paid.is_empty() {
             say(format!(
                 "This allows {} to spend money.",
                 paid.join(" and ")
             ));
-            if openrouter {
-                say(HARD_CAP);
-            }
             if self.dry_run {
                 say("Saving it needs a confirmation, or --confirm-paid in a script.");
             } else if !self.confirmed {
@@ -298,10 +323,13 @@ impl Edit {
         }
         if self.dry_run {
             match entry {
-                Some(entry) => say(format!(
-                    "Would save {subject}: {}",
-                    serde_json::to_string_pretty(&entry)?
-                )),
+                Some(mut entry) => {
+                    redact_targets(&mut entry);
+                    say(format!(
+                        "Would save {subject}: {}",
+                        serde_json::to_string_pretty(&entry)?
+                    ));
+                }
                 None => say(format!("Would remove {subject}.")),
             }
             say("Dry run: nothing was changed.");
@@ -309,9 +337,6 @@ impl Edit {
             self.snapshot.save()?;
             let verb = if entry.is_some() { "Saved" } else { "Removed" };
             say(format!("{verb} {subject}."));
-            if let Some(note) = applies(&self.before, after) {
-                say(note);
-            }
         }
         notes.iter().for_each(say);
         if let Some(name) = route {
@@ -340,8 +365,12 @@ fn applies(before: &Settings, after: &Settings) -> Option<&'static str> {
         if same {
             continue;
         }
-        // Without the route no session can go on.
-        if new.is_none() || mode == RouteMode::Default {
+        if new.is_none() {
+            return Some(
+                "Sessions on a removed route cannot continue. Start a new session on another route.",
+            );
+        }
+        if mode == RouteMode::Default {
             each = true;
         } else {
             bound = true;
@@ -349,38 +378,55 @@ fn applies(before: &Settings, after: &Settings) -> Option<&'static str> {
     }
     match (each, bound) {
         (true, true) => Some(
-            "Changes apply from the next request on `default` routes, and to new sessions on the others.",
+            "Changes apply on the next request of unbound `default` sessions and to new sessions on other routes.",
         ),
         (true, false) => Some(
-            "Changes apply from the next request, except in sessions bound under another mode.",
+            "Changes apply on the next request of unbound `default` sessions. Bound sessions keep their target if it remains available.",
         ),
         (false, true) => Some("Changes apply to new sessions."),
         (false, false) => None,
     }
 }
 
-/// What may spend money now and could not before, and whether OpenRouter is part of it.
-fn newly_paid(before: &Settings, after: &Settings) -> (Vec<String>, bool) {
+fn spending_notes(settings: &Settings, name: Option<&str>, changed_openrouter: bool, paid: bool) {
+    let saving = name.is_some_and(|name| settings.effective_mode(name, None) == RouteMode::Saving);
+    let billed: Vec<_> = name
+        .and_then(|name| settings.routes.get(name))
+        .into_iter()
+        .flat_map(RouteConfig::all_targets)
+        .filter(|t| settings.connections[&t.connection].provider == ConnectionProvider::Openrouter)
+        .map(shown_target)
+        .collect();
+    if paid || changed_openrouter || !billed.is_empty() || saving {
+        say(CONSENT);
+    }
+    if !billed.is_empty() {
+        say(format!("Paid targets: {}", billed.join(", ")));
+    }
+    if changed_openrouter || !billed.is_empty() {
+        say(HARD_CAP);
+    }
+    if saving {
+        say(SAVING);
+    }
+}
+
+/// What may spend money now and could not before.
+fn newly_paid(before: &Settings, after: &Settings) -> Vec<String> {
     let mut names = vec![];
-    let mut openrouter = false;
-    let bills = |c: &Connection| c.provider == ConnectionProvider::Openrouter;
     for (name, connection) in &after.connections {
         let old = before.connections.get(name);
         if connection.allow_paid && !old.is_some_and(|c| c.allow_paid) {
             names.push(format!("connection {name}"));
-            openrouter |= bills(connection);
         }
     }
     for (name, route) in &after.routes {
         let old = before.routes.get(name);
         if route.allow_paid && !old.is_some_and(|r| r.allow_paid) {
             names.push(format!("route {name}"));
-            openrouter |= route
-                .all_targets()
-                .any(|t| after.connections.get(&t.connection).is_some_and(bills));
         }
     }
-    (names, openrouter)
+    names
 }
 
 fn waiting_start(connection: &str) -> String {
@@ -449,6 +495,13 @@ async fn openrouter_models(
     })
 }
 
+// Effort is part of a session binding. Weight and reserve only influence selection.
+fn contains_target(route: &RouteConfig, target: &RouteTarget) -> bool {
+    route.all_targets().any(|t| {
+        (&t.connection, &t.model, &t.effort) == (&target.connection, &target.model, &target.effort)
+    })
+}
+
 /// Warnings about new OpenRouter targets that its model list rules out, as the server
 /// would skip them. Reads the list only, and only with a key in this shell.
 async fn catalog_notes(before: &Settings, after: &Settings, name: &str) -> Vec<String> {
@@ -457,12 +510,7 @@ async fn catalog_notes(before: &Settings, after: &Settings, name: &str) -> Vec<S
     };
     let known = |target: &RouteTarget| {
         let old = before.routes.get(name);
-        old.is_some_and(|route| {
-            route.all_targets().any(|t| {
-                (&t.connection, &t.model, &t.effort)
-                    == (&target.connection, &target.model, &target.effort)
-            })
-        })
+        old.is_some_and(|route| contains_target(route, target))
     };
     let protocols: &[_] = if after.speaks_messages(name) {
         &[
@@ -507,7 +555,8 @@ async fn catalog_notes(before: &Settings, after: &Settings, name: &str) -> Vec<S
             });
             if let Err(reason) = result {
                 notes.push(format!(
-                    "Warning: OpenRouter's model list rules out {target} for {api} requests ({reason}), so the server will skip it."
+                    "Warning: OpenRouter's model list rules out {} for {api} requests ({reason}), so the server will skip it.",
+                    shown_target(target)
                 ));
             }
         }
@@ -596,7 +645,7 @@ fn users<'a>(settings: &'a Settings, connection: &str) -> Vec<&'a str> {
     let uses = |route: &RouteConfig| route.all_targets().any(|t| t.connection == connection);
     (settings.routes.iter())
         .filter(|(_, route)| uses(route))
-        .map(|(name, _)| name.as_str())
+        .map(|(name, _)| shown(name))
         .collect()
 }
 
@@ -628,8 +677,8 @@ fn connection_list(args: &Args) -> Result<()> {
         let rows: Vec<_> = connections
             .map(|(name, c)| {
                 json!({
-                    "name": name, "provider": c.provider, "profile": c.profile, "key_env": c.key_env(),
-                    "quota_group": c.quota_group, "allow_paid": c.allow_paid,
+                    "name": shown(name), "provider": c.provider, "profile": c.profile.as_deref().map(shown),
+                    "key_env": c.key_env().map(shown), "quota_group": c.quota_group.as_deref().map(shown), "allow_paid": c.allow_paid,
                     "included_only_confirmed": c.included_only_confirmed,
                     "monthly_budget_usd": c.monthly_budget_usd, "routes": users(&settings, name),
                 })
@@ -642,19 +691,19 @@ fn connection_list(args: &Args) -> Result<()> {
     for (name, c) in connections {
         let details = [
             c.profile
-                .as_ref()
-                .map(|profile| format!("profile {profile}")),
-            c.key_env().map(|key| format!("key from {key}")),
+                .as_deref()
+                .map(|profile| format!("profile {}", shown(profile))),
+            c.key_env().map(|key| format!("key from {}", shown(key))),
             c.quota_group
-                .as_ref()
-                .map(|group| format!("quota group {group}")),
+                .as_deref()
+                .map(|group| format!("quota group {}", shown(group))),
             c.allow_paid.then(|| "paid use allowed".into()),
             c.included_only_confirmed.then(|| "included only".into()),
             c.monthly_budget_usd
                 .map(|usd| format!("budget {usd} USD a month")),
         ];
         rows.push([
-            name.clone(),
+            shown(name).into(),
             word(c.provider),
             or_dash(users(&settings, name).join(", ")),
             or_dash(details.into_iter().flatten().collect::<Vec<_>>().join(", ")),
@@ -700,6 +749,9 @@ fn parse_target(settings: &Settings, input: &str) -> Result<RouteTarget> {
     let (connection, model) = input
         .split_once('/')
         .ok_or("A target has the form CONNECTION/MODEL.")?;
+    if looks_like_key(model) {
+        return Err("The model looks like an API key. Give a model ID.".into());
+    }
     if !settings.connections.contains_key(connection) {
         return Err(format!(
             "Unknown connection {}. Add it with rproxy connection add, or see rproxy connection list.",
@@ -748,7 +800,7 @@ async fn route_set(args: &[String]) -> Result<()> {
     if !targets.is_empty() {
         if !route.targets.is_empty() {
             return Err(format!(
-                "Route {name} has targets, and --target is for a route without any. Use rproxy route target add, remove or move."
+                "Route {name} has targets, and --target is for a route without any. Use rproxy route target add, set, remove or move."
             )
             .into());
         }
@@ -815,11 +867,21 @@ async fn route_target(args: &[String]) -> Result<()> {
             "--saving",
             "--dry-run",
         ],
+        "set" => &[
+            "--weight=",
+            "--reserve=",
+            "--effort=",
+            "--saving",
+            "--dry-run",
+        ],
         _ => &["--saving", "--dry-run"],
     };
     let args = Args::parse(args, known)?;
     let name = args.words.first().ok_or(ROUTE)?;
     let saving = args.has("--saving");
+    if args.value("--effort").is_some_and(looks_like_key) {
+        return Err("--effort looks like an API key. Give an effort such as high.".into());
+    }
     let mut edit = Edit::open(&args)?;
     if action == "add" && !edit.snapshot.settings.routes.contains_key(name) {
         let (seen, name) = match shown(name) {
@@ -853,6 +915,28 @@ async fn route_target(args: &[String]) -> Result<()> {
                 None => list.len(),
             };
             list.insert(at, target);
+        }
+        ("set", _) => {
+            let [_, number] = args.words(ROUTE)?;
+            let index = position(number, list.len())?;
+            if !["--weight", "--reserve", "--effort"]
+                .iter()
+                .any(|flag| args.has(flag))
+            {
+                return Err(
+                    "Give at least one target flag: --weight, --reserve or --effort.".into(),
+                );
+            }
+            let target = &mut list[index];
+            if let Some(weight) = args.number("--weight")? {
+                target.weight = weight;
+            }
+            if let Some(reserve) = args.removable_number("--reserve")? {
+                target.reserve = reserve;
+            }
+            if let Some(effort) = args.removable("--effort") {
+                target.effort = effort;
+            }
         }
         ("remove", _) => {
             let [_, number] = args.words(ROUTE)?;
@@ -888,18 +972,22 @@ fn mode_source(route: &RouteConfig) -> &'static str {
     }
 }
 
+pub(crate) fn shown_target(target: &RouteTarget) -> String {
+    format!("{}/{}", shown(&target.connection), shown_id(&target.model))
+}
+
 /// The JSON form of a route, with every field.
 fn route_json(settings: &Settings, name: &str, route: &RouteConfig) -> Value {
     let list = |targets: &[RouteTarget]| -> Vec<Value> {
         (targets.iter())
             .map(|t| {
-                json!({"connection": t.connection, "model": t.model, "effort": t.effort,
+                json!({"connection": shown(&t.connection), "model": shown_id(&t.model), "effort": t.effort.as_deref().map(shown_id),
                        "weight": t.weight, "reserve": t.reserve})
             })
             .collect()
     };
     json!({
-        "name": name, "mode": settings.effective_mode(name, None), "mode_source": mode_source(route),
+        "name": shown(name), "mode": settings.effective_mode(name, None), "mode_source": mode_source(route),
         "allow_paid": route.allow_paid, "policy": route.policy, "targets": list(&route.targets),
         "saving": route.saving.as_deref().map(list),
     })
@@ -916,9 +1004,9 @@ fn route_list(args: &Args) -> Result<()> {
     }
     let mut rows = vec![["ROUTE", "MODE", "PAID USE", "TARGETS"].map(String::from)];
     for (name, route) in &settings.routes {
-        let targets: Vec<_> = route.targets.iter().map(RouteTarget::to_string).collect();
+        let targets: Vec<_> = route.targets.iter().map(shown_target).collect();
         rows.push([
-            name.clone(),
+            shown(name).into(),
             word(settings.effective_mode(name, None)),
             if route.allow_paid { "allowed" } else { "no" }.into(),
             or_dash(targets.join(", ")),
@@ -938,7 +1026,7 @@ fn route_show(args: &Args) -> Result<()> {
         return Ok(());
     }
     let p = &route.policy;
-    say(format!("Route {name}"));
+    say(format!("Route {}", shown(name)));
     let mode = word(settings.effective_mode(name, None));
     say(format!("  mode: {mode} ({})", mode_source(route)));
     let paid = if route.allow_paid { "allowed" } else { "no" };
@@ -959,12 +1047,17 @@ fn route_show(args: &Args) -> Result<()> {
     let list = |title: &str, targets: &[RouteTarget]| {
         say(format!("  {title}:"));
         for (i, target) in targets.iter().enumerate() {
-            let mut line = format!("    {}. {target}  weight {}", i + 1, target.weight);
+            let mut line = format!(
+                "    {}. {}  weight {}",
+                i + 1,
+                shown_target(target),
+                target.weight
+            );
             if let Some(reserve) = target.reserve {
                 line += &format!(", reserve {reserve}%");
             }
             if let Some(effort) = &target.effort {
-                line += &format!(", effort {effort}");
+                line += &format!(", effort {}", shown_id(effort));
             }
             say(line);
         }
@@ -977,6 +1070,7 @@ fn route_show(args: &Args) -> Result<()> {
     if let Some(saving) = &route.saving {
         list("saving", saving);
     }
+    spending_notes(&settings, Some(name), false, route.allow_paid);
     Ok(())
 }
 
@@ -1032,7 +1126,7 @@ fn mode_show(args: &Args) -> Result<()> {
     if args.has("--json") {
         let rows: Vec<_> = (settings.routes.iter())
             .map(|(name, route)| {
-                json!({"name": name, "mode": settings.effective_mode(name, None),
+                json!({"name": shown(name), "mode": settings.effective_mode(name, None),
                        "mode_source": mode_source(route)})
             })
             .collect();
@@ -1043,7 +1137,7 @@ fn mode_show(args: &Args) -> Result<()> {
     let mut rows = vec![["ROUTE", "MODE", "FROM"].map(String::from)];
     for (name, route) in &settings.routes {
         let mode = word(settings.effective_mode(name, None));
-        rows.push([name.clone(), mode, mode_source(route).into()]);
+        rows.push([shown(name).into(), mode, mode_source(route).into()]);
     }
     table(&rows);
     Ok(())

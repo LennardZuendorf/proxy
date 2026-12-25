@@ -126,9 +126,14 @@ These commands check and change the result. Add `--dry-run` to a change to previ
 rproxy settings validate
 rproxy route list
 rproxy route show genius
+rproxy route target set genius 1 --reserve 20 --weight 3 --effort high --dry-run
 rproxy route target move genius 2 1 --dry-run
 rproxy settings test genius
 ```
+
+`route target set` changes only the fields you give it, even on a route with one target. Use the number from `route show`, starting at 1. Add `--saving` to edit the separate saving list, for example `rproxy route target set genius 1 --saving --reserve 25` if that list exists. Use `--reserve none` to inherit the route reserve, `--effort none` to clear the effort override and `--weight 1` to restore the default weight. Weights range from 1 to 100 and apply in `spread`. Changing effort can require a new session for clients bound to that target.
+
+Dry runs preview the effect on sessions without writing settings. Changes take effect without restarting the server. An unbound `default` session can use the new order on its next request.
 
 `settings test` sends one short request through the running server, which counts toward your usage. `rproxy alias set` remains as a shortcut for routes with at most two targets, and `rproxy settings` opens a menu.
 
@@ -167,9 +172,9 @@ In `default`, a session whose history cannot move goes on at the target that las
 
 ### Usage and paid use
 
-The server reads usage in the background: Meridian and Ollama Cloud every 60 seconds, OpenCode Go and OpenRouter every 30. A reading older than 120 seconds counts as unknown. `rproxy quota` shows what it last read.
+The server reads usage in the background every 60 seconds for Meridian and Ollama Cloud and every 30 seconds for OpenCode Go and OpenRouter. A reading older than 120 seconds counts as unknown. `rproxy quota` shows remaining allowance, reset time and reading age for each window. `rproxy route explain genius` shows the decision and reasons, then reads cached usage for the candidate connections. Both commands accept `--json`.
 
-Use that rproxy knows to cost extra money needs `allow_paid` on both the connection and the route.
+Paid use requires `--allow-paid` on both the connection and the route. Confirm each separately at the prompt or pass `--confirm-paid` on each command in a script.
 
 - **Claude and ChatGPT** usage comes from Meridian 1.83.0 or newer. A ChatGPT seat whose plan is used up can go on with purchased credits, so rproxy refuses it without paid consent, unless its credits policy in Meridian is `never`. A used-up plan counts as used up until it resets or a newer reading shows usage left, even if later readings fail. After a restart of the server, rproxy does not know about it until the first reading.
 - **Unknown usage** does not stop Claude and ChatGPT targets in `default`, `intelligent` and `spread`. `saving` does not use them until their usage is known.

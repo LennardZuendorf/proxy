@@ -1103,7 +1103,8 @@ pub async fn run(client: Option<&str>, dry_run: bool) -> Result<()> {
     println!("Registered {selected}. Restart the client to load the plugin.");
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         println!("Run rproxy provider connect to map providers.");
-        println!("Scripted preview: rproxy alias set genius --primary meridian/opus --dry-run");
+        println!("Scripted preview: rproxy alias set genius --primary meridian/fable --dry-run");
+        println!("Scripted preview: rproxy alias set smart --primary meridian/opus --dry-run");
         return Ok(());
     }
     let setup: Result<()> = async {

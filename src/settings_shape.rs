@@ -30,6 +30,30 @@ pub(crate) fn shown(name: &str) -> &str {
     if harmless(name) { name } else { HIDDEN }
 }
 
+/// Model IDs can contain slashes and colons that a connection name cannot.
+pub(crate) fn shown_id(id: &str) -> &str {
+    if looks_like_key(id) { HIDDEN } else { id }
+}
+
+/// Redact display copies only. Never change a target used to select or save a route.
+pub(crate) fn redact_targets(value: &mut Value) {
+    match value {
+        Value::Array(rows) => rows.iter_mut().for_each(redact_targets),
+        Value::Object(fields) => {
+            for (field, entry) in fields {
+                if matches!(field.as_str(), "alias" | "connection" | "model" | "effort")
+                    && entry.as_str().is_some_and(looks_like_key)
+                {
+                    *entry = HIDDEN.into();
+                } else {
+                    redact_targets(entry);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Read a file of this shape. `shape` must describe what `T` accepts.
 pub(crate) fn read<T: DeserializeOwned>(data: &[u8], shape: &Shape) -> io::Result<T> {
     let value = value(data)?;
@@ -51,13 +75,9 @@ pub(crate) fn read<T: DeserializeOwned>(data: &[u8], shape: &Shape) -> io::Resul
     })
 }
 
-/// The file as a JSON object. The text of a syntax error is serde's own, without any of
-/// the file.
+/// Keep the error location without forwarding raw parser diagnostics.
 pub(crate) fn value(data: &[u8]) -> io::Result<Value> {
     let value: Value = serde_json::from_slice(data).map_err(|error| {
-        if error.is_syntax() || error.is_eof() {
-            return error.into();
-        }
         let (line, column) = (error.line(), error.column());
         invalid(format!("invalid JSON at line {line} column {column}"))
     })?;
