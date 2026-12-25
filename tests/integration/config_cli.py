@@ -37,7 +37,7 @@ EXAMPLE = {
         'smart': {'targets': []},
     },
 }
-README = Path(__file__).resolve().parents[2] / 'README.md'
+VERSIONS_GUIDE = Path(__file__).resolve().parents[2] / 'docs/versions.md'
 OLD = {'aliases': {'genius': {'primary': {'provider': 'meridian', 'model': 'opus'}}}}
 NEW_SESSIONS = 'Changes apply to new sessions.'
 NEXT_REQUEST = 'Changes apply on the next request of unbound `default` sessions. Bound sessions keep their target if it remains available.'
@@ -178,11 +178,11 @@ def when_changes_apply(binary):
                 assert seen == ([expected] if expected else []), (args, output)
 
 
-def readme(binary):
-    """The README's settings file is valid, and the commands below it write the same settings."""
-    blocks = re.findall(r'^```(\w+)\n(.*?)^```$', README.read_text(), re.M | re.S)
+def guide_example(binary):
+    """The versions guide's settings and shell examples create the same configuration."""
+    blocks = re.findall(r'^```(\w+)\n(.*?)^```$', VERSIONS_GUIDE.read_text(), re.M | re.S)
     found = [i for i, (kind, text) in enumerate(blocks) if kind == 'json' and '"version"' in text]
-    assert len(found) == 1, f'expected one settings example in {README}, found {len(found)}'
+    assert len(found) == 1, f'expected one settings example in {VERSIONS_GUIDE}, found {len(found)}'
     text = blocks[found[0]][1]
     with cli(binary) as c:
         path = c.path.parent.parent / 'example.json'
@@ -393,6 +393,21 @@ def legacy_output(binary):
             assert 'SYNTHETIC' not in c.ok(*args), args
         assert [m['id'] for m in c.json('aliases')['aliases']] == []
         assert [m['id'] for m in json.loads(c.ok('aliases', '--catalog'))['models']] == ['test']
+        c.write({
+            'aliases': {
+                'genius': {'primary': {'provider': 'meridian', 'model': KEYS[0]}},
+                'shadowed': {'primary': {'provider': 'meridian', 'model': KEYS[1]},
+                             'fallback': {'provider': 'meridian', 'model': KEYS[0]}},
+            },
+            'connections': {'m': {'provider': 'meridian'}},
+            'routes': {'shadowed': {'preferred': [{'connection': 'm', 'model': 'opus', 'effort': KEYS[1]}]}},
+        })
+        before = c.bytes()
+        preview = c.ok('settings', 'migrate', '--dry-run')
+        assert 'SYNTHETIC' not in preview
+        assert 'Dropped: alias shadowed (meridian/(name not shown), meridian/(name not shown))' in preview
+        assert 'm/opus (effort (name not shown))' in preview
+        assert c.bytes() == before
         c.write({'version': 1, 'connections': {'m': {'provider': 'meridian'}}, 'routes': {
             'only': {'targets': [{'connection': 'm', 'model': KEYS[0], 'effort': KEYS[1]}]}}})
         before = c.bytes()
@@ -1009,7 +1024,7 @@ def openrouter_catalog(binary):
 
 if __name__ == '__main__':
     program = os.path.abspath(sys.argv[1])
-    scenarios = (example, when_changes_apply, readme, targets, edit_target, connections, typed_keys, legacy_output,
+    scenarios = (example, when_changes_apply, guide_example, targets, edit_target, connections, typed_keys, legacy_output,
                  parser_errors, keys_in_files, routes, modes, dry_run, paid, spending_preview, concurrent, validate,
                  old_format, json_output, help_text, installer_hint, closed_output, running_server, live_edits, quota,
                  blocked, openrouter_catalog)
