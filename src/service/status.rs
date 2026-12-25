@@ -108,6 +108,8 @@ struct Lifecycle {
     generation: u64,
     #[serde(default)]
     explicitly_stopped: bool,
+    #[serde(default)]
+    can_start: serde_json::Value,
     #[serde(flatten)]
     service: crate::status::Service,
 }
@@ -121,6 +123,9 @@ impl Lifecycle {
         if report.explicitly_stopped {
             report.service.state = State::Stopped;
             report.service.retry_at_ms = None;
+        } else if report.service.state == State::Failed && report.can_start.as_bool() == Some(true)
+        {
+            report.service.can_start = Some(true);
         }
         Ok(report)
     }

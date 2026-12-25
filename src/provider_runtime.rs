@@ -270,6 +270,7 @@ pub enum NativeUsage {
     Known {
         profile: String,
         no_credits: bool,
+        observed_at: SystemTime,
         snapshot: QuotaSnapshot,
         /// A request may cost purchased credits.
         spends: bool,
@@ -395,6 +396,17 @@ impl MeridianUsage {
         let current = self.current(now);
         use crate::named_routes::{CreditRisk, native_reading};
         let usage = self.reading(connection, &spec.model, now, true);
+        // The policy can authorize a request even when there are no windows to age.
+        let policy_expiry = match &usage {
+            NativeUsage::Known {
+                no_credits: true,
+                observed_at,
+                ..
+            } if current && !paid && crate::settings::is_gpt(&spec.model) => {
+                Some(*observed_at + USAGE_LIFETIME + Duration::from_nanos(1))
+            }
+            _ => None,
+        };
         let account = match &usage {
             // The dispatcher pins the sole known seat before checking credit risk.
             NativeUsage::Known { profile, .. } => meridian_account(profile),
@@ -429,7 +441,7 @@ impl MeridianUsage {
         Some(CachedUsage {
             snapshot,
             risk,
-            assessment_expiry,
+            assessment_expiry: assessment_expiry.into_iter().chain(policy_expiry).min(),
         })
     }
 
@@ -459,6 +471,7 @@ impl MeridianUsage {
         };
         NativeUsage::Known {
             profile: profile.id.clone(),
+            observed_at: seen.observed_at,
             no_credits: profile.credits == CreditsPolicy::Never
                 && profile.problem.is_none()
                 && now.duration_since(seen.observed_at).unwrap_or_default() <= USAGE_LIFETIME,
@@ -1357,6 +1370,32 @@ mod tests {
             assert_eq!(expired.targets[0].waiting_for_usage, None);
             runtime.meridian.write().unwrap().forget_reading(now);
         }
+    }
+
+    #[test]
+    fn status_expires_no_credit_policy_without_windows() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1800);
+        let seats = json!([{"id":"a", "type":"chatgpt", "fetchedAt":1681000,
+                            "creditsPolicy":"never", "windows":[]}]);
+        let (runtime, cfg) = gpt_status_fixture(now, seats);
+        let project = |at| {
+            runtime
+                .projection(&cfg, &HashMap::new(), &QuotaCache::default(), at)
+                .unwrap()
+        };
+        let projection = project(now);
+        let boundary = now + Duration::from_secs(1);
+        let view = projection.view(boundary).unwrap();
+        assert_eq!(view.targets[0].waiting_for_usage, Some(false));
+        assert_eq!(view.expires_at_ms, Some(1801001));
+        let later = boundary + Duration::from_millis(1);
+        assert_eq!(
+            projection.view(later).unwrap().targets[0].waiting_for_usage,
+            None
+        );
+        let refreshed = project(later).view(later).unwrap();
+        assert_eq!(refreshed.targets[0].waiting_for_usage, Some(true));
+        assert_eq!(refreshed.targets[1].waiting_for_usage, Some(false));
     }
 
     #[test]

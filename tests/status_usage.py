@@ -56,8 +56,8 @@ def waiting_is_not_stopped(binary):
         assert free['waiting_for_usage'] and not paid['waiting_for_usage']
         assert free['private_ordinal'] == 1 and paid['private_ordinal'] == 2
         assert opus['position'] == 2 and opus['list'] == 'main' and opus['blocked']
-        assert auto['position'] == 1 and auto['list'] == 'saving' and not auto['blocked']
-        assert len(opus['windows']) == 3 and len(auto['windows']) == 2
+        assert auto['position'] == 1 and auto['list'] == 'saving' and auto['blocked']
+        assert len(opus['windows']) == 3 and auto['windows'] == opus['windows']
         assert auto['observed_at_ms'] == sample['fetchedAt']
         assert no_budget['freshness'] == 'unavailable' and not no_budget['waiting_for_usage']
         assert big['windows'][0]['remaining_percent'] == 50 and not big['blocked']

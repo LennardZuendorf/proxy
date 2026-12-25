@@ -156,27 +156,34 @@ def main(binary):
                 return json.dumps({'state': state, 'protocol': 1, 'generation': gen,
                                    'version': [0, 3, 0], 'supervised': True,
                                    'extra': 'private-failure', **fields}).encode()
-            peer('supervisor', [report('recovering', retry_at_ms=123)], 'recovering')
+            retry = peer('retry', [report('failed', can_start=True)], 'failed')
+            assert retry['service']['can_start'] is True
+            for fields in ({}, {'can_start': False}, {'can_start': 'true'}, {'can_start': 1}):
+                failed = peer('no retry', [report('failed', **fields)], 'failed')
+                assert 'can_start' not in failed['service']
+            pending = peer('supervisor', [report('recovering', retry_at_ms=123, can_start=True)], 'recovering')
+            assert 'can_start' not in pending['service']
             peer('unknown protocol', [report(protocol=2)])
             peer('stale running', [report(), b'', b'B'])
             peer('silent readiness', [report(), b'', None])
             peer('confirmed', [report(), b'', b'R', report()], 'running', b'SJ?S')
             worker = json.dumps({'schema_version': 1, 'observed_at_ms': int(time.time()*1000),
                                  'service': {'state': 'running'}, 'recent_routes': []}).encode()
-            stopped = peer('explicit stop', [report(), worker, report(explicitly_stopped=True)],
+            stopped = peer('explicit stop', [report(), worker, report('failed', explicitly_stopped=True, can_start=True)],
                            'stopped', b'SJS')
-            assert 'recent_routes' not in stopped
+            assert 'recent_routes' not in stopped and 'can_start' not in stopped['service']
             consistent = peer('recheck', [report(), worker, report(gen=2), worker, report(gen=2)],
                               'running', b'SJSJS')
             assert consistent['recent_routes'] == []
             peer('mismatch', [report(), worker, report(gen=2), worker, report(gen=3)], None, b'SJSJS')
             for state in ('starting', 'running', 'recovering', 'failed', 'stopped'):
                 fixture = {'schema_version': 1, 'observed_at_ms': int(time.time()*1000),
-                           'service': {'state': state, 'last_failure': {'code': 'worker_exited',
+                           'service': {'state': state, 'can_start': True, 'last_failure': {'code': 'worker_exited',
                                        'at_ms': 123, 'message': 'private-failure'}},
                            'recent_routes': [{'alias': 'private-key', 'model': root,
                                               'provider': 'private-key', 'reason': 'private-prompt', 'at_ms': 43}]}
                 data = peer('fixture '+state, [b'', json.dumps(fixture).encode()], state)
+                assert 'can_start' not in data['service']
                 assert data['service']['last_failure'] == {'code': 'unexpected_exit', 'at_ms': 123}
                 assert ('recent_routes' in data) == (state == 'running')
         assert not pids(home)

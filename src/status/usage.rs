@@ -72,6 +72,20 @@ impl QuotaProjection {
                         return Some(projection);
                     }
                     let connection = settings.connections.get(&spec.connection)?;
+                    // Meridian resolves auto only to Opus. Apply its family limits
+                    // without issuing a catalog probe during a status read.
+                    let resolved;
+                    let spec = if connection.provider == ConnectionProvider::Meridian
+                        && spec.model == "auto"
+                    {
+                        resolved = RouteTarget {
+                            model: "opus".into(),
+                            ..spec.clone()
+                        };
+                        &resolved
+                    } else {
+                        spec
+                    };
                     let paid = connection.allow_paid && route.allow_paid;
                     let mode = if list == "saving" {
                         RouteMode::Saving

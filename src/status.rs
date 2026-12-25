@@ -73,6 +73,9 @@ pub(crate) struct Failure {
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Service {
     pub state: State,
+    // Only the supervisor can authorize retry. Never trust a worker snapshot.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub can_start: Option<bool>,
     #[serde(
         default,
         deserialize_with = "optional",
@@ -129,6 +132,7 @@ impl Snapshot {
             observed_at_ms: millis(SystemTime::now()).unwrap_or_default(),
             service: Service {
                 state,
+                can_start: None,
                 last_failure: None,
                 retry_at_ms: None,
             },

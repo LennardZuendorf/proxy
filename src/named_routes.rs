@@ -2296,6 +2296,7 @@ mod tests {
         let known = |snapshot| NativeUsage::Known {
             profile: "fixture".into(),
             no_credits: false,
+            observed_at: now,
             snapshot,
             spends: true,
         };
