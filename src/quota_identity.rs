@@ -21,7 +21,7 @@ fn output(
     transports: Value,
 ) {
     crate::say(
-        json!({"connection":connection,"adapter_version":env!("CARGO_PKG_VERSION"),"status":status,"evidence":evidence,"reason":reason,"windows":windows,"transports":transports}),
+        json!({"connection":shown(connection),"adapter_version":env!("CARGO_PKG_VERSION"),"status":status,"evidence":evidence,"reason":reason,"windows":windows,"transports":transports}),
     );
 }
 async fn inference(connection: &HostedConnection, protocol: Protocol, model: &str) -> bool {
@@ -172,17 +172,27 @@ Without verify, show the usage that the running server last read for each connec
 makes one read-only check itself, and needs no running server.";
 
 /// The usage that the running server has cached.
-async fn show(as_json: bool) -> Result<(), Box<dyn Error>> {
-    let value = crate::route_cli::ask(
+pub(crate) async fn cached() -> Result<Value, Box<dyn Error>> {
+    crate::route_cli::ask(
         "/internal/quota",
         "Reading usage",
         "No running server, so there is no usage to show. Run rproxy start, or check one connection with rproxy quota verify CONNECTION --json.",
     )
-    .await?;
+    .await
+}
+
+async fn show(as_json: bool) -> Result<(), Box<dyn Error>> {
+    let mut value = cached().await?;
+    crate::settings_shape::redact_targets(&mut value);
     if as_json {
         crate::say(value);
-        return Ok(());
+    } else {
+        table(&value);
     }
+    Ok(())
+}
+
+pub(crate) fn table(value: &Value) {
     let text = |value: &Value| {
         let text = value.as_str().unwrap_or("unknown");
         text.escape_default().to_string()
@@ -224,7 +234,7 @@ async fn show(as_json: bool) -> Result<(), Box<dyn Error>> {
                 remaining.into(),
                 reset.into(),
                 age,
-                state,
+                state.clone(),
             ]);
         }
         for window in windows {
@@ -245,13 +255,16 @@ async fn show(as_json: bool) -> Result<(), Box<dyn Error>> {
                 window["age_seconds"]
                     .as_u64()
                     .map_or("unknown".into(), |age| format!("{age}s")),
-                text(&window["state"]),
+                if row["state"] == "stale" && window["state"] == "stale" {
+                    state.clone()
+                } else {
+                    text(&window["state"])
+                },
             ]);
         }
     }
     crate::config_cli::table(&rows);
     notes.iter().for_each(crate::say);
-    Ok(())
 }
 
 /// One decimal at most. What is left of nearly nothing does not look like nothing.

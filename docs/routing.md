@@ -100,8 +100,23 @@ rproxy route target add smart office/haiku --saving --reserve 20
 rproxy route explain smart --mode saving
 ```
 
-Check `rproxy route --help` for target weights, effort and reserve flags.
-Use `--saving` with target operations to modify the separate saving list.
+Use `target set` to change only the fields you specify, even on a route
+with one target. Add `--saving` to number targets from the saving list.
+
+```sh
+rproxy route target set smart 1 --reserve 20 --weight 3 --effort high --dry-run
+rproxy route target set smart 1 --saving --reserve 25 --dry-run
+```
+
+Use `--reserve none` to inherit the route reserve and `--effort none` to
+clear the effort override. Weights range from 1 to 100 and apply in
+`spread`. Use `--weight 1` to restore the default.
+
+Dry runs preview the effect on sessions without writing settings. Omit
+`--dry-run` to apply the edit without restarting the server. An unbound
+`default` session can use the new order on its next request. Changing
+effort can require a new session for clients bound to that target.
+
 The `alias set` shortcut edits at most two main targets. The full route
 commands handle longer lists.
 

@@ -3,7 +3,7 @@ use std::{error::Error, ffi::OsString, time::Duration};
 use rig_reqwest::reqwest::{self, Url};
 use serde_json::Value;
 
-use crate::say;
+use crate::{quota_identity, say, settings_shape::redact_targets};
 
 const USAGE: &str = "Usage: rproxy route explain ROUTE [--mode MODE] [--protocol messages|responses] [--tools] [--json] | rproxy route sessions [--json]";
 
@@ -107,12 +107,32 @@ pub async fn command(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn
         return crate::config_cli::command(args).await;
     }
     let cmd = parse(args.into_iter())?;
-    let value = ask(
+    let mut value = ask(
         &cmd.path(),
         "Route diagnostics",
         "Route diagnostics unavailable: daemon is not reachable.",
     )
     .await?;
+    // Keep connection-wide readings separate from the daemon's per-model decision.
+    // Join on the original names before hiding key-like legacy IDs.
+    if let Some(candidates) = value["candidates"]
+        .as_array()
+        .filter(|rows| !rows.is_empty())
+    {
+        let usage = quota_identity::cached().await.ok();
+        let mut connections = usage
+            .and_then(|mut data| data.get_mut("connections").map(Value::take))
+            .unwrap_or_default();
+        if let Some(rows) = connections.as_array_mut() {
+            rows.retain(|row| {
+                candidates
+                    .iter()
+                    .any(|c| c["connection"] == row["connection"])
+            });
+        }
+        value["connections"] = connections;
+    }
+    redact_targets(&mut value);
     if cmd.json {
         say(value);
     } else if cmd.alias.is_some() {
@@ -201,6 +221,17 @@ fn explain(value: &Value) -> Result<(), Box<dyn Error>> {
             line += &format!(". {note}");
         }
         say(line);
+    }
+    if !rows.is_empty() {
+        if value["connections"]
+            .as_array()
+            .is_some_and(|c| !c.is_empty())
+        {
+            say("Cached usage by connection");
+            quota_identity::table(value);
+        } else {
+            say("Connection usage unknown. Run rproxy quota to check the server.");
+        }
     }
     Ok(())
 }

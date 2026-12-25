@@ -203,7 +203,8 @@ A manual quota check does not set a spending limit.
   connection and the route need `--allow-paid`. For an existing cloud
   route, `rproxy connection set cloud --allow-paid` and
   `rproxy route set cloud-code --allow-paid` **enable charges** after
-  confirmation. Use `--no-allow-paid` on either to revoke that permission.
+  confirmation. In scripts, pass `--confirm-paid` on each command to
+  confirm both decisions. Use `--no-allow-paid` on either to revoke that permission.
 - **ChatGPT via Meridian.** Without both permissions, use a selected seat
   with fresh included allowance for the applicable windows or a fresh
   policy that rules out credits. Startup, stale or partial readings, and
@@ -230,7 +231,8 @@ A manual quota check does not set a spending limit.
 3. **Inspect the running preview server.** Run `rproxy quota` for remaining
    usage, window, reset and age where available. Readings older than 120
    seconds are stale. `rproxy route explain coding --protocol responses`
-   previews a choice from cache without sending a prompt.
+   previews a choice and explains each candidate using cached readings
+   without sending a prompt. Both commands accept `--json`.
 4. **Test a model only if you accept the cost.** `rproxy settings test genius`
    sends a short prompt through the running server and **may cost money**.
    Substitute your route name. Release and earlier main accept aliases only. Preview sends

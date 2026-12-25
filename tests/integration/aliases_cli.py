@@ -189,7 +189,8 @@ with tempfile.TemporaryDirectory() as home:
     home = Path(home)
     path = home / 'rproxy/settings.json'
     path.parent.mkdir()
-    aliases = {f'{i:04d}'+('a'*116): {'primary': {'provider': 'meridian', 'model': 'fixture'}}
+    # Keep the 120-character IDs distinct without matching the key-like ID filter.
+    aliases = {('a'*116)+f'{i:04d}': {'primary': {'provider': 'meridian', 'model': 'fixture'}}
                for i in range(2300)}
     path.write_text(json.dumps({'aliases': aliases}))
     env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home), PROXY_ADDR='127.0.0.1:8788')

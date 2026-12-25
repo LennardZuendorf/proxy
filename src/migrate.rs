@@ -1,10 +1,13 @@
 //! `rproxy settings migrate`: turns a 0.3.0 file into a version 1 file and
 //! renames the tiers. Nothing is written before the user has seen the result.
 use crate::{
+    config_cli::shown_target,
     menu::prompt,
     service,
-    settings::{self, ConnectionProvider, RouteConfig, RouteMode, RouteTarget, Settings, Snapshot},
-    settings_shape::shown,
+    settings::{
+        self, ConnectionProvider, RouteConfig, RouteMode, RouteTarget, Settings, Snapshot, Target,
+    },
+    settings_shape::{shown, shown_id},
     settings_v0,
 };
 use std::{
@@ -87,6 +90,10 @@ impl Compared {
     }
 }
 
+fn shown_alias_target(target: &Target) -> String {
+    format!("{}/{}", target.provider, shown_id(&target.model))
+}
+
 /// Everything that decides which model answers and whether it may cost money.
 fn describe(settings: &Settings, name: &str, route: &RouteConfig) -> String {
     let list = |targets: &[RouteTarget]| {
@@ -98,11 +105,11 @@ fn describe(settings: &Settings, name: &str, route: &RouteConfig) -> String {
                     .is_v0_alias(name)
                     .then(|| settings.shorthand(target));
                 let mut text = match short.flatten() {
-                    Some(short) => short.to_string(),
-                    None => target.to_string(),
+                    Some(short) => shown_alias_target(&short),
+                    None => shown_target(target),
                 };
                 if let Some(effort) = &target.effort {
-                    text += &format!(" (effort {effort})");
+                    text += &format!(" (effort {})", shown_id(effort));
                 }
                 text
             })
@@ -138,7 +145,7 @@ impl fmt::Display for Change {
         let text = |served: &Option<String>| served.clone().unwrap_or_else(|| UNMAPPED.into());
         match self {
             Self::Route { name, from, served } => {
-                write!(out, "{name}")?;
+                write!(out, "{}", shown(name))?;
                 if let Some(from) = from {
                     write!(out, " (from {from})")?;
                 }
@@ -246,9 +253,13 @@ pub fn plan(old: &settings_v0::Settings) -> Result<Plan, Conflict> {
         let tier = settings_v0::DEFAULT_ALIASES.iter().any(|(t, _)| t == name);
         let reason = match &alias.primary {
             Some(primary) if old.routes.contains_key(name) => {
-                let fallback = alias.fallback.iter().map(|t| format!(", {t}"));
+                let fallback = alias
+                    .fallback
+                    .iter()
+                    .map(|t| format!(", {}", shown_alias_target(t)));
                 format!(
-                    " ({primary}{}), because the route of the same name hides it.",
+                    " ({}{}), because the route of the same name hides it.",
+                    shown_alias_target(primary),
                     fallback.collect::<String>()
                 )
             }

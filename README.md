@@ -118,9 +118,10 @@ with your provider.
 
 ## Tiers and fallback
 
-Homebrew v0.3.0 starts with four aliases for different tiers of work. Map `ultra`,
-`genius`, `responsive` and `efficient` to the models you prefer, then
-choose a tier in your agent. Only mapped names appear.
+Builds with version 1 settings start with four tiers. Map `genius`, `smart`,
+`responsive` and `efficient` to the models you prefer. Only mapped names
+appear in your agent. For the older `ultra` and `genius` tiers, see
+[the upgrade mapping](docs/upgrade.md#solid-base-preview).
 
 If you mapped `genius` to Sonnet above and `rproxy models` lists `haiku`,
 give Genius a fallback and check the mapping.
@@ -130,13 +131,14 @@ rproxy alias set genius --fallback meridian/haiku
 rproxy aliases
 ```
 
-If the primary is busy or temporarily unavailable, Proxy can try the
-fallback once before the reply starts. Each new request starts with the
-primary. Remove the fallback with `rproxy alias set genius --no-fallback`.
+In the default mode, each request starts with the primary. If it is busy or
+temporarily unavailable, Proxy can try the fallback before the reply starts.
+Remove it with `rproxy alias set genius --no-fallback`.
 
 Adding ChatGPT to either position switches the alias to the Responses API.
 Reload OMP or OpenCode and start a new conversation. [Learn how fallback works](docs/routing.md#aliases).
-Builds with version 1 settings use [ordered routes and the new tier names](docs/routing.md#solid-base-preview).
+The [routing guide](docs/routing.md#solid-base-preview) covers longer
+target lists, modes and target edits.
 
 ## Help
 
