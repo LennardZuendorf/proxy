@@ -1,0 +1,150 @@
+# Upgrade from v0.3.0
+
+[Proxy](../README.md) · [Agents](agents.md) · [Providers](providers.md) · [Routing](routing.md)
+
+**A client set to `genius` can start using a different model.** If you
+want to keep the former Genius model after migration, select `smart`.
+
+| Before | After |
+| --- | --- |
+| `ultra` | `genius` |
+| `genius` | `smart` |
+| `responsive` and `efficient` | Same names |
+| No mapped `ultra` | The old Genius mapping goes to both `genius` and `smart` |
+
+This guide covers moving to the **[Solid base preview](../README.md#build-from-source)**.
+Neither Homebrew v0.3.0 nor the earlier build at `cd90d19` has a migration command. For ordinary Homebrew updates,
+finish active streams, run `rproxy stop` before `brew upgrade LennardZuendorf/tap/rproxy`,
+then check the installed version. If you are still on v0.3.0, run
+`rproxy start` and reinstall plugins if the executable path changed.
+Stop the server before uninstalling too.
+
+## Before you switch
+
+1. Save **the path to the v0.3.0 executable** with `command -v rproxy`.
+   Keep the release installed while trying a [separate build](../README.md#build-from-source).
+   Record the old mappings with `rproxy aliases`. For release plugins,
+   `rproxy aliases --json` is the discovery feed.
+2. Close agents and finish active streams. Run `rproxy stop` for each
+   `PROXY_ADDR` using this configuration. A migration can only restart
+   the instance at the current address.
+3. Keep private backups of the files below, including any client settings
+   that registration will change. Preserve file permissions. The automatic
+   backup covers only `settings.json`.
+
+| Save if present | Default location |
+| --- | --- |
+| Settings and session bindings | `${XDG_CONFIG_HOME:-$HOME/.config}/rproxy/settings.json` and `session-routes.json` beside it |
+| Managed plugin packages, as a directory | `${XDG_DATA_HOME:-$HOME/.local/share}/rproxy/plugins` |
+| Client registrations | [Agent settings](agents.md#static-connect), plugin registrations and any generated Codex profile |
+
+## Preview and migrate
+
+Select the preview binary on `PATH`. Both builds can print `0.3.0`.
+Check for `settings migrate` in help, then inspect the proposed changes.
+
+```sh
+command -v rproxy
+rproxy --help
+rproxy aliases --json
+rproxy settings migrate --dry-run
+```
+
+An unversioned file keeps its old names until you confirm. Starting the
+preview server alone leaves the file unchanged. If you have no existing
+settings, [map a provider](providers.md) instead. The old `GENIUS_MODEL`
+and `CHATGPT_MODEL` variables do not populate a fresh configuration.
+
+- Check targets, protocols and dropped entries. A named route wins over
+  an alias with the same ID. The displaced mapping remains in the backup.
+- A primary and fallback become ordered targets with explicit `default`
+  mode. Existing saving lists and Meridian `auto` are preserved. A longer
+  route can try more than one fallback before output.
+- Resolve a custom `smart`, a multi-target `pinned` route or `auto` on a
+  built-in ChatGPT connection before retrying. Review the preview again.
+
+To save, run `rproxy settings migrate` in a terminal and confirm. Use
+`--yes` only in a script after checking the preview. The command keeps
+`settings.v0.TIME.json` beside the new file and writes version 1 once.
+Keep the printed backup path.
+
+**If a server is running**, migration ends active streams and attempts
+a background restart with the current shell’s environment. A missing
+required key can block migration. Check the saved file and mappings
+before launching any agents.
+
+```sh
+rproxy settings validate
+rproxy route list
+rproxy aliases --catalog
+```
+
+If you stopped the server, restore the provider environment and run
+`rproxy start`. Check `rproxy status` for
+`rproxy is running`.
+
+## Refresh your agents
+
+Refresh **each installed plugin** using the new binary before reopening
+your agents. Old installations can point at the old executable. Their
+`aliases --json` feed can also omit routes with profiles, saving lists,
+hosted targets or more than two targets.
+
+- **OMP, OpenCode or Pi.** Follow the [plugin instructions](agents.md)
+  for each agent you use. For example, preview `rproxy install omp --dry-run`
+  and run `rproxy install omp </dev/null` to keep your mappings. Restart
+  the client and compare its list with `rproxy aliases --catalog`.
+- **Static clients.** Run [Connect](agents.md#static-connect) again and
+  restart the client. Check the selected default in Claude Code.
+- **Codex.** If you have a preview profile, run `rproxy install codex --dry-run`
+  and `rproxy install codex` again. Verify the selected route.
+
+Start new conversations for `ultra` and `genius`. The preview accepts
+`ultra` as a hidden name for `genius` during the transition. Update saved
+defaults and scripts now. Check `rproxy route show smart` and `rproxy quota`
+before a new prompt. **Any model test may spend money.**
+
+## Recover or roll back
+
+**If saving failed**, check the message, `rproxy status` and the current
+file before retrying. Correct the path, permissions or concurrent edit.
+**If saving succeeded and startup failed**, the settings are already
+version 1. Check `rproxy settings validate`, provider variables and the
+listener address. Retry `rproxy start`, then `rproxy status`. Running
+`rproxy` in the foreground can expose the startup error.
+
+To return to v0.3.0, close agents, stop the preview and keep copies of
+your newer settings and bindings. The old binary cannot use version 1
+settings and may reject the new session store. The following example
+preserves the current files in a new directory before restoring the old
+settings. **Replace `TIME` with the number in your backup filename.**
+
+```sh
+(
+  set -e
+  rproxy stop
+  cd "${XDG_CONFIG_HOME:-$HOME/.config}/rproxy"
+  backup=settings.v0.TIME.json
+  test -f "$backup"
+  saved=$(mktemp -d ./before-rollback.XXXXXXXX)
+  cp -p settings.json "$saved/"
+  if [ -f session-routes.json ]; then
+    mv session-routes.json "$saved/"
+  fi
+  cp -p "$backup" settings.json
+  printf 'Preview files saved in %s/%s\n' "$PWD" "$saved"
+)
+```
+
+1. Restore the **pre-upgrade** `session-routes.json` if available. Without
+   it, start fresh sessions.
+2. Move the newer managed `plugins` directory aside before restoring its
+   previous copy. The old installer can reject extra files in the newer
+   package. Restore the old client registrations as well.
+3. Put your original v0.3.0 executable first on `PATH`. If needed, use the
+   [v0.3.0 archives](https://github.com/LennardZuendorf/proxy/releases/tag/v0.3.0)
+   and verify the download against `SHA256SUMS`. Reinstall the old plugins
+   if the executable path changed.
+4. Check `command -v rproxy` and `rproxy aliases`, then run `rproxy start`.
+   Restart the agents and verify their model lists. Changes made after
+   the backup are absent from this restored setup.
