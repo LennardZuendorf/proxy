@@ -147,6 +147,22 @@ struct State {
     #[serde(skip)]
     saved: HashMap<SessionKey, u64>,
 }
+/// v0 treats every entry as a binding and keys it only by client and session.
+/// Implicit per-route keys would collide and disable the entire store on rollback.
+pub(crate) fn v0_backup(bytes: &[u8]) -> io::Result<Option<Vec<u8>>> {
+    let mut state: State = serde_json::from_slice(bytes).map_err(io::Error::other)?;
+    let count = state.entries.len();
+    state
+        .entries
+        .retain(|(key, binding)| key.route.is_none() && binding.held);
+    if state.entries.len() == count {
+        return Ok(None);
+    }
+    serde_json::to_vec(&state)
+        .map(Some)
+        .map_err(io::Error::other)
+}
+
 impl State {
     fn mark_saved(&mut self) {
         let entries = self.entries.iter();

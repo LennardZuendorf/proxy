@@ -204,13 +204,15 @@ A manual quota check does not set a spending limit.
   route, `rproxy connection set cloud --allow-paid` and
   `rproxy route set cloud-code --allow-paid` **enable charges** after
   confirmation. Use `--no-allow-paid` on either to revoke that permission.
-- **Subscription usage can be unknown.** The preview can still send a
-  Meridian or built-in ChatGPT request without both permissions when it
-  has no evidence that the request will spend credits. This includes
-  startup, partial reports and restarts. A known depleted ChatGPT plan
-  can use purchased credits if Meridian permits it and Proxy has both
-  permissions. Disable overages at the provider or omit the target if
-  unexpected charges are unacceptable.
+- **ChatGPT via Meridian.** Without both permissions, use a selected seat
+  with fresh included allowance for the applicable windows or a fresh
+  policy that rules out credits. Startup, stale or partial readings, and
+  an unselected seat among multiple seats can require both permissions.
+  A depleted plan can use credits only if Meridian permits it and Proxy
+  has both permissions.
+- **Claude via Meridian and built-in ChatGPT.** Requests can proceed when
+  usage is unknown and Proxy has no evidence of a possible charge. Check
+  overage settings with the provider before routing to either account.
 - **Saving mode can spend.** OpenRouter with sufficient budget can qualify.
   A bound session can continue on credits with consent. A request without
   session identity uses the main target order. For paid fallback only,
