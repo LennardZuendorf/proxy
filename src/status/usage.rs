@@ -1,7 +1,7 @@
 //! Only display-safe fields and expiry times survive the provider reconciliation tick.
 use super::{QuotaView, TargetView, WindowView, labels, millis, provider_name};
 use crate::{
-    named_routes::{Refusal, Spending, check_spending},
+    named_routes::{CreditRisk, Refusal, Spending, check_spending},
     quota::{Freshness, QuotaBucket, QuotaSnapshot, Units, Window},
     route_policy::{self, BillingEligibility, Candidate, Classification},
     settings::{Connection, ConnectionProvider, RouteMode, RouteTarget, Settings},
@@ -14,7 +14,7 @@ const WINDOWS: usize = 8;
 /// Spending evidence can outlive the displayed windows on a Meridian seat.
 pub(crate) struct CachedUsage {
     pub snapshot: QuotaSnapshot,
-    pub spends: bool,
+    pub risk: CreditRisk,
     pub assessment_expiry: Option<SystemTime>,
 }
 
@@ -22,7 +22,7 @@ impl From<QuotaSnapshot> for CachedUsage {
     fn from(snapshot: QuotaSnapshot) -> Self {
         Self {
             snapshot,
-            spends: false,
+            risk: CreditRisk::Included,
             assessment_expiry: None,
         }
     }
@@ -96,7 +96,7 @@ impl QuotaProjection {
                     };
                     if let Some(CachedUsage {
                         snapshot,
-                        spends,
+                        risk,
                         assessment_expiry,
                     }) = cached(connection, spec, mode, paid)
                     {
@@ -116,7 +116,10 @@ impl QuotaProjection {
                         };
                         let spending = match connection.provider {
                             ConnectionProvider::Meridian | ConnectionProvider::Chatgpt => {
-                                Spending::Native { spends }
+                                Spending::Native {
+                                    risk,
+                                    meridian: connection.provider == ConnectionProvider::Meridian,
+                                }
                             }
                             _ => Spending::Hosted {
                                 budget: connection.monthly_budget_usd.is_some(),
@@ -536,7 +539,7 @@ mod tests {
         let cfg = settings(ConnectionProvider::Meridian, 1);
         let view = QuotaProjection::collect(&cfg, now, |_, _, _, _| {
             Some(CachedUsage {
-                spends: true,
+                risk: CreditRisk::Spent,
                 ..seen.clone().into()
             })
         })

@@ -10,7 +10,6 @@ use crate::{
     },
     quota::{Freshness, QuotaAccountKey, QuotaBucket, QuotaSnapshot, Units},
     route_policy::{self, BillingEligibility, Candidate, Classification, RouteDecision},
-    routing::SentModel,
     session_routes::{
         Binding, Identity, Reservation, RouteError, SessionKey, SessionRoutes, SessionState,
         StartGuard, Target,
@@ -53,6 +52,8 @@ struct OptionTarget {
     index: usize,
     /// The `x-rproxy-route` value of a native target.
     branch: &'static str,
+    /// Route and original connection that authorized paid or included-only use.
+    consent: Option<(String, Connection)>,
     spec: RouteTarget,
     provider: ConnectionProvider,
     transport: Transport,
@@ -73,7 +74,7 @@ fn error(status: StatusCode, message: &str) -> Response {
 fn no_eligible_route() -> Response {
     error(
         StatusCode::SERVICE_UNAVAILABLE,
-        "No eligible route is available.",
+        "No eligible route is available. Retry after usage refreshes or check rproxy route explain for the reason.",
     )
 }
 fn lost_binding() -> Response {
@@ -141,23 +142,35 @@ fn target(item: &OptionTarget, alias: &str, mode: RouteMode) -> Target {
         alias,
     )
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CreditRisk {
+    Included,
+    Unverified,
+    Spent,
+}
+
 /// The latest cached usage of a target at this time, and whether a request may cost
 /// credits.
-fn current(proxy: &Proxy, item: &OptionTarget, now: SystemTime) -> (QuotaSnapshot, bool) {
+fn current(
+    proxy: &Proxy,
+    item: &OptionTarget,
+    model: &str,
+    now: SystemTime,
+) -> (QuotaSnapshot, CreditRisk) {
     let mut usage = match &item.transport {
         Transport::Hosted {
             context,
             monthly_budget,
         } => {
             let usage = context.usage(&proxy.quota, *monthly_budget, now);
-            (usage.0, false)
+            (usage.0, CreditRisk::Included)
         }
         Transport::Native { connection, .. } => {
-            let usage = (proxy.providers).native_usage(connection, &item.spec.model, now);
+            let usage = (proxy.providers).native_usage(connection, model, now);
             native_reading(&item.candidate.account, usage, now)
         }
         Transport::MeridianFixture { .. } | Transport::ChatgptFixture(_) => {
-            (item.snapshot.clone(), false)
+            (item.snapshot.clone(), CreditRisk::Included)
         }
     };
     settle(&mut usage.0, now);
@@ -171,28 +184,49 @@ fn settle(snapshot: &mut QuotaSnapshot, now: SystemTime) {
     }
 }
 /// The usage of a native account, and whether a request may cost credits.
-fn native_reading(
+pub(crate) fn native_reading(
     account: &QuotaAccountKey,
     usage: NativeUsage,
     now: SystemTime,
-) -> (QuotaSnapshot, bool) {
-    let (mut snapshot, spends) = match usage {
+) -> (QuotaSnapshot, CreditRisk) {
+    let (mut snapshot, spends, verified) = match usage {
         NativeUsage::Known {
-            snapshot, spends, ..
-        } => (snapshot, spends),
+            snapshot,
+            spends,
+            no_credits,
+            ..
+        } => {
+            // A fresh reading only authorizes the profile that will actually
+            // receive this request. A pool can include unreported seats.
+            let verified = snapshot.account == *account
+                && (no_credits
+                    || (snapshot.freshness == Freshness::Fresh
+                        && snapshot.buckets.iter().all(|b| {
+                            b.freshness == Freshness::Fresh
+                                && b.remaining_percent.is_some_and(|p| p > 0.0)
+                        })));
+            (snapshot, spends, verified)
+        }
         NativeUsage::Unknown { spends, .. } | NativeUsage::ProfileRequired { spends } => {
-            (unavailable(account.clone(), 0), spends)
+            (unavailable(account.clone(), 0), spends, false)
         }
     };
     // What the plan has used up may be known although no window shows it now.
     if spends && !spent(&snapshot.buckets) {
         snapshot.buckets.push(credits(now));
     }
-    (snapshot, spends)
+    let risk = if spends {
+        CreditRisk::Spent
+    } else if verified {
+        CreditRisk::Included
+    } else {
+        CreditRisk::Unverified
+    };
+    (snapshot, risk)
 }
 pub(crate) enum Spending {
     Hosted { budget: bool },
-    Native { spends: bool },
+    Native { risk: CreditRisk, meridian: bool },
 }
 
 pub(crate) enum Refusal {
@@ -205,19 +239,30 @@ pub(crate) enum Refusal {
 /// that sends asks this, as the provider would serve a request that costs money.
 fn permitted(proxy: &Proxy, item: &OptionTarget) -> Result<(), Refusal> {
     let now = SystemTime::now();
-    permits(item, &current(proxy, item, now), now)
+    permits(item, &current(proxy, item, &item.spec.model, now), now)
 }
 /// The same by a reading that `current` made for this time.
 fn permits(
     item: &OptionTarget,
-    (snapshot, spends): &(QuotaSnapshot, bool),
+    (snapshot, risk): &(QuotaSnapshot, CreditRisk),
     now: SystemTime,
 ) -> Result<(), Refusal> {
     let spending = match &item.transport {
         Transport::Hosted { monthly_budget, .. } => Spending::Hosted {
             budget: monthly_budget.is_some(),
         },
-        _ => Spending::Native { spends: *spends },
+        Transport::Native { connection, .. } => Spending::Native {
+            risk: if connection.profile.is_none() && *risk != CreditRisk::Spent {
+                CreditRisk::Unverified
+            } else {
+                *risk
+            },
+            meridian: connection.provider == ConnectionProvider::Meridian,
+        },
+        _ => Spending::Native {
+            risk: *risk,
+            meridian: false,
+        },
     };
     check_spending(&item.candidate, snapshot, spending, now)
 }
@@ -232,7 +277,16 @@ pub(crate) fn check_spending(
     let paid = candidate.billing == BillingEligibility::PaidAllowed;
     let budget = match spending {
         Spending::Hosted { budget } => budget,
-        Spending::Native { spends: true } if !paid => return Err(Refusal::Spent),
+        Spending::Native {
+            risk: CreditRisk::Spent,
+            ..
+        } if !paid => return Err(Refusal::Spent),
+        Spending::Native {
+            risk: CreditRisk::Unverified,
+            meridian: true,
+        } if !paid && crate::settings::is_gpt(&candidate.model) => {
+            return Err(Refusal::Unread("allowance_unverified"));
+        }
         // Otherwise the provider has its own limits, and unknown usage is no reason.
         Spending::Native { .. } => return Ok(()),
     };
@@ -272,7 +326,7 @@ fn assessable(
         .iter()
         .enumerate()
         .map(|(i, item)| {
-            let usage = current(proxy, item, now);
+            let usage = current(proxy, item, &item.spec.model, now);
             let mut candidate = item.candidate.clone();
             let refusal = permits(item, &usage, now);
             let mut snapshot = usage.0;
@@ -422,7 +476,7 @@ fn prepare<'a>(
         } else if requirements.protocol == Protocol::Messages && !settings.speaks_messages(name) {
             Err("protocol_unsupported")
         } else {
-            prepare_target(proxy, settings, route, spec, mode, requirements).map(|item| {
+            prepare_target(proxy, settings, name, spec, mode, requirements).map(|item| {
                 OptionTarget {
                     index,
                     branch: branch(settings, name, index),
@@ -489,11 +543,22 @@ impl DecisionCause {
         }
     }
 
-    fn record(self, proxy: &Proxy, name: &str, item: &OptionTarget, response: &Response) {
-        let model = response
-            .extensions()
-            .get::<SentModel>()
-            .map_or(item.spec.model.as_str(), |sent| sent.0.as_str());
+    fn record(
+        self,
+        proxy: &Proxy,
+        name: &str,
+        item: &OptionTarget,
+        attempts: &HashMap<String, Vec<String>>,
+    ) {
+        // Dispatch resolves Meridian's "auto" before checking and sending the model.
+        let model = if item.provider == ConnectionProvider::Meridian {
+            attempts
+                .get(&item.candidate.reservation_account)
+                .and_then(|sent| sent.last())
+                .unwrap_or(&item.spec.model)
+        } else {
+            &item.spec.model
+        };
         proxy
             .status
             .record(name, item.provider, model, self.label());
@@ -526,11 +591,12 @@ fn temporary(reason: &str) -> bool {
 fn prepare_target(
     proxy: &Proxy,
     settings: &Settings,
-    route: &RouteConfig,
+    name: &str,
     spec: &RouteTarget,
     mode: RouteMode,
     requirements: Requirements<'_>,
 ) -> Result<OptionTarget, &'static str> {
+    let route = settings.routes.get(name).ok_or("route_missing")?;
     let connection = settings
         .connections
         .get(&spec.connection)
@@ -605,6 +671,8 @@ fn prepare_target(
     let item = OptionTarget {
         index: 0,
         branch: "named",
+        consent: (paid || matches!(transport, Transport::Hosted { .. }))
+            .then(|| (name.to_owned(), connection.clone())),
         spec: spec.clone(),
         provider: connection.provider,
         transport,
@@ -764,6 +832,13 @@ fn identify(headers: &HeaderMap, route: &str) -> Result<Option<Identity>, ()> {
         session_identity(headers)
             .ok()
             .filter(|key| key.namespace == "pi")
+    } else if headers
+        .get("user-agent")
+        .is_some_and(|agent| agent.as_bytes().starts_with(b"omp/"))
+    {
+        // OMP also sends the Claude compatibility header during compaction.
+        // Its plugin only identifies agent-loop requests as session turns.
+        None
     } else {
         let mut ids = headers.get_all("x-claude-code-session-id").iter();
         match (ids.next().and_then(|id| id.to_str().ok()), ids.next()) {
@@ -894,6 +969,7 @@ fn pin(headers: &HeaderMap, profile: &str) -> Option<HeaderMap> {
 async fn send(
     proxy: &Proxy,
     item: &OptionTarget,
+    model: &str,
     uri: &Uri,
     headers: &HeaderMap,
     payload: Map<String, Value>,
@@ -908,19 +984,11 @@ async fn send(
             let pinned = pin(headers, profile).ok_or(HostedError::InvalidResponse)?;
             let target = crate::settings::Target {
                 provider: crate::settings::Provider::Meridian,
-                model: item.spec.model.clone(),
+                model: model.to_owned(),
             };
-            let response = crate::routing::attempt(
-                proxy,
-                &target,
-                "named",
-                uri,
-                &pinned,
-                payload.clone(),
-                &[],
-            )
-            .await
-            .expect("nothing was sent before");
+            let response =
+                crate::routing::attempt(proxy, &target, "named", uri, &pinned, payload.clone())
+                    .await;
             if (response.status().is_success()
                 || response.status() == StatusCode::TOO_MANY_REQUESTS)
                 && !crate::meridian::fixture_profile_matches(
@@ -1064,16 +1132,118 @@ fn native_rejection(response: &Response) -> bool {
             .is_some()
 }
 /// The response for the client, and whether it is a definitive rejection. `None`
-/// when a native target turns out to be one of `sent`, the models its connection
-/// already got for this request.
-async fn redispatch(
+/// when a native target resolves to a model already tried on this account.
+async fn dispatch(
     proxy: &Proxy,
     item: &OptionTarget,
     uri: &Uri,
     headers: &HeaderMap,
     payload: Map<String, Value>,
-    sent: &[String],
+    attempts: &mut HashMap<String, Vec<String>>,
+    new_saving: bool,
 ) -> Option<(Response, bool)> {
+    let account = &item.candidate.reservation_account;
+    let mut model = item.spec.model.clone();
+    // A probe after a 502 can outlast an allowance window. Finish it before
+    // checking the cached balance for the actual send.
+    if item.provider == ConnectionProvider::Meridian {
+        let tried = |model: &String| {
+            attempts
+                .get(account)
+                .is_some_and(|sent| sent.contains(model))
+        };
+        // A known duplicate needs no probe, even after a 502 invalidated readiness.
+        if tried(&model) {
+            return None;
+        }
+        if let Err(status) = proxy.ready_meridian().await {
+            return Some((
+                api_error(
+                    status,
+                    "api_error",
+                    "Meridian is unavailable. Check its address and credentials.",
+                ),
+                true,
+            ));
+        }
+        if model == "auto" {
+            model = match crate::meridian::probe(
+                &proxy.client,
+                proxy.meridian,
+                proxy.api_key.as_ref(),
+                None,
+            )
+            .await
+            {
+                Ok(resolved) => resolved,
+                Err(err) => {
+                    return Some((
+                        api_error(
+                            crate::meridian::catalog_status(&err),
+                            "api_error",
+                            "Could not resolve a Meridian Opus model. Check the upstream catalog and credentials.",
+                        ),
+                        true,
+                    ));
+                }
+            };
+            if tried(&model) {
+                return None;
+            }
+        }
+    }
+    // A previous attempt can take long enough for the user to revoke consent
+    // or change the account or budget. Never reuse that permission.
+    if let Some((name, original)) = &item.consent {
+        let paid = item.candidate.billing == BillingEligibility::PaidAllowed;
+        let authorized = crate::settings::load().is_ok_and(|settings| {
+            settings.connections.get(&item.spec.connection) == Some(original)
+                && settings.routes.get(name).is_some_and(|route| {
+                    (!paid || route.allow_paid)
+                        && route.all_targets().any(|target| target == &item.spec)
+                })
+        });
+        if !authorized {
+            return Some((target_not_ready(), true));
+        }
+        // The account may have been retired and recreated, or Go may have
+        // reported a paid response since this target was selected.
+        if let Transport::Hosted { context, .. } = &item.transport
+            && !proxy
+                .providers
+                .hosted(original, paid)
+                .is_ok_and(|active| Arc::ptr_eq(&active, context))
+        {
+            return Some((target_not_ready(), true));
+        }
+    }
+    let now = SystemTime::now();
+    let usage = current(proxy, item, &model, now);
+    if let Err(refusal) = permits(item, &usage, now) {
+        return Some((refused_by(proxy, item, RouteMode::Default, refusal), true));
+    }
+    // A readiness probe can outlast the remaining included allowance. Only
+    // a new identified saving session requires a healthy target at send time.
+    if new_saving {
+        let mut candidate = item.candidate.clone();
+        candidate.model.clone_from(&model);
+        let state = route_policy::assess(
+            &candidate,
+            Some(&usage.0),
+            &Default::default(),
+            RouteMode::Saving,
+            now,
+        );
+        if state.class != Classification::Healthy {
+            return Some((target_not_ready(), true));
+        }
+    }
+    if item.provider == ConnectionProvider::Meridian {
+        attempts
+            .entry(account.clone())
+            .or_default()
+            .push(model.clone());
+    }
     if let Transport::Native {
         provider,
         connection,
@@ -1085,7 +1255,7 @@ async fn redispatch(
             .map(|profile| pin(headers, profile).expect("profile names fit a header"));
         let target = crate::settings::Target {
             provider: *provider,
-            model: item.spec.model.clone(),
+            model,
         };
         let payload = outgoing(item, protocol(uri), payload);
         let response = crate::routing::attempt(
@@ -1095,30 +1265,20 @@ async fn redispatch(
             uri,
             pinned.as_ref().unwrap_or(headers),
             payload,
-            sent,
         )
-        .await?;
+        .await;
         let rejected = native_rejection(&response);
         return Some((response, rejected));
     }
-    Some(match send(proxy, item, uri, headers, payload).await {
-        Ok(response) => (response, false),
-        Err(err) => {
-            let definitive = definitive(&err);
-            (upstream_error(err), definitive)
-        }
-    })
-}
-async fn dispatch(
-    proxy: &Proxy,
-    item: &OptionTarget,
-    uri: &Uri,
-    headers: &HeaderMap,
-    payload: Map<String, Value>,
-) -> (Response, bool) {
-    redispatch(proxy, item, uri, headers, payload, &[])
-        .await
-        .expect("nothing was sent before")
+    Some(
+        match send(proxy, item, &model, uri, headers, payload).await {
+            Ok(response) => (response, false),
+            Err(err) => {
+                let definitive = definitive(&err);
+                (upstream_error(err), definitive)
+            }
+        },
+    )
 }
 /// The next untried eligible target in the mode's order that `may` get the request.
 fn next_target(
@@ -1287,7 +1447,7 @@ fn bound_target(
         ..requirements
     };
     let item =
-        prepare_target(proxy, settings, route, spec, mode, requirements).map_err(|reason| {
+        prepare_target(proxy, settings, name, spec, mode, requirements).map_err(|reason| {
             match reason {
                 "catalog_pending" | "catalog_stale" | "catalog_unavailable" => Unfit::NotReady,
                 "account_unverified" => Unfit::Unread,
@@ -1458,6 +1618,7 @@ pub async fn inference(
         let skipped = content_skip.is_some_and(|index| index < item.index);
         DecisionCause::selected(mode, decision, i, skipped)
     };
+    let mut attempts = HashMap::new();
     let Some(session) = session else {
         // The first target that could take the request, if nothing were in the way now.
         let first = (items.iter().map(|item| (item.index, item.provider)))
@@ -1534,26 +1695,30 @@ pub async fn inference(
         // Without session headers a pinned route is dispatched in default order.
         let pinned = settings.effective_mode(name, None) == RouteMode::Pinned;
         let mut tried = vec![i];
-        let mut sent: HashMap<&str, Vec<String>> = HashMap::new();
-        let (mut response, _) = dispatch(proxy, &items[i], uri, headers, payload.clone()).await;
+        let (mut response, _) = dispatch(
+            proxy,
+            &items[i],
+            uri,
+            headers,
+            payload.clone(),
+            &mut attempts,
+            false,
+        )
+        .await
+        .expect("first attempt");
         while !pinned && crate::routing::retryable(&response) {
             let Some(next) = next_target(proxy, &items, mode, &none, &tried, may) else {
                 break;
             };
-            if let Some(SentModel(model)) = response.extensions().get() {
-                let models = sent.entry(&items[i].spec.connection).or_default();
-                models.push(model.clone());
-            }
             tried.push(next);
-            let item = &items[next];
-            let models = sent.get(item.spec.connection.as_str());
-            if let Some((reply, _)) = redispatch(
+            if let Some((reply, _)) = dispatch(
                 proxy,
-                item,
+                &items[next],
                 uri,
                 headers,
                 payload.clone(),
-                models.map_or(&[], Vec::as_slice),
+                &mut attempts,
+                false,
             )
             .await
             {
@@ -1573,7 +1738,7 @@ pub async fn inference(
             );
         }
         if response.status().is_success() {
-            cause.record(proxy, name, &items[i], &response);
+            cause.record(proxy, name, &items[i], &attempts);
         }
         return response;
     };
@@ -1649,8 +1814,18 @@ pub async fn inference(
     let _guard = (!binding.committed).then_some(guard);
     let mut tried = unlisted;
     tried.push(i);
-    let (mut response, mut rejected) =
-        dispatch(proxy, &items[i], uri, headers, payload.clone()).await;
+    let new_saving = created && mode == RouteMode::Saving;
+    let (mut response, mut rejected) = dispatch(
+        proxy,
+        &items[i],
+        uri,
+        headers,
+        payload.clone(),
+        &mut attempts,
+        new_saving,
+    )
+    .await
+    .expect("first attempt");
     // Only the request that created the binding may move it, and only before
     // any output reaches the client.
     while created && mode != RouteMode::Pinned && crate::routing::retryable(&response) {
@@ -1666,16 +1841,31 @@ pub async fn inference(
         let (Ok(_), Some(next)) = (replaced, next) else {
             break;
         };
-        cause = DecisionCause::retry(&response);
-        i = next;
-        tried.push(i);
-        (response, rejected) = dispatch(proxy, &items[i], uri, headers, payload.clone()).await;
+        tried.push(next);
+        if let Some(reply) = dispatch(
+            proxy,
+            &items[next],
+            uri,
+            headers,
+            payload.clone(),
+            &mut attempts,
+            new_saving,
+        )
+        .await
+        {
+            cause = DecisionCause::retry(&response);
+            i = next;
+            (response, rejected) = reply;
+        } else {
+            // No provider is working on the provisional reservation.
+            rejected = true;
+        }
     }
     if response.status().is_success() {
         if !binding.committed && sessions.commit(&key, now()).is_err() {
             return not_saved();
         }
-        cause.record(proxy, name, &items[i], &response);
+        cause.record(proxy, name, &items[i], &attempts);
         return bound(response);
     }
     // An ambiguous failure keeps its reservation: the upstream may still be working.
@@ -2075,6 +2265,7 @@ mod tests {
         let item = OptionTarget {
             index: 0,
             branch: "named",
+            consent: None,
             spec: serde_json::from_value(json!({"connection": "gpt", "model": "gpt-6"})).unwrap(),
             provider: ConnectionProvider::Meridian,
             transport: Transport::Native {
@@ -2104,6 +2295,7 @@ mod tests {
         };
         let known = |snapshot| NativeUsage::Known {
             profile: "fixture".into(),
+            no_credits: false,
             snapshot,
             spends: true,
         };
@@ -2149,6 +2341,7 @@ mod tests {
             identity(&[CLAUDE, pi, SESSION]),
             found("pi", true, implicit)
         );
+        assert_eq!(identity(&[CLAUDE, ("user-agent", "omp/19.6.1")]), Ok(None));
         let omp = ("x-rproxy-client", "omp");
         assert_eq!(identity(&[CLAUDE, omp, SESSION]), Ok(None));
         let state = ("x-rproxy-session-state", "new");

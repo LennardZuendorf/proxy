@@ -41,7 +41,7 @@ SETTINGS = {
         'bound': {'mode': 'intelligent', 'preferred': [{'connection': 'cloud', 'model': 'cloud-fixture'}]},
     },
 }
-# Printed by `rproxy aliases --catalog` of 0.3.0 (commit 85ba113) for SETTINGS.
+# Post-release catalog contract (85ba113). The published v0.3.0 used aliases --json.
 CATALOG = json.loads('''{"schema_version":1,"gateway":"http://127.0.0.1:8788","models":[
 {"id":"bound","label":"bound","capabilities":{"transports":["anthropic-messages"]}},
 {"id":"cloud-model","label":"cloud-model","capabilities":{"transports":["anthropic-messages"]}},
@@ -178,7 +178,8 @@ def check(port, proc, path):
     assert post('pair', messages=True) == (200, ('meridian', 'claude-first', 'primary'), [first])
     assert post('pair', {'claude-first': 529}, messages=True) == (
         200, ('meridian', OPUS, 'fallback'), [first, ('/v1/messages', OPUS)])
-    assert post('seat', messages=True)[:2] == (200, ('meridian', 'gpt-seat', 'primary'))
+    # Legacy aliases cannot bypass spending protection when usage is unavailable.
+    assert post('seat', messages=True)[0] == 503 and not Upstream.posts
     assert post('cloud-model', messages=True)[:2] == (200, ('ollama-cloud', 'cloud-fixture', 'named'))
     assert post('mixed')[:2] == (200, ('ollama-cloud', 'cloud-fixture', 'named'))
     assert post('mixed', messages=True)[0] == 400

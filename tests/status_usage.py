@@ -3,9 +3,10 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import time
 
-from live_usage import CONNECTIONS, KEY, MERIDIAN, OLLAMA, key, router, targets, usage
+from live_usage import CONNECTIONS, GPT, KEY, MERIDIAN, OLLAMA, Upstream, key, router, targets, usage
 
 
 def status(daemon):
@@ -16,7 +17,7 @@ def status(daemon):
     assert read.returncode == 0 and len(read.stdout) <= 256 * 1024
     result = json.loads(read.stdout)
     assert time.monotonic() - start < 3 and result['service']['state'] == 'running'
-    for marker in (b'private-', b'ada@example.test', b'fixture-', b'hosted-v1-', b'meridian-v1-', root.encode()):
+    for marker in (b'private-', b'ada@example.test', b'grace', b'fixture-', b'hosted-v1-', b'meridian-v1-', root.encode()):
         assert marker not in read.stdout + read.stderr
     return result.get('quota')
 
@@ -70,5 +71,43 @@ def waiting_is_not_stopped(binary):
         wait_for(daemon, lambda q: q is None)
 
 
+def cold_meridian_waits_for_safe_usage(binary):
+    """The same GPT seat needs a reading only when spending lacks consent."""
+    settings = {'connections': {'gpt': {**CONNECTIONS['gpt'], 'allow_paid': True}},
+                'routes': {'free': {'targets': targets('gpt')},
+                           'paid': {'allow_paid': True, 'targets': targets('gpt')}}}
+    reading, release = threading.Event(), threading.Event()
+
+    class DelayedUsage(Upstream):
+        def do_GET(self):
+            if self.path == MERIDIAN:
+                reading.set()
+                assert release.wait(12)
+            super().do_GET()
+
+    with router(binary, settings, usage(), start=False) as daemon:
+        root = str(daemon.home)
+        env = dict(daemon.env(), PATH=root, XDG_CACHE_HOME=root, XDG_DATA_HOME=root, XDG_STATE_HOME=root)
+        daemon.env = lambda: env
+        daemon.server.RequestHandlerClass = DelayedUsage
+        try:
+            daemon.start()
+            assert reading.wait(5)
+            pending = wait_for(daemon, lambda q: q and q['targets'][0].get('waiting_for_usage'))
+            free, paid = pending['targets']
+            assert free['freshness'] == 'unavailable' and free['observed_at_ms'] is None
+            assert paid['waiting_for_usage'] is False
+            daemon.refused(503, 'free')
+            assert daemon.sent('paid') == (GPT, None)
+        finally:
+            release.set()
+        ready = wait_for(daemon, lambda q: q and q['freshness'] == 'fresh')
+        assert all(t['waiting_for_usage'] is False for t in ready['targets'])
+        assert daemon.sent('free') == (GPT, 'grace')
+        assert daemon.state['gets'].count(MERIDIAN) == 1
+
+
 if __name__ == '__main__':
-    waiting_is_not_stopped(str(Path(sys.argv[1]).resolve(strict=True)))
+    candidate = str(Path(sys.argv[1]).resolve(strict=True))
+    waiting_is_not_stopped(candidate)
+    cold_meridian_waits_for_safe_usage(candidate)

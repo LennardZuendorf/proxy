@@ -3,10 +3,7 @@ use crate::{
     hosted::{HostedConnection, HostedError, HostedProvider, ModelCapabilities, Protocol},
     meridian_usage::{CREDITS, CreditsPolicy, ODD_ID, ProfileUsage},
     openrouter::NO_BUDGET,
-    quota::{
-        Freshness, Observation, QuotaAccountKey, QuotaCache, QuotaSnapshot, ReadError, Scope,
-        Window,
-    },
+    quota::{Freshness, Observation, QuotaAccountKey, QuotaCache, QuotaSnapshot, ReadError},
     settings::{Connection, ConnectionProvider, RouteMode, RouteTarget, Settings},
     status::usage::{CachedUsage, MAX_TARGETS, QuotaProjection},
 };
@@ -55,29 +52,18 @@ impl HostedContext {
         monthly_budget: Option<f64>,
         now: SystemTime,
     ) -> (QuotaSnapshot, Option<&'static str>) {
-        let snapshot = cache
-            .snapshot(&self.account, self.generation, now)
-            .unwrap_or_else(|| unavailable(self.account.clone(), self.generation));
-        self.apply_budget(snapshot, monthly_budget, now)
+        self.active_usage(cache, monthly_budget, now)
+            .unwrap_or_else(|| (unavailable(self.account.clone(), self.generation), None))
     }
 
-    /// A retired context must not revive its last OpenRouter report.
+    /// Retired generations cannot supply a cached OpenRouter key reading.
     fn active_usage(
         &self,
         cache: &QuotaCache,
         monthly_budget: Option<f64>,
         now: SystemTime,
-    ) -> Option<QuotaSnapshot> {
-        let snapshot = cache.snapshot(&self.account, self.generation, now)?;
-        Some(self.apply_budget(snapshot, monthly_budget, now).0)
-    }
-
-    fn apply_budget(
-        &self,
-        mut snapshot: QuotaSnapshot,
-        monthly_budget: Option<f64>,
-        now: SystemTime,
-    ) -> (QuotaSnapshot, Option<&'static str>) {
+    ) -> Option<(QuotaSnapshot, Option<&'static str>)> {
+        let mut snapshot = cache.snapshot(&self.account, self.generation, now)?;
         let mut reason = None;
         if self.transport.provider() == HostedProvider::Openrouter {
             snapshot.buckets.clear();
@@ -97,7 +83,7 @@ impl HostedContext {
                 }
             }
         }
-        (snapshot, reason)
+        Some((snapshot, reason))
     }
 
     async fn read_usage(&self) -> Result<Observation, ReadError> {
@@ -283,6 +269,7 @@ pub enum NativeUsage {
     /// Inference belongs to the same account if it is pinned to this profile.
     Known {
         profile: String,
+        no_credits: bool,
         snapshot: QuotaSnapshot,
         /// A request may cost purchased credits.
         spends: bool,
@@ -341,7 +328,7 @@ impl MeridianUsage {
     /// Drop the last read, except for what is used up.
     fn forget_reading(&mut self, now: SystemTime) {
         self.gone.append(&mut self.profiles);
-        self.gone.retain(|p| p.used_up(now));
+        self.gone.retain(|p| p.used_up(now, None));
         self.read_at = None;
         self.problem = None;
     }
@@ -371,8 +358,10 @@ impl MeridianUsage {
 
     fn spending_seats(&self, connection: &Connection, chatgpt: bool) -> Vec<&ProfileUsage> {
         let mut seats = self.candidates(connection, chatgpt);
-        if seats.is_empty() {
-            seats = Self::matching(&self.gone, connection, chatgpt);
+        // A single usable profile will be pinned. With a pool, omitted seats
+        // can still serve the request, even after a successful partial read.
+        if seats.len() != 1 || seats[0].problem.is_some() || seats[0].chatgpt != chatgpt {
+            seats.extend(Self::matching(&self.gone, connection, chatgpt));
         }
         seats.retain(|p| p.chatgpt == chatgpt);
         seats
@@ -380,11 +369,12 @@ impl MeridianUsage {
 
     /// Whether a request may cost credits, by all that is known to be used up. That does
     /// not need a current read.
-    fn spends(&self, connection: &Connection, chatgpt: bool, now: SystemTime) -> bool {
-        let seats = self.spending_seats(connection, chatgpt);
+    fn spends(&self, connection: &Connection, model: &str, now: SystemTime) -> bool {
+        let seats = self.spending_seats(connection, crate::settings::is_gpt(model));
         // Meridian picks the seat. A used-up one comes last, unless it goes on at once.
-        let last = seats.iter().all(|p| p.used_up(now));
-        (seats.iter()).any(|p| p.spends(now) && (last || p.credits == CreditsPolicy::Immediately))
+        let last = seats.iter().all(|p| p.used_up(now, Some(model)));
+        (seats.iter())
+            .any(|p| p.spends(now, model) && (last || p.credits == CreditsPolicy::Immediately))
     }
 
     fn of(&self, connection: &Connection, model: &str, now: SystemTime) -> NativeUsage {
@@ -403,41 +393,29 @@ impl MeridianUsage {
             return None;
         }
         let current = self.current(now);
-        let (mut snapshot, spends) = match self.reading(connection, &spec.model, now, true) {
-            NativeUsage::Known {
-                snapshot, spends, ..
-            } => (snapshot, spends),
-            // Default routing can refuse an unpinned request without identifying a seat.
+        use crate::named_routes::{CreditRisk, native_reading};
+        let usage = self.reading(connection, &spec.model, now, true);
+        let account = match &usage {
+            // The dispatcher pins the sole known seat before checking credit risk.
+            NativeUsage::Known { profile, .. } => meridian_account(profile),
             NativeUsage::ProfileRequired { .. } if current && mode != RouteMode::Default => {
                 return None;
             }
-            NativeUsage::ProfileRequired { spends: true }
-            | NativeUsage::Unknown { spends: true, .. }
-                if !paid =>
-            {
-                let name = connection.profile.as_deref().unwrap_or(&spec.connection);
-                (unavailable(meridian_account(name), 0), true)
+            _ if crate::settings::is_gpt(&spec.model) => {
+                meridian_account(connection.profile.as_deref().unwrap_or(&spec.connection))
             }
             _ => return None,
         };
+        let (mut snapshot, mut risk) = native_reading(&account, usage, now);
         // Inference drops the profile when the read expires. Keep only the real
         // windows for display. Remembered spending restrictions still apply.
         if !current {
             snapshot.buckets.retain(|b| b.id != CREDITS);
+            if risk != CreditRisk::Spent {
+                risk = CreditRisk::Unverified;
+            }
         }
-        // A confirmed block can survive a partial report.
-        // ChatGPT still needs both account limits to show a fresh allowance.
-        let partial = crate::settings::is_gpt(&spec.model)
-            && [Window::FiveHour, Window::Weekly].into_iter().any(|kind| {
-                !snapshot
-                    .buckets
-                    .iter()
-                    .any(|b| b.scope == Scope::Account && b.window == kind)
-            });
-        if snapshot.freshness == Freshness::Fresh && partial {
-            snapshot.freshness = Freshness::Unavailable;
-        }
-        let assessment_expiry = if spends && !paid {
+        let assessment_expiry = if risk == CreditRisk::Spent && !paid {
             self.spending_seats(connection, crate::settings::is_gpt(&spec.model))
                 .iter()
                 .filter_map(|seat| seat.next_reset(now))
@@ -450,7 +428,7 @@ impl MeridianUsage {
         };
         Some(CachedUsage {
             snapshot,
-            spends,
+            risk,
             assessment_expiry,
         })
     }
@@ -463,7 +441,7 @@ impl MeridianUsage {
         show_stale: bool,
     ) -> NativeUsage {
         let chatgpt = crate::settings::is_gpt(model);
-        let spends = self.spends(connection, chatgpt, now);
+        let spends = self.spends(connection, model, now);
         let unknown = |note| NativeUsage::Unknown { note, spends };
         if !self.current(now) && !show_stale {
             return unknown(self.problem.unwrap_or(NOT_READ));
@@ -481,6 +459,9 @@ impl MeridianUsage {
         };
         NativeUsage::Known {
             profile: profile.id.clone(),
+            no_credits: profile.credits == CreditsPolicy::Never
+                && profile.problem.is_none()
+                && now.duration_since(seen.observed_at).unwrap_or_default() <= USAGE_LIFETIME,
             snapshot: QuotaSnapshot {
                 account: meridian_account(&profile.id),
                 generation: 0,
@@ -608,7 +589,7 @@ impl ProviderRuntime {
             .filter(|p| p.problem != Some(ODD_ID))
             .find(|p| meridian_account(&p.id).account == account);
         // Meridian leaves Claude out while its default profile has no reading.
-        let unread = !crate::settings::is_gpt(model) && usage.profiles.iter().all(|p| p.chatgpt);
+        let unread = crate::settings::is_gpt(model) || usage.profiles.iter().all(|p| p.chatgpt);
         match known {
             Some(profile) => Ok(profile.id.clone()),
             None if usage.current(SystemTime::now()) && !unread => Err("profile_missing"),
@@ -652,7 +633,7 @@ impl ProviderRuntime {
                     }
                     context
                         .active_usage(cache, connection.monthly_budget_usd, now)
-                        .map(Into::into)
+                        .map(|(snapshot, _)| snapshot.into())
                 }
             }
         })
@@ -879,6 +860,11 @@ async fn refresh_hosted(
                                 .await
                                 .expect("runtime owns quota semaphore");
                             let read = reader.read_usage().await;
+                            if read.is_err()
+                                && reader.transport.provider() == HostedProvider::Openrouter
+                            {
+                                *reader.key.write().unwrap() = None;
+                            }
                             let _ = done.send(read.is_ok());
                             read
                         },
@@ -907,10 +893,13 @@ async fn refresh_meridian(usage: Arc<RwLock<MeridianUsage>>, proxy: Proxy) {
                 usage.write().unwrap().update(profiles, SystemTime::now());
                 MERIDIAN_INTERVAL
             }
-            // The last good reading stays until it is stale.
+            // A failed refresh cannot keep authorizing a formerly healthy seat.
             Err(problem) => {
                 failures += 1;
-                let old = usage.write().unwrap().problem.replace(problem);
+                let mut usage = usage.write().unwrap();
+                let old = usage.problem;
+                usage.forget_reading(SystemTime::now());
+                usage.problem = Some(problem);
                 if old != Some(problem) {
                     eprintln!("{problem}");
                 }
@@ -1098,12 +1087,16 @@ mod tests {
         assert_eq!(freshness(Some(20.0), now), Freshness::Unavailable);
         let unlimited = json!({"data": {"limit": null, "usage_monthly": 5}});
         *context.key.write().unwrap() = Some((now, unlimited));
+        assert_eq!(freshness(Some(20.0), now), Freshness::Unavailable);
+        assert!(cache.invalidate(&context.account, context.generation, now));
         assert_eq!(freshness(Some(20.0), later(120)), Freshness::Fresh);
         assert_eq!(freshness(Some(20.0), later(121)), Freshness::Stale);
         // Each connection applies its own budget to the key they share.
         let left = |budget| context.usage(&cache, budget, now).0.buckets[0].remaining_percent;
         assert_eq!((left(Some(20.0)), left(Some(5.0))), (Some(75.0), Some(0.0)));
         assert_eq!(context.usage(&cache, None, now).1, Some(NO_BUDGET));
+        assert!(cache.retire(&context.account, context.generation, now));
+        assert_eq!(freshness(Some(20.0), now), Freshness::Unavailable);
 
         let body = json!({"profiles": [{"id": "work", "fetchedAt": 1,
             "windows": [{"type": "five_hour", "utilization": 0.5}]}]});
@@ -1115,7 +1108,7 @@ mod tests {
         };
         let connection = Connection::new(ConnectionProvider::Meridian);
         let of = |usage: &MeridianUsage, at| usage.of(&connection, "claude-opus-5-6", at);
-        // A failed read leaves the last good one alone until that is stale.
+        // A cached read is usable up to the lifetime boundary.
         assert!(matches!(
             of(&usage, later(120)),
             NativeUsage::Known { profile, .. } if profile == "work"
@@ -1144,7 +1137,8 @@ mod tests {
         };
         let seat = |id: &str, used: f64, policy: &str, read: u64| {
             json!({"id": id, "type": "chatgpt", "fetchedAt": millis(at(read)) - 1, "creditsPolicy": policy,
-                "windows": [{"type": "five_hour", "utilization": used, "resetsAt": millis(at(3600))}]})
+                "windows": [{"type": "five_hour", "utilization": used, "resetsAt": millis(at(3600))},
+                            {"type": "seven_day", "utilization": 0.1, "resetsAt": null}]})
         };
         let update = |usage: &mut MeridianUsage, seats: Vec<Value>, read| {
             let body = json!({"profiles": seats});
@@ -1202,10 +1196,11 @@ mod tests {
             (0.1, "immediately", true),
             (1.0, "never", false),
         ] {
-            both(&mut usage, home, policy);
+            let mut independent = MeridianUsage::default();
+            both(&mut independent, home, policy);
             for seconds in [220, 341] {
                 assert_eq!(
-                    spends(&usage, &open, seconds),
+                    spends(&independent, &open, seconds),
                     expected,
                     "{home} {policy} {seconds}"
                 );
@@ -1330,10 +1325,11 @@ mod tests {
             assert_eq!(view.targets[0].blocked, blocked);
             assert_eq!(view.targets[1].blocked, None);
             assert_eq!(view.expires_at_ms, blocked.map(|_| 1801000));
+            assert_eq!(view.targets[0].waiting_for_usage, Some(blocked.is_none()));
+            assert_eq!(view.targets[1].waiting_for_usage, Some(false));
             for target in view.targets {
                 assert!(target.windows.is_empty());
                 assert_eq!(target.freshness, "unavailable");
-                assert_ne!(target.waiting_for_usage, Some(true));
             }
         }
     }
@@ -1345,7 +1341,8 @@ mod tests {
         let reset = now + Duration::from_secs(1);
         let seats = json!([{"id": "a", "type": "chatgpt", "fetchedAt": 1799000,
             "creditsPolicy": "reserve",
-            "windows": [{"type": "five_hour", "utilization": 1, "resetsAt": 1922000}]}]);
+            "windows": [{"type": "five_hour", "utilization": 1, "resetsAt": 1922000},
+                        {"type": "seven_day", "utilization": 0.1}]}]);
         let (runtime, cfg) = gpt_status_fixture(read, seats);
         for expected in ["stale", "unavailable"] {
             let projection = runtime
@@ -1367,7 +1364,8 @@ mod tests {
         let read = SystemTime::UNIX_EPOCH + Duration::from_secs(1800);
         let seats = json!([{"id": "a", "type": "chatgpt", "fetchedAt": 1799000,
             "creditsPolicy": "never", "planSpent": true,
-            "windows": [{"type": "five_hour", "utilization": 0.1}]}]);
+            "windows": [{"type": "five_hour", "utilization": 0.1},
+                        {"type": "seven_day", "utilization": 0.1}]}]);
         let (runtime, cfg) = gpt_status_fixture(read, seats);
         let view = |at| {
             runtime
@@ -1382,7 +1380,7 @@ mod tests {
         assert_eq!(boundary.expires_at_ms, Some(1920001));
         let stale = view(read + Duration::from_secs(121));
         assert_eq!(stale.freshness, "stale");
-        assert_eq!(stale.targets[0].windows.len(), 1);
+        assert_eq!(stale.targets[0].windows.len(), 2);
         assert_eq!(stale.targets[0].blocked, None);
     }
 
@@ -1409,7 +1407,7 @@ mod tests {
         let reading = || context.active_usage(&cache, Some(10.), now);
         assert!(reading().is_none());
         assert!(cache.invalidate(&account, 1, now));
-        assert_eq!(reading().unwrap().buckets[0].remaining_percent, Some(50.));
+        assert_eq!(reading().unwrap().0.buckets[0].remaining_percent, Some(50.));
         assert!(cache.retire(&account, 1, now));
         assert!(reading().is_none());
         assert!(cache.invalidate(&account, 2, now));

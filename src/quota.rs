@@ -328,6 +328,14 @@ impl QuotaCache {
                                 entry.backoff = None;
                             }
                             Err(error) => {
+                                // Preserve the last meters for diagnostics, but a failed
+                                // refresh cannot authorize another included-only request.
+                                if let Some(old) = &mut entry.observation {
+                                    old.age(completed_at);
+                                    if old.freshness == Freshness::Fresh {
+                                        old.freshness = Freshness::Unavailable;
+                                    }
+                                }
                                 entry.backoff = error.retry_at;
                             }
                         }
@@ -460,6 +468,32 @@ mod quota_cache {
             .await;
         assert_eq!(stale.buckets[0].freshness, Freshness::Stale);
         assert_eq!(stale.buckets[0].remaining_percent, Some(12.345));
+    }
+
+    #[tokio::test]
+    async fn failed_refresh_cannot_authorize_included_use() {
+        let cache = QuotaCache::default();
+        cache
+            .get_or_refresh(
+                key(),
+                1,
+                at(100),
+                Duration::ZERO,
+                || at(100),
+                || async { Ok(reading()) },
+            )
+            .await;
+        let failed = cache
+            .get_or_refresh(
+                key(),
+                1,
+                at(131),
+                Duration::ZERO,
+                || at(131),
+                || async { Err(ReadError { retry_at: None }) },
+            )
+            .await;
+        assert_eq!(failed.freshness, Freshness::Unavailable);
     }
 
     #[tokio::test]

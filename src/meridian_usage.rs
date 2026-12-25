@@ -35,8 +35,8 @@ pub struct ProfileUsage {
     /// Meridian says that the plan of the seat is used up.
     pub plan_spent: bool,
     pub credits: CreditsPolicy,
-    /// The entry says how the seat handles credits.
-    states_credits: bool,
+    /// An older report cannot clear a more recent depletion.
+    depleted_at: Option<SystemTime>,
     pub observation: Observation,
     /// What is known to be used up on a ChatGPT seat, and until when. Unlike the
     /// observation this does not age: used-up usage does not come back by itself.
@@ -73,13 +73,22 @@ impl ProfileUsage {
     }
 
     /// Whether a request may cost credits now, because the plan has nothing left.
-    pub fn spends(&self, now: SystemTime) -> bool {
-        self.credits != CreditsPolicy::Never && self.used_up(now)
+    pub fn spends(&self, now: SystemTime, model: &str) -> bool {
+        self.credits != CreditsPolicy::Never && self.used_up(now, Some(model))
     }
 
-    /// Whether the plan has nothing left, as far as is known.
-    pub fn used_up(&self, now: SystemTime) -> bool {
-        (self.used_up.values()).any(|reset| reset.is_none_or(|at| at > now))
+    /// Keep every depleted window between reads. At dispatch, only the
+    /// requested model's windows and the account-wide limits apply.
+    pub fn used_up(&self, now: SystemTime, model: Option<&str>) -> bool {
+        self.used_up.iter().any(|(id, reset)| {
+            reset.is_none_or(|at| at > now)
+                && model.is_none_or(|model| {
+                    id == CREDITS
+                        || kind(id).is_some_and(|(_, scope, _)| {
+                            crate::route_policy::applicable(&scope, model)
+                        })
+                })
+        })
     }
 
     /// The next reset that could change a spending decision, even without a new read.
@@ -107,15 +116,19 @@ impl ProfileUsage {
     /// Take over what an older reading knew to be used up, unless this one shows that
     /// there is usage again. One that failed, is stale or is malformed shows nothing.
     pub fn remember(&mut self, old: &Self, now: SystemTime) {
-        let complete = self.complete(now);
+        let newer = old
+            .depleted_at
+            .is_none_or(|at| self.observation.observed_at > at);
+        let complete = newer && self.complete(now);
+        if !newer && old.credits != CreditsPolicy::Never {
+            self.credits = self.credits.max(old.credits);
+        }
         for (id, reset) in &old.used_up {
             let reported = self.observation.buckets.iter().any(|b| b.id == *id);
-            if !(complete && (reported || reset.is_none())) {
-                self.used_up.entry(id.clone()).or_insert(*reset);
+            if !(complete && (reported || id == CREDITS)) {
+                self.depleted_at = self.depleted_at.max(old.depleted_at);
+                self.retain_reset(id.clone(), *reset);
             }
-        }
-        if !complete && !self.states_credits {
-            self.credits = old.credits;
         }
     }
 
@@ -124,13 +137,17 @@ impl ProfileUsage {
     fn absorb(&mut self, other: Self, now: SystemTime) {
         self.problem = self.problem.or(Some(TWICE));
         self.plan_spent |= other.plan_spent;
+        self.depleted_at = self.depleted_at.max(other.depleted_at);
         self.credits = self.credits.max(other.credits);
-        self.states_credits |= other.states_credits;
         self.observation = unread(now);
         for (id, reset) in other.used_up {
-            let until = self.used_up.entry(id).or_insert(reset);
-            *until = until.zip(reset).map(|(a, b)| a.max(b));
+            self.retain_reset(id, reset);
         }
+    }
+
+    fn retain_reset(&mut self, id: String, reset: Option<SystemTime>) {
+        let until = self.used_up.entry(id).or_insert(reset);
+        *until = until.zip(reset).map(|(a, b)| a.max(b));
     }
 }
 
@@ -189,9 +206,10 @@ fn profile(entry: &Value, now: SystemTime) -> ProfileUsage {
         )
     };
     let id = text("id").unwrap_or_default();
-    let sendable = !id.is_empty() && HeaderValue::from_str(id).is_ok();
+    let sendable = !id.is_empty() && id.trim() == id && HeaderValue::from_str(id).is_ok();
     let chatgpt = text("type") == Some("chatgpt");
-    let plan_spent = chatgpt && (says("planSpent") || says("servingOnCredits"));
+    let on_credits = says("servingOnCredits");
+    let plan_spent = chatgpt && (says("planSpent") || on_credits);
     let policy = text("creditsPolicy");
     let mut used_up = HashMap::new();
     if chatgpt {
@@ -200,11 +218,24 @@ fn profile(entry: &Value, now: SystemTime) -> ProfileUsage {
         }
         // Also from a stale entry: a used-up window stays so until it resets.
         for bucket in buckets(entry, now).0 {
-            if spent(std::slice::from_ref(&bucket)) {
+            if bucket.remaining_percent == Some(0.0) {
                 used_up.insert(bucket.id, bucket.reset_at);
             }
         }
     }
+    let fetched = entry
+        .get("fetchedAt")
+        .and_then(time)
+        .filter(|at| *at <= now);
+    let no_credits = policy == Some("never")
+        && !on_credits
+        && sendable
+        && !says("stale")
+        && !says("failure")
+        && !says("error")
+        && fetched.is_some_and(|at| {
+            now.duration_since(at).unwrap_or_default() <= Duration::from_secs(120)
+        });
     ProfileUsage {
         id: id.to_owned(),
         problem: (!sendable).then_some(ODD_ID),
@@ -212,13 +243,13 @@ fn profile(entry: &Value, now: SystemTime) -> ProfileUsage {
         plan_spent,
         credits: match policy {
             _ if !chatgpt => CreditsPolicy::Never,
-            Some("never") => CreditsPolicy::Never,
+            Some("never") if no_credits => CreditsPolicy::Never,
             Some("reserve") => CreditsPolicy::Reserve,
             // A Meridian that does not say may do the same as `immediately`.
             _ => CreditsPolicy::Immediately,
         },
-        states_credits: policy.is_some() || plan_spent,
-        observation: read(entry, now).unwrap_or_else(|| unread(now)),
+        depleted_at: (!used_up.is_empty()).then_some(fetched.unwrap_or(now)),
+        observation: read(entry, now).unwrap_or_else(|| unread(fetched.unwrap_or(now))),
         used_up,
     }
 }
@@ -233,11 +264,19 @@ fn unread(now: SystemTime) -> Observation {
 
 fn read(entry: &Value, now: SystemTime) -> Option<Observation> {
     let absent = |name: &str| entry.get(name).is_none_or(Value::is_null);
-    if !absent("error") || !(absent("stale") || entry["stale"] == false) {
+    if !absent("error") || !absent("failure") || !(absent("stale") || entry["stale"] == false) {
         return None;
     }
     let observed_at = time(entry.get("fetchedAt")?).filter(|at| *at <= now)?;
-    let (buckets, freshness) = buckets(entry, observed_at);
+    let (buckets, mut freshness) = buckets(entry, observed_at);
+    // A positive balance on just one meter cannot rule out a depleted plan.
+    if entry["type"] == "chatgpt"
+        && !["five_hour", "seven_day"]
+            .iter()
+            .all(|id| buckets.iter().any(|b| b.id == *id))
+    {
+        freshness = Freshness::Unavailable;
+    }
     (!buckets.is_empty()).then_some(Observation {
         buckets,
         freshness,
@@ -522,8 +561,10 @@ mod tests {
 
     /// A ChatGPT seat with this share used, until `reset`.
     fn seat(used: f64, reset: Value, fields: Value) -> Value {
-        let mut entry =
-            entry(json!([{"type": "five_hour", "utilization": used, "resetsAt": reset}]));
+        let mut entry = entry(
+            json!([{"type": "five_hour", "utilization": used, "resetsAt": reset},
+                {"type": "seven_day", "utilization": 0.1, "resetsAt": null}]),
+        );
         entry["type"] = "chatgpt".into();
         let fields = fields.as_object().unwrap().clone();
         entry.as_object_mut().unwrap().extend(fields);
@@ -568,7 +609,7 @@ mod tests {
             let seen = profiles[0].snapshot("gpt-6", now()).unwrap();
             assert_eq!(seen.freshness, Freshness::Unavailable);
             // One of them may cost money.
-            assert!(profiles[0].problem.is_some() && profiles[0].spends(now()));
+            assert!(profiles[0].problem.is_some() && profiles[0].spends(now(), "gpt-6"));
             assert!(healthy(&profiles[1], "claude-opus-5-6"));
         }
     }
@@ -595,8 +636,11 @@ mod tests {
         let on_credits = read(seat(0.1, reset.clone(), json!({"servingOnCredits": true})));
         for old in [&by_window, &without_reset, &by_plan, &on_credits] {
             // The age of the reading does not matter, only the reset if there is one.
-            assert!(old.spends(at(3_599_999)));
-            assert_eq!(old.spends(at(3_600_000)), !std::ptr::eq(old, &by_window));
+            assert!(old.spends(at(3_599_999), "gpt-6"));
+            assert_eq!(
+                old.spends(at(3_600_000), "gpt-6"),
+                !std::ptr::eq(old, &by_window)
+            );
             for unread in [
                 json!({"stale": true}),
                 json!({"error": "fixture"}),
@@ -607,29 +651,43 @@ mod tests {
                 json!({"windows": [{"type": "five_hour", "utilization": 0.1, "resetsAt": null}, {}]}),
             ] {
                 let seen = after(old, seat(0.1, reset.clone(), unread.clone()));
-                assert!(seen.spends(now()), "{unread}");
+                assert!(seen.spends(now(), "gpt-6"), "{unread}");
                 // What the user sees stays unknown.
                 let shown = seen.snapshot("gpt-6", now()).unwrap();
                 assert_ne!(shown.freshness, Freshness::Fresh, "{unread}");
                 assert!(!spent(&shown.buckets), "{unread}");
                 // It holds over several such reads.
-                assert!(after(&seen, seat(0.1, reset.clone(), unread)).spends(now()));
+                assert!(after(&seen, seat(0.1, reset.clone(), unread)).spends(now(), "gpt-6"));
             }
-            assert!(!after(old, seat(0.1, reset.clone(), json!({}))).used_up(now()));
+            for fetched in [NOW - 2000, NOW - 1000] {
+                let older = seat(0.1, reset.clone(), json!({"fetchedAt":fetched}));
+                assert!(after(old, older).used_up(now(), None));
+            }
+            assert!(
+                !after(old, seat(0.1, reset.clone(), json!({"fetchedAt":NOW})))
+                    .used_up(now(), None)
+            );
         }
+        // Older exhaustion must not shorten the current reset. Otherwise the
+        // next refresh would forget the seat before applying a stale balance.
+        let earlier = seat(1.0, json!(NOW + 1000), json!({"fetchedAt": NOW - 3000}));
+        let retained = after(&by_window, earlier);
+        assert!(retained.spends(at(2000), "gpt-6"));
+        let healthy = seat(0.1, reset.clone(), json!({"fetchedAt": NOW - 2000}));
+        assert!(after(&retained, healthy).spends(at(2000), "gpt-6"));
         // A window that a reading leaves out is not shown to be usable again.
         let week =
             json!({"windows": [{"type": "seven_day", "utilization": 0.1, "resetsAt": null}]});
-        assert!(after(&by_window, seat(0.0, Value::Null, week)).spends(now()));
+        assert!(after(&by_window, seat(0.0, Value::Null, week)).spends(now(), "gpt-6"));
         // Stale news of a used-up window is news.
-        assert!(read(seat(1.0, reset.clone(), json!({"stale": true}))).spends(now()));
+        assert!(read(seat(1.0, reset.clone(), json!({"stale": true}))).spends(now(), "gpt-6"));
     }
 
     #[test]
-    fn a_failed_reading_keeps_the_credits_policy() {
+    fn a_failed_reading_cannot_reuse_old_no_credit_permission() {
         let never = read(seat(1.0, Value::Null, json!({"creditsPolicy": "never"})));
         for (fields, spends) in [
-            (json!({"error": "fixture"}), false),
+            (json!({"error": "fixture"}), true),
             (
                 json!({"error": "fixture", "creditsPolicy": "reserve"}),
                 true,
@@ -638,8 +696,8 @@ mod tests {
         ] {
             let mut new = read(seat(0.1, Value::Null, fields.clone()));
             new.remember(&never, now());
-            assert!(new.used_up(now()));
-            assert_eq!(new.spends(now()), spends, "{fields}");
+            assert!(new.used_up(now(), None));
+            assert_eq!(new.spends(now(), "gpt-6"), spends, "{fields}");
         }
     }
 }

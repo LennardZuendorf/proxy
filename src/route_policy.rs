@@ -63,7 +63,13 @@ pub(crate) fn applicable(scope: &Scope, model: &str) -> bool {
     match scope {
         Scope::Account => true,
         Scope::Models(models) => models.iter().any(|m| m == model),
-        Scope::Family(family) => crate::provider_setup::in_family(model, family),
+        Scope::Family(family) => {
+            crate::provider_setup::in_family(model, family)
+                || (crate::settings::is_gpt(model)
+                    && model
+                        .strip_prefix(family)
+                        .is_some_and(|suffix| suffix.starts_with('-')))
+        }
         Scope::Api => false,
     }
 }
