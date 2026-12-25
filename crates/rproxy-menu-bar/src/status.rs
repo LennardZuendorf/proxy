@@ -3,6 +3,12 @@ use std::ffi::OsStr;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[path = "../../../src/status/labels.rs"]
+mod labels;
+#[path = "../../../src/status/quota_view.rs"]
+mod quota_view;
+
+pub(crate) const MAX_STATUS_BYTES: usize = 256 * 1024;
 pub const MAX_OBSERVATION_AGE_MS: u64 = 10_000;
 pub const PREVIEW_ENV: &str = "RPROXY_MENU_BAR_PREVIEW";
 const FIXTURE_NOW_MS: u64 = 1_800_000_000_000;
@@ -11,6 +17,9 @@ const FIXTURE_NOW_MS: u64 = 1_800_000_000_000;
 #[serde(rename_all = "snake_case")]
 pub enum ServiceState {
     Running,
+    Starting,
+    Recovering,
+    Failed,
     Stopped,
     Unknown,
     #[default]
@@ -43,20 +52,44 @@ pub struct Route {
     pub provider: String,
     pub model: String,
     pub reason: String,
+    pub at_ms: Option<u64>,
 }
 
-#[derive(Debug, Deserialize)]
-struct Quota {
-    freshness: QuotaFreshness,
-    observed_at_ms: u64,
+impl Route {
+    fn parse(entry: Value) -> Option<Self> {
+        let mut row: Self = serde_json::from_value(entry).ok()?;
+        row.alias = labels::tier(&row.alias).into();
+        row.provider = labels::provider(&row.provider).into();
+        row.model = labels::model(&row.model).into();
+        row.reason = labels::reason(&row.reason).into();
+        Some(row)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureCode {
+    StartupFailed,
+    UnexpectedExit,
+    RestartLimit,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct Failure {
+    pub code: FailureCode,
+    pub at_ms: Option<u64>,
 }
 
 #[derive(Debug)]
 pub struct Snapshot {
     observed_at_ms: u64,
     service: ServiceState,
-    recent_routes: Vec<Route>,
-    quota: Option<Quota>,
+    can_start: bool,
+    last_failure: Option<Failure>,
+    recent_routes: Option<Vec<Route>>,
+    quota: Option<quota_view::QuotaView>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,47 +112,130 @@ struct WireStatus {
 #[derive(Deserialize)]
 struct WireService {
     state: String,
+    #[serde(default)]
+    can_start: Value,
+    #[serde(default)]
+    last_failure: Value,
 }
 
 pub fn parse_status(bytes: &[u8]) -> Result<Snapshot, StatusError> {
+    if bytes.len() > MAX_STATUS_BYTES {
+        return Err(StatusError::InvalidData);
+    }
     let wire: WireStatus = serde_json::from_slice(bytes).map_err(|_| StatusError::InvalidData)?;
     if wire.schema_version != 1 {
         return Err(StatusError::UnsupportedVersion);
     }
     let service = match wire.service.state.as_str() {
         "running" => ServiceState::Running,
+        "starting" => ServiceState::Starting,
+        "recovering" => ServiceState::Recovering,
+        "failed" => ServiceState::Failed,
         "stopped" => ServiceState::Stopped,
         _ => ServiceState::Unknown,
     };
     let recent_routes = match wire.recent_routes {
-        Value::Array(entries) => entries
-            .into_iter()
-            .filter_map(|entry| serde_json::from_value(entry).ok())
-            .collect(),
-        _ => Vec::new(),
+        Value::Array(entries) => {
+            let empty = entries.is_empty();
+            let rows: Vec<_> = entries
+                .into_iter()
+                .filter_map(Route::parse)
+                .take(20)
+                .collect();
+            (empty || !rows.is_empty()).then_some(rows)
+        }
+        _ => None,
     };
+    let mut quota = serde_json::from_value::<quota_view::QuotaView>(wire.quota).ok();
+    if let Some(quota) = &mut quota {
+        quota.sanitize();
+        // Older v1 snapshots can omit expiry. Even an unavailable summary
+        // may include fresh windows whose readings expire during a poll.
+        let mut limit = |freshness: &str, sample: Option<u64>, reset: Option<u64>| {
+            if freshness != "fresh" {
+                return;
+            }
+            // Missing or future samples were already invalid at observation.
+            let deadline = sample
+                .filter(|&at| at <= wire.observed_at_ms)
+                .map_or(wire.observed_at_ms, |at| at.saturating_add(120_001));
+            let deadline = reset.map_or(deadline, |at| at.min(deadline));
+            quota.expires_at_ms = Some(quota.expires_at_ms.unwrap_or(deadline).min(deadline));
+        };
+        limit(&quota.freshness, quota.observed_at_ms, None);
+        for target in &quota.targets {
+            limit(&target.freshness, target.observed_at_ms, None);
+            for window in &target.windows {
+                limit(
+                    &window.freshness,
+                    window.observed_at_ms,
+                    window.resets_at_ms,
+                );
+            }
+        }
+    }
     Ok(Snapshot {
         service,
+        can_start: wire.service.can_start == Value::Bool(true),
         observed_at_ms: wire.observed_at_ms,
         recent_routes,
-        quota: serde_json::from_value(wire.quota).ok(),
+        last_failure: serde_json::from_value(wire.service.last_failure).ok(),
+        quota,
     })
 }
 
 #[derive(Debug, Serialize)]
 pub struct QuotaView {
     pub freshness: QuotaFreshness,
-    pub observed_at_ms: u64,
+    pub observed_at_ms: Option<u64>,
+    pub expires_at_ms: Option<u64>,
     pub current: bool,
+    pub truncated: bool,
+    pub targets: Vec<quota_view::TargetView>,
+}
+
+impl QuotaView {
+    fn new(quota: &quota_view::QuotaView, now: u64, live: bool) -> Self {
+        let freshness = match quota.freshness.as_str() {
+            "fresh" => QuotaFreshness::Fresh,
+            "stale" => QuotaFreshness::Stale,
+            "unavailable" => QuotaFreshness::Unavailable,
+            "inapplicable" => QuotaFreshness::Inapplicable,
+            _ => QuotaFreshness::Unknown,
+        };
+        let current = live
+            && quota.expires_at_ms.is_none_or(|at| now < at)
+            && quota.observed_at_ms.is_none_or(|at| at <= now)
+            && (freshness != QuotaFreshness::Fresh || quota.observed_at_ms.is_some());
+        let mut targets = quota.targets.clone();
+        if !current {
+            for target in &mut targets {
+                target.waiting_for_usage = None;
+                target.blocked = None;
+            }
+        }
+        Self {
+            freshness,
+            observed_at_ms: quota.observed_at_ms,
+            expires_at_ms: quota.expires_at_ms,
+            current,
+            truncated: quota.truncated,
+            targets,
+        }
+    }
 }
 
 #[derive(Debug, Default, Serialize)]
 pub struct StatusView {
     pub service: ServiceState,
+    #[serde(skip)]
+    pub(crate) can_start: bool,
     pub freshness: Freshness,
     pub age_ms: Option<u64>,
     pub last_known: bool,
     pub observed_at_ms: Option<u64>,
+    pub last_failure: Option<Failure>,
+    pub history_available: bool,
     pub recent_routes: Vec<Route>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quota: Option<QuotaView>,
@@ -150,6 +266,7 @@ impl StatusState {
             None => Freshness::Unknown,
         };
         StatusView {
+            can_start: snapshot.can_start,
             service: if self.current {
                 snapshot.service
             } else {
@@ -159,13 +276,17 @@ impl StatusState {
             age_ms,
             last_known: !self.current,
             observed_at_ms: Some(snapshot.observed_at_ms),
-            recent_routes: snapshot.recent_routes.clone(),
-            quota: snapshot.quota.as_ref().map(|quota| QuotaView {
-                freshness: quota.freshness,
-                observed_at_ms: quota.observed_at_ms,
-                current: self.current
-                    && freshness == Freshness::Fresh
-                    && quota.observed_at_ms <= now_ms,
+            last_failure: snapshot.last_failure,
+            history_available: snapshot.recent_routes.is_some(),
+            recent_routes: snapshot.recent_routes.clone().unwrap_or_default(),
+            quota: snapshot.quota.as_ref().map(|quota| {
+                QuotaView::new(
+                    quota,
+                    now_ms,
+                    self.current
+                        && freshness == Freshness::Fresh
+                        && snapshot.service == ServiceState::Running,
+                )
             }),
         }
     }
@@ -174,6 +295,9 @@ impl StatusState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Preview {
     Running,
+    Starting,
+    Recovering,
+    Failed,
     Stale,
     Offline,
 }
@@ -182,9 +306,14 @@ impl Preview {
     pub fn parse(value: &OsStr) -> Result<Self, &'static str> {
         match value.to_str() {
             Some("running") => Ok(Self::Running),
+            Some("starting") => Ok(Self::Starting),
+            Some("recovering") => Ok(Self::Recovering),
+            Some("failed") => Ok(Self::Failed),
             Some("stale") => Ok(Self::Stale),
             Some("offline") => Ok(Self::Offline),
-            _ => Err("Set RPROXY_MENU_BAR_PREVIEW to running, stale or offline."),
+            _ => Err(
+                "Set RPROXY_MENU_BAR_PREVIEW to running, starting, recovering, failed, stale or offline.",
+            ),
         }
     }
 
@@ -195,6 +324,9 @@ impl Preview {
     pub fn snapshot(self) -> Option<Snapshot> {
         let fixture: &[u8] = match self {
             Self::Running => include_bytes!("../fixtures/running.json"),
+            Self::Starting => include_bytes!("../fixtures/starting.json"),
+            Self::Recovering => include_bytes!("../fixtures/recovering.json"),
+            Self::Failed => include_bytes!("../fixtures/failed.json"),
             Self::Stale => include_bytes!("../fixtures/stale.json"),
             Self::Offline => include_bytes!("../fixtures/offline.json"),
         };

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The offline test arms CI runs on its ubuntu leg: cargo test, cargo build, the nineteen integration
+# The offline test arms CI runs on its ubuntu leg: cargo test, cargo build, the integration
 # suites against the built binary, the packaging tests, and this repo's tracked shell gate tests
 # (tests/unit/*.sh). Invoked by `task test` (Taskfile.yml) and tests/verify.sh (which publishes the
 # result as the `vm/tests` commit status).
@@ -58,12 +58,17 @@ if [ -x "$BIN" ]; then
     live_usage.py \
     provider_catalog_cache.py \
     session_binding_contract.py \
+    status_json.py \
+    status_routes.py \
+    status_usage.py \
     background_control.py \
     aliases_cli.py
   do
     note "integration: $suite"
     python3 "tests/$suite" "$BIN" || bad "integration failed: $suite"
   done
+  note "headless menu bar controller"
+  RPROXY_TEST_BIN="$BIN" cargo test --locked --manifest-path crates/rproxy-menu-bar/Cargo.toml --lib controller_candidate_cycle -- --ignored || bad "menu bar controller failed"
   note "integration: quota_identity.py --fixture"
   python3 tests/quota_identity.py "$BIN" --fixture || bad "integration failed: quota_identity.py --fixture"
   note "integration: provider_setup.py --network"
@@ -79,4 +84,4 @@ if [ "$fail" != 0 ]; then
   printf 'xx tests FAILED\n' >&2
   exit 1
 fi
-note "tests OK (gate tests, cargo test, build, 19 integration, packaging)"
+note "tests OK (gate tests, cargo test, build, integration, packaging)"

@@ -8,7 +8,7 @@ use std::{
 };
 
 /// The bucket of a ChatGPT seat whose plan is used up although no window says so.
-const CREDITS: &str = "credits";
+pub(crate) const CREDITS: &str = "credits";
 
 /// When Meridian lets a seat with a used-up plan go on with purchased credits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -80,6 +80,16 @@ impl ProfileUsage {
     /// Whether the plan has nothing left, as far as is known.
     pub fn used_up(&self, now: SystemTime) -> bool {
         (self.used_up.values()).any(|reset| reset.is_none_or(|at| at > now))
+    }
+
+    /// The next reset that could change a spending decision, even without a new read.
+    pub(crate) fn next_reset(&self, now: SystemTime) -> Option<SystemTime> {
+        self.used_up
+            .values()
+            .flatten()
+            .copied()
+            .filter(|&at| at > now)
+            .min()
     }
 
     /// Whether both are readings of the same profile.

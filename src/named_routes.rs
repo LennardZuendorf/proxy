@@ -16,6 +16,7 @@ use crate::{
         StartGuard, Target,
     },
     settings::{Connection, ConnectionProvider, RouteConfig, RouteMode, RouteTarget, Settings},
+    status::labels::reasons::DecisionCause,
 };
 use axum::{
     Json,
@@ -189,7 +190,12 @@ fn native_reading(
     }
     (snapshot, spends)
 }
-enum Refusal {
+pub(crate) enum Spending {
+    Hosted { budget: bool },
+    Native { spends: bool },
+}
+
+pub(crate) enum Refusal {
     /// Nothing is left that the user allowed to use.
     Spent,
     /// Only a current reading would show that something is left. Holds the reason.
@@ -207,12 +213,28 @@ fn permits(
     (snapshot, spends): &(QuotaSnapshot, bool),
     now: SystemTime,
 ) -> Result<(), Refusal> {
-    let paid = item.candidate.billing == BillingEligibility::PaidAllowed;
-    let budget = match &item.transport {
-        Transport::Hosted { monthly_budget, .. } => monthly_budget.is_some(),
-        _ if *spends && !paid => return Err(Refusal::Spent),
+    let spending = match &item.transport {
+        Transport::Hosted { monthly_budget, .. } => Spending::Hosted {
+            budget: monthly_budget.is_some(),
+        },
+        _ => Spending::Native { spends: *spends },
+    };
+    check_spending(&item.candidate, snapshot, spending, now)
+}
+
+/// The cached spending check used by both sends and status. This does not select a route.
+pub(crate) fn check_spending(
+    candidate: &Candidate,
+    snapshot: &QuotaSnapshot,
+    spending: Spending,
+    now: SystemTime,
+) -> Result<(), Refusal> {
+    let paid = candidate.billing == BillingEligibility::PaidAllowed;
+    let budget = match spending {
+        Spending::Hosted { budget } => budget,
+        Spending::Native { spends: true } if !paid => return Err(Refusal::Spent),
         // Otherwise the provider has its own limits, and unknown usage is no reason.
-        _ => return Ok(()),
+        Spending::Native { .. } => return Ok(()),
     };
     // A budget holds whatever the user pays for. Consent covers everything else.
     let used_up = |b: &QuotaBucket| {
@@ -226,7 +248,7 @@ fn permits(
     if !paid {
         let mode = RouteMode::Default;
         let counts = Default::default();
-        let state = route_policy::assess(&item.candidate, Some(snapshot), &counts, mode, now);
+        let state = route_policy::assess(candidate, Some(snapshot), &counts, mode, now);
         if state.class == Classification::Exhausted {
             return Err(Refusal::Spent);
         }
@@ -278,7 +300,7 @@ fn decide(
     items: &[OptionTarget],
     mode: RouteMode,
     counts: &crate::session_routes::Counts,
-    may: impl Fn(&OptionTarget) -> bool,
+    mut may: impl FnMut(&OptionTarget) -> bool,
 ) -> RouteDecision {
     let (mut candidates, snapshots, at) = assessable(proxy, items);
     for (item, candidate) in items.iter().zip(&mut candidates) {
@@ -306,7 +328,7 @@ fn spread_choice(
     items.iter().position(|item| item.index == index)
 }
 /// The `YYYY-MM-DDTHH:MM:SSZ` form of a Unix time.
-fn utc(seconds: u64) -> String {
+pub(crate) fn utc(seconds: u64) -> String {
     let (days, rest) = (seconds / 86400, seconds % 86400);
     let (year, month, day) = crate::hosted::civil(days);
     format!(
@@ -424,6 +446,58 @@ fn prepare<'a>(
         }
     }
     prepared
+}
+
+impl DecisionCause {
+    fn selected(
+        mode: RouteMode,
+        decision: &RouteDecision,
+        i: usize,
+        skipped_content: bool,
+    ) -> Self {
+        // Excluded covers several unrelated checks, including history and duplicate
+        // suppression. Only name a skip when we have specific evidence.
+        match mode {
+            // List position does not explain a weighted turn.
+            RouteMode::Spread => Self::Weighted,
+            _ if skipped_content => Self::Content,
+            _ if decision.assessments[..i]
+                .iter()
+                .any(|a| a.class == Classification::Exhausted) =>
+            {
+                Self::Exhausted
+            }
+            RouteMode::Default => Self::Ordered,
+            RouteMode::Pinned => Self::Pinned,
+            RouteMode::Saving => Self::Saving,
+            RouteMode::Intelligent => match decision.assessments[i].class {
+                Classification::Healthy => Self::Healthy,
+                Classification::Tight => Self::Tight,
+                Classification::Unknown => Self::Unknown,
+                Classification::Paid => Self::Paid,
+                Classification::Excluded | Classification::Exhausted => {
+                    unreachable!("not eligible")
+                }
+            },
+        }
+    }
+
+    fn retry(response: &Response) -> Self {
+        match response.status() {
+            StatusCode::TOO_MANY_REQUESTS => Self::RateLimit,
+            _ => Self::Failure,
+        }
+    }
+
+    fn record(self, proxy: &Proxy, name: &str, item: &OptionTarget, response: &Response) {
+        let model = response
+            .extensions()
+            .get::<SentModel>()
+            .map_or(item.spec.model.as_str(), |sent| sent.0.as_str());
+        proxy
+            .status
+            .record(name, item.provider, model, self.label());
+    }
 }
 
 /// The `x-rproxy-route` value of a native target.
@@ -1327,6 +1401,7 @@ pub async fn inference(
     // Items that only a session observed on them may use, not a new choice.
     let mut unlisted = vec![];
     let mut refused = vec![];
+    let mut content_skip = None;
     // Targets left out only for now, as (position, provider).
     let mut waiting: Vec<(usize, ConnectionProvider)> = vec![];
     let (mode, mut items) = match bound_to {
@@ -1340,6 +1415,13 @@ pub async fn inference(
             let prepared = prepare(proxy, settings, name, mode, requirements);
             let mut items = prepared.items;
             refused = prepared.refused;
+            content_skip = prepared.excluded.iter().find_map(|&(index, _, reason)| {
+                matches!(
+                    reason,
+                    "content_unsupported" | "tools_unverified" | "text_unsupported"
+                )
+                .then_some(index)
+            });
             waiting = (prepared.excluded.iter())
                 .filter(|(_, _, reason)| temporary(reason))
                 .filter_map(|(index, spec, _)| {
@@ -1372,6 +1454,10 @@ pub async fn inference(
         }
         return no_eligible_route();
     }
+    let chosen = |decision: &RouteDecision, i, item: &OptionTarget| {
+        let skipped = content_skip.is_some_and(|index| index < item.index);
+        DecisionCause::selected(mode, decision, i, skipped)
+    };
     let Some(session) = session else {
         // The first target that could take the request, if nothing were in the way now.
         let first = (items.iter().map(|item| (item.index, item.provider)))
@@ -1402,30 +1488,49 @@ pub async fn inference(
         let may = |item: &OptionTarget| history.fits(item);
         let none = Default::default();
         let mode = RouteMode::Default;
-        let any = decide(proxy, &items, mode, &none, |_| true).selected;
+        let any = decide(proxy, &items, mode, &none, |_| true);
         let first = first.map(|(index, _)| index);
         // Skipping a first target that is used up or not readable now is a move, which
         // skips the targets that the history cannot move to. Targets that cannot carry
         // the request at all are not among the items.
-        let i = match any {
-            None => {
-                return exhausted(proxy, &items, mode, able).unwrap_or_else(no_eligible_route);
-            }
-            Some(i) if Some(items[i].index) == first => i,
-            Some(_) => match decide(proxy, &items, mode, &none, may).selected {
-                Some(i) => i,
+        let Some(mut i) = any.selected else {
+            return exhausted(proxy, &items, mode, able).unwrap_or_else(no_eligible_route);
+        };
+        let mut cause = chosen(&any, i, &items[i]);
+        if Some(items[i].index) != first {
+            let mut constrained = false;
+            let fitting = decide(proxy, &items, mode, &none, |item| {
+                let fits = may(item);
+                constrained |= !fits && item.index == items[i].index;
+                fits
+            });
+            match fitting.selected {
+                Some(next) => {
+                    if history.remembered == Some(items[next].index) {
+                        cause = DecisionCause::Remembered;
+                    } else if constrained {
+                        cause = DecisionCause::Portability;
+                    } else if next != i {
+                        cause = chosen(&fitting, next, &items[next]);
+                    }
+                    i = next;
+                }
                 // History that cannot move goes to the first target, which answers
                 // with its own limit error.
                 None if Some(items[0].index) == first => {
                     if let Err(refusal) = permitted(proxy, &items[0]) {
                         return refused_by(proxy, &items[0], mode, refusal);
                     }
-                    0
+                    i = 0;
+                    cause = if constrained {
+                        DecisionCause::Portability
+                    } else {
+                        DecisionCause::Ordered
+                    };
                 }
                 None => return target_not_ready(),
-            },
-        };
-        let mut i = i;
+            }
+        }
         // Without session headers a pinned route is dispatched in default order.
         let pinned = settings.effective_mode(name, None) == RouteMode::Pinned;
         let mut tried = vec![i];
@@ -1452,6 +1557,7 @@ pub async fn inference(
             )
             .await
             {
+                cause = DecisionCause::retry(&response);
                 (i, response) = (next, reply);
             }
         }
@@ -1465,6 +1571,9 @@ pub async fn inference(
                 "Could not remember the target of a session: {}.",
                 err.kind()
             );
+        }
+        if response.status().is_success() {
+            cause.record(proxy, name, &items[i], &response);
         }
         return response;
     };
@@ -1492,11 +1601,13 @@ pub async fn inference(
         now(),
         |counts, old| {
             if let Some(old) = old {
-                picked = items
+                let previous = items
                     .iter()
                     .position(|x| old.covers(&target(x, name, mode)));
                 if old.held && old.committed {
-                    let item = &items[picked?];
+                    let i = previous?;
+                    picked = Some((i, DecisionCause::Bound));
+                    let item = &items[i];
                     let mut target = old.target.clone();
                     // A session that began without a known account keeps the one it gets.
                     target
@@ -1505,8 +1616,9 @@ pub async fn inference(
                     return Some((target, grants(item)));
                 }
                 if let Some(i) =
-                    picked.filter(|&i| !old.held && permitted(proxy, &items[i]).is_ok())
+                    previous.filter(|&i| !old.held && permitted(proxy, &items[i]).is_ok())
                 {
+                    picked = Some((i, DecisionCause::Remembered));
                     return Some((session_target(&items[i]), grants(&items[i])));
                 }
                 // No target answered the session yet, or a request from `default` mode
@@ -1515,14 +1627,15 @@ pub async fn inference(
             created = true;
             let listed = |item: &OptionTarget| !repeats(&items, &unlisted, item);
             let decision = decide(proxy, &items, mode, counts, listed);
-            picked = spread_choice(&items, &decision, |pool| proxy.spread.pick(name, pool));
-            none_usable = picked.is_none();
-            let i = picked?;
+            let i = spread_choice(&items, &decision, |pool| proxy.spread.pick(name, pool));
+            none_usable = i.is_none();
+            let i = i?;
+            picked = Some((i, chosen(&decision, i, &items[i])));
             Some((session_target(&items[i]), grants(&items[i])))
         },
     );
-    let (binding, mut i) = match (binding, picked) {
-        (Ok(binding), Some(i)) => (binding, i),
+    let (binding, mut i, mut cause) = match (binding, picked) {
+        (Ok(binding), Some((i, cause))) => (binding, i, cause),
         _ if none_usable => {
             return exhausted(proxy, &items, mode, able).unwrap_or_else(no_eligible_route);
         }
@@ -1553,6 +1666,7 @@ pub async fn inference(
         let (Ok(_), Some(next)) = (replaced, next) else {
             break;
         };
+        cause = DecisionCause::retry(&response);
         i = next;
         tried.push(i);
         (response, rejected) = dispatch(proxy, &items[i], uri, headers, payload.clone()).await;
@@ -1561,6 +1675,7 @@ pub async fn inference(
         if !binding.committed && sessions.commit(&key, now()).is_err() {
             return not_saved();
         }
+        cause.record(proxy, name, &items[i], &response);
         return bound(response);
     }
     // An ambiguous failure keeps its reservation: the upstream may still be working.
@@ -1891,6 +2006,53 @@ fn window_json(bucket: &QuotaBucket, serves: Option<&str>, now: SystemTime) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reasons_use_assessments_and_the_actual_pick() {
+        use Classification::*;
+        let chosen = |mode, classes: &[Classification], skipped| {
+            let decision = RouteDecision {
+                selected: Some(0), // The policy's preview may differ from the actual turn.
+                pool: vec![],
+                assessments: classes
+                    .iter()
+                    .map(|&class| route_policy::Assessment {
+                        class,
+                        reason: "fixture",
+                        limiting_buckets: vec![],
+                        reset_at: None,
+                    })
+                    .collect(),
+            };
+            DecisionCause::selected(mode, &decision, 1, skipped).label()
+        };
+        use RouteMode::*;
+        assert_eq!(
+            chosen(Default, &[Excluded, Healthy], false),
+            "First eligible target in order"
+        );
+        assert_eq!(
+            chosen(Default, &[Exhausted, Healthy], false),
+            "Skipped an exhausted target"
+        );
+        assert_eq!(
+            chosen(Default, &[Excluded, Healthy], true),
+            "Skipped a target that cannot carry this request"
+        );
+        assert_eq!(chosen(Spread, &[Healthy, Unknown], false), "Weighted turn");
+        assert_eq!(
+            chosen(Spread, &[Exhausted, Healthy], false),
+            "Weighted turn"
+        );
+        for (class, label) in [
+            (Healthy, "Preferred healthy target"),
+            (Tight, "Best available target has low allowance"),
+            (Unknown, "Best available target has unknown usage"),
+            (Paid, "Best available target may use credits"),
+        ] {
+            assert_eq!(chosen(Intelligent, &[Excluded, class], false), label);
+        }
+    }
+
     #[test]
     fn native_rejections_are_definitive() {
         let answer = |status: u16| error(StatusCode::from_u16(status).unwrap(), "fixture");

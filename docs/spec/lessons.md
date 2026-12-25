@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-16
+updated: 2026-12-25
 ---
 
 # Lessons
@@ -28,3 +28,10 @@ Rules learned from failures. Add one entry per lesson.
 **Rule:** Keep continuation intent while lookup is unavailable, let the daemon verify the binding, and treat its conflict as terminal. Check recovery in the same client session.
 **Tags:** routing, sessions, opencode, omp
 **Date:** 2026-12-16
+
+### A missing control socket can be temporary
+
+**Pattern:** A service can hold its owner lock before its control socket accepts connections. A poll during that gap could offer Start while the service was already starting.
+**Rule:** Check for an active owner without waiting or starting the service. When the evidence is inconclusive, show status as unavailable and disable controls.
+**Tags:** status, lifecycle, menu bar
+**Date:** 2026-12-25

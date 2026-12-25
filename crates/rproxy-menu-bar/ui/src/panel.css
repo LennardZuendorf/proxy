@@ -118,14 +118,20 @@ body {
 }
 
 .service {
-  display: flex;
-  justify-content: space-between;
+  display: grid;
+  grid-template-columns: 1fr auto;
   align-items: center;
   gap: 8px;
   padding: 11px 12px;
   border: 1px solid var(--border);
   border-radius: 10px;
   background: var(--subtle);
+}
+
+.service-detail {
+  grid-column: 1 / -1;
+  color: var(--muted);
+  font-size: 11px;
 }
 
 .service-copy h2, .routes h2, .quota h2 {
@@ -164,12 +170,15 @@ body {
   border-color: transparent;
 }
 
+.status-badge.status-recovering[data-slot="badge"],
+.status-badge.status-starting[data-slot="badge"],
 .status-badge.status-stale[data-slot="badge"] {
   color: var(--warning);
   background: var(--warning-soft);
   border-color: transparent;
 }
 
+.status-badge.status-failed[data-slot="badge"],
 .status-badge.status-unavailable[data-slot="badge"] {
   color: var(--danger);
   background: var(--danger-soft);
@@ -189,6 +198,18 @@ body {
 
 .routes h2 {
   margin-bottom: 7px;
+}
+
+.routes summary {
+  margin: 6px 0;
+  color: var(--brand);
+  cursor: pointer;
+  font-size: 11px;
+}
+
+.route-reason time {
+  margin-left: auto;
+  white-space: nowrap;
 }
 
 .route-list {
@@ -258,12 +279,40 @@ body {
 }
 
 .quota {
+  margin-top: 12px;
+  padding: 0 2px;
+  font-size: 12px;
+}
+
+.quota-heading {
   display: flex;
   justify-content: space-between;
   align-items: baseline;
   gap: 8px;
-  margin-top: 11px;
-  padding: 0 2px;
+  flex-wrap: wrap;
+  row-gap: 2px;
+}
+
+.quota-target {
+  margin-top: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+}
+
+.quota-target h3 {
+  font-weight: 600;
+}
+
+.quota-window {
+  margin-top: 5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.quota-warning {
+  color: var(--warning);
+  font-weight: 600;
+  margin-top: 3px;
 }
 
 .quota span {

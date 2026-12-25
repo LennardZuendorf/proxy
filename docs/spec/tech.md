@@ -1,6 +1,6 @@
 ---
 type: hub
-updated: 2026-12-23
+updated: 2026-12-25
 ---
 
 # Tech
@@ -27,6 +27,8 @@ One Rust daemon on loopback serves Anthropic Messages and OpenAI Responses. It r
 - [Tier names](decisions/tier-names.md)
 
 ## Current shape
+
+`rproxy status --json` reads service state without starting the server. Its v1 snapshot can include cached quota with freshness and the last 20 successful routing decisions with their reasons. The daemon keeps this history in memory using only approved display labels. The menu bar checks fresh status before enabling controls and reads it again to confirm each action.
 
 - [Provider routing](tech/provider-routing.md): runtime catalogs, quota diagnostics and session bindings.
 - [Model aliases and client integration](areas/model-aliases.md): settings, model pins, provider lifecycle and transports.
