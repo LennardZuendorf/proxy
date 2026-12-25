@@ -54,7 +54,10 @@ fn status_optional_fields_degrade_independently() {
 
 #[test]
 fn status_invalid_required_fields_are_unavailable() {
+    let array = json!([1, NOW, {"state":"failed", "can_start":true}]);
+    assert!(parse_status(&serde_json::to_vec(&array).unwrap()).is_err());
     for (field, invalid) in [
+        ("service", json!(["failed", true])),
         ("schema_version", json!(2)),
         ("observed_at_ms", json!(-1)),
         ("service", json!({"state": 1})),

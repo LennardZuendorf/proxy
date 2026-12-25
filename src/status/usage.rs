@@ -313,6 +313,7 @@ fn window(bucket: &QuotaBucket, now: SystemTime) -> (WindowView, Option<SystemTi
         Window::FiveHour if bucket.id == "session" => "session",
         Window::FiveHour if bucket.id == "rolling" => "rolling",
         Window::FiveHour => "five_hour",
+        Window::Weekly if matches!(bucket.scope, crate::quota::Scope::Family(_)) => "weekly_family",
         Window::Weekly => "weekly",
         Window::Monthly => "monthly",
         Window::Budget if bucket.id == "key_limit" => "key_limit",

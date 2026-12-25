@@ -27,8 +27,8 @@ pub fn reason(name: &str) -> &str {
 
 pub fn window(name: &str) -> &str {
     match name {
-        "five_hour" | "weekly" | "monthly" | "budget" | "key_limit" | "session" | "rolling"
-        | "balance" => name,
+        "five_hour" | "weekly" | "weekly_family" | "monthly" | "budget" | "key_limit"
+        | "session" | "rolling" | "balance" => name,
         _ => "unknown",
     }
 }

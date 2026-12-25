@@ -7,7 +7,7 @@ export type Usage = {
   observed_at_ms: number | null
 }
 type UsageWindow = Usage & {
-  kind: "five_hour" | "weekly" | "monthly" | "budget" | "key_limit" | "session" | "rolling" | "balance" | "unknown"
+  kind: "five_hour" | "weekly" | "weekly_family" | "monthly" | "budget" | "key_limit" | "session" | "rolling" | "balance" | "unknown"
   remaining_percent: number | null
   resets_at_ms: number | null
 }

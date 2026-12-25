@@ -122,7 +122,14 @@ pub fn parse_status(bytes: &[u8]) -> Result<Snapshot, StatusError> {
     if bytes.len() > MAX_STATUS_BYTES {
         return Err(StatusError::InvalidData);
     }
-    let wire: WireStatus = serde_json::from_slice(bytes).map_err(|_| StatusError::InvalidData)?;
+    // Serde also accepts positional arrays for structs. Only named service
+    // fields in a v1 object may enable controls.
+    let document: Value = serde_json::from_slice(bytes).map_err(|_| StatusError::InvalidData)?;
+    if !document.get("service").is_some_and(Value::is_object) {
+        return Err(StatusError::InvalidData);
+    }
+    let wire: WireStatus =
+        serde_json::from_value(document).map_err(|_| StatusError::InvalidData)?;
     if wire.schema_version != 1 {
         return Err(StatusError::UnsupportedVersion);
     }

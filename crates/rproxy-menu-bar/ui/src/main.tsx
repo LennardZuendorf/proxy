@@ -51,6 +51,7 @@ const failures = {
 const windowLabels = {
   five_hour: "Five hours",
   weekly: "Weekly",
+  weekly_family: "Weekly model family",
   monthly: "Monthly",
   key_limit: "Provider key limit",
   budget: "Local budget estimate",

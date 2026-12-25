@@ -57,6 +57,7 @@ All times use Unix milliseconds. [The running fixture](fixtures/running.json) in
 
 - Recent routes show the tier, provider, model and selection reason, newest first. A row records upstream acceptance. An empty history means no decisions yet. Missing history means unavailable.
 - The adapter only displays known providers, reasons, window labels, built-in tiers and recognized public model IDs. Custom names appear as “Custom route” and unfamiliar models as “Private model”. Some legitimate public IDs are masked. CLI diagnostics never reach the panel.
+- Weekly limits distinguish the account (`weekly`) from the model family (`weekly_family`). Meridian `auto` uses the Opus family without a status-time catalog request.
 - Allowance has its own sample time and expiry. A service poll cannot make old quota fresh. “Waiting for safe usage” applies to one target. Other targets can remain usable. Legacy v1 summaries and routes without timestamps are accepted.
 - Service observations up to ten seconds old allow Start when stopped and Stop or Restart when running. After automatic recovery stops, a fresh failed state allows Start only when the CLI reports `service.can_start` as boolean `true`. Older failed responses keep controls disabled. Check `rproxy status` in Terminal for recovery steps.
 - Stale, future, unknown, starting, recovering, unavailable and preview states disable actions. A failed read can retain labeled history.

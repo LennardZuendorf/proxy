@@ -205,7 +205,10 @@ impl Snapshot {
             writeln!(out, "\n{}\n  {detail}{when}", term.bold("Last failure")).unwrap();
         }
         if self.service.state == State::Failed {
-            out.push_str("  Check rproxy settings validate, then run rproxy start.\n");
+            out.push_str("  Run rproxy settings validate to check the configuration.\n");
+            if self.service.can_start == Some(true) {
+                out.push_str("  Run rproxy start to retry.\n");
+            }
         }
         if let Some(routes) = &self.recent_routes {
             writeln!(out, "\n{}", term.bold("Recent routes")).unwrap();
@@ -266,6 +269,8 @@ impl Snapshot {
                             "key_limit" => "Provider key limit",
                             "budget" => "Local budget estimate",
                             "five_hour" => "Five hours",
+                            "weekly" => "Weekly",
+                            "weekly_family" => "Weekly model family",
                             other => other,
                         },
                         w.freshness
@@ -303,6 +308,17 @@ mod tests {
         assert!(display.contains("Custom route 1") && display.contains("Custom route 2"));
         assert_eq!(display.matches("Provider key limit").count(), 2);
         assert!(!display.contains("Local budget"));
+    }
+
+    #[test]
+    fn failed_service_guidance_respects_retry_permission() {
+        let mut status = Snapshot::new(State::Failed);
+        for permission in [None, Some(false), Some(true)] {
+            status.service.can_start = permission;
+            let text = status.human();
+            assert!(text.contains("rproxy settings validate"));
+            assert_eq!(text.contains("rproxy start"), permission == Some(true));
+        }
     }
 
     #[test]
