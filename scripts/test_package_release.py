@@ -1,4 +1,5 @@
 import pathlib
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -6,6 +7,44 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / 'scripts/package-release.py'
 TARGETS = ['aarch64-apple-darwin', 'x86_64-apple-darwin', 'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu']
+
+
+class ReleaseVersions(unittest.TestCase):
+    def test_release_plan_requires_matching_stable_versions(self):
+        version = '1.2.3'
+        cli = f'name = "rproxy"\nversion = "{version}"\n'
+        menu = f'name = "rproxy-menu-bar"\nversion = "{version}"\n'
+        metadata = f'{{"version":"{version}"}}'
+        fixture = {
+            'Cargo.toml': '[package]\n' + cli,
+            'Cargo.lock': '[[package]]\n' + cli,
+            'crates/rproxy-menu-bar/Cargo.toml': '[package]\n' + menu,
+            'crates/rproxy-menu-bar/Cargo.lock': '[[package]]\n' + menu,
+            'crates/rproxy-menu-bar/tauri.conf.json': metadata,
+            'crates/rproxy-menu-bar/ui/package.json': metadata,
+            'crates/rproxy-menu-bar/ui/package-lock.json': f'{{"version":"{version}","packages":{{"":{metadata}}}}}',
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            script = root / 'scripts/package-release.py'
+            script.parent.mkdir()
+            shutil.copyfile(SCRIPT, script)
+            for name, contents in fixture.items():
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(contents)
+            command = ['python3', str(script), 'version']
+            self.assertEqual(subprocess.check_output(command, text=True).strip(), version)
+            for name, contents in fixture.items():
+                with self.subTest(file=name):
+                    bad_version = '1.2.3-rc.1' if name == 'Cargo.toml' else '1.2.4'
+                    # In the npm lock, leave the outer version valid and change the root package.
+                    before, _, after = contents.rpartition(version)
+                    (root / name).write_text(before + bad_version + after)
+                    result = subprocess.run(command, capture_output=True, text=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    (root / name).write_text(contents)
+
 
 class Packaging(unittest.TestCase):
     def test_archives_and_checksums_detect_missing_or_corrupt_assets(self):
