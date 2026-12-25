@@ -1,247 +1,219 @@
-# rproxy
+<div align="center">
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="assets/brand/icon-light.svg">
-  <img align="right" src="assets/brand/icon.svg" width="96" height="96" alt="rproxy logo">
+  <img src="assets/brand/icon.svg" width="72" height="72" alt="">
 </picture>
 
-rproxy is a local Rust router for coding clients. Its OMP, OpenCode, and Pi plugins expose configured model aliases and named routes. The client executes tools.
+# Proxy
 
-## Install and set up
+**Use the model subscriptions you already pay for across your coding agents.**
 
-Install Rust with [Rustup](https://rustup.rs/). Run these commands from this checkout.
+[Start](#quick-start) · [Agents](#coding-agents) · [Providers](#model-providers) · [Routing](docs/routing.md) · [Upgrade](docs/upgrade.md)
 
-```sh
-cargo install --path . --locked
-rproxy --version
-```
+</div>
 
-Cargo normally installs to `~/.cargo/bin`. Add it to `PATH`. To install from Git once this change is on the default branch, use `cargo install --git https://github.com/LennardZuendorf/proxy --locked rproxy`.
+Map `rproxy/genius` to Claude once and select it in both Oh My Pi and
+OpenCode. When you change the model or add a fallback, the name stays the
+same. The local `rproxy` server handles routing and streams the reply back.
 
-### Homebrew
+<p align="center">
+  <img src="docs/routing.svg" width="520" alt="The agent runs tools locally. It sends a prompt and tier to rproxy, which can use cached allowance to choose an eligible model. The provider streams its answer back through rproxy.">
+</p>
 
-Once the first stable release is in the tap, install it with Homebrew on macOS
-or Linux (arm64 and x86_64).
+Your agent controls tool permissions and execution. **Prompts, conversation
+history and tool results can reach the selected provider**, including a
+fallback. Allowance checks depend on the provider, route and version.
+
+## Quick start
+
+**Homebrew [v0.3.0](https://github.com/LennardZuendorf/proxy/releases/tag/v0.3.0) · Oh My Pi (OMP) · Claude through [Meridian](https://github.com/rynfar/meridian#quick-start)**
+
+Start with a fresh configuration, OMP, Claude Code, Node.js 22+ and a Claude
+account. The release supports macOS 15+ and Linux with glibc 2.39+ on arm64
+and x86_64. Already have a different setup? [Choose your agent](#coding-agents)
+or [connect ChatGPT](docs/providers.md#built-in-chatgpt-login).
+
+**1. Install Proxy and start Meridian.** Skip the login if Claude is already
+signed in. Leave Meridian running in this terminal.
 
 ```sh
 brew install LennardZuendorf/tap/rproxy
 rproxy --version
-```
-
-Use `command -v rproxy` to check which executable runs if you also installed it
-with Cargo. The release binaries target macOS 15 or newer and Linux with
-glibc 2.39 or newer, starting with Ubuntu 24.04.
-
-Stop an active background process with `rproxy stop` before running
-`brew upgrade LennardZuendorf/tap/rproxy` or
-`brew uninstall LennardZuendorf/tap/rproxy`. After an upgrade, use
-`rproxy start` to resume it. Homebrew leaves settings and credentials in their
-existing locations.
-
-### Client plugins
-
-Preview and install the plugin for your client.
-
-```sh
-rproxy install omp --dry-run
-rproxy install omp
-# Or: rproxy install opencode --dry-run
-#     rproxy install opencode
-# Or: rproxy install pi --dry-run
-#     rproxy install pi
-```
-
-`rproxy install` without a client can select a detected client interactively. For plugin clients, the installer registers the package and offers provider setup. You can also run `rproxy provider connect` later, or select `meridian` or `chatgpt` as its argument. Choose catalog models, enter a model ID manually, or skip mappings. Review and confirm the staged changes before saving. For ChatGPT on macOS, sign in with `rproxy login chatgpt`. Credentials remain in Keychain.
-
-A fresh configuration has four unmapped tiers: Ultra (`rproxy/ultra`), Genius (`rproxy/genius`), Responsive (`rproxy/responsive`), and Efficient (`rproxy/efficient`). They appear in the client after mapping. Meridian offers Claude model suggestions during setup. The selected exact model is saved and is not automatically changed by later catalog updates.
-
-Install [Meridian](https://github.com/rynfar/meridian#quick-start), which requires Node.js 22 or newer. Sign in to Claude if needed and start Meridian in a terminal.
-
-```sh
 npm install -g @rynfar/meridian
-claude login
+claude auth login
 meridian
 ```
 
-In another terminal, configure the provider and start the router.
-
-```sh
-rproxy provider connect meridian
-rproxy start
-```
-
-Discovery does not start Meridian. If its catalog is unreachable, start `meridian` directly in another terminal and retry `rproxy provider connect meridian`. You can instead enter a model manually or skip it. The router listens at `127.0.0.1:8788` and uses Meridian at `127.0.0.1:3456`. Set `MERIDIAN_API_KEY` for a protected instance or `PROXY_ADDR` and `MERIDIAN_ADDR` to change addresses.
-
-## Manage aliases
-
-`rproxy aliases` lists saved routes offline. `rproxy models` inspects provider availability and catalogs. Both support `--json`. These commands show common changes.
+**2. Pick a model.** In another terminal, check the catalog.
 
 ```sh
 rproxy models
-rproxy alias set genius --primary meridian/opus --dry-run
-rproxy alias set genius --primary meridian/opus
-rproxy alias set efficient --primary meridian/haiku
-rproxy alias set chatgpt --primary chatgpt/gpt-6.2-sol
-rproxy alias set genius --fallback chatgpt/gpt-6.2-sol
-rproxy alias set genius --no-fallback
-rproxy settings test genius
 ```
 
-Choose model IDs available on your accounts. A fallback is tried once for capacity or temporary upstream errors before a successful stream starts. Each new request tries the primary again. Mixed-provider aliases use the Responses API and need self-contained history. Provider checkpoints or encrypted reasoning may prevent fallback. An interrupted stream is returned to the client.
+Look for `meridian: available` and copy a Claude model ID. Replace
+`sonnet` below if your list uses a different ID.
 
-This transcript was captured with a fresh temporary configuration using the built CLI.
-
-```text
-$ rproxy aliases
-ALIAS                PRIMARY                                FALLBACK
-efficient            —                                      —
-genius               —                                      —
-responsive           —                                      —
-ultra                —                                      —
-$ rproxy alias set genius --primary meridian/opus --dry-run
-ALIAS                PRIMARY                                FALLBACK
-efficient            —                                      —
-genius               meridian/opus                          —
-responsive           —                                      —
-ultra                —                                      —
-$ rproxy alias set genius --primary meridian/opus
-ALIAS                PRIMARY                                FALLBACK
-efficient            —                                      —
-genius               meridian/opus                          —
-responsive           —                                      —
-ultra                —                                      —
-Saved genius.
+```sh
+rproxy alias set genius --primary meridian/sonnet
+rproxy install omp --dry-run
+rproxy install omp </dev/null
+rproxy start
+rproxy status
+omp models list
 ```
 
-`rproxy settings` provides interactive Add, Edit, Test and static Connect actions. Connect previews OMP, OpenCode v2 or Claude Code configuration. Claude Code uses Anthropic Messages and only receives aliases whose primary and optional fallback both use Meridian. Static configurations need Connect run again and the client restarted after alias or protocol changes. The OMP, OpenCode, and Pi plugins discover models on startup or client reload. Routing changes apply to the next request. Reload the client when a change affects transport or its model list.
+The input redirect skips the setup wizard because you already mapped Genius.
+Expect `rproxy is running` and a `genius` row under `rproxy` in OMP.
+[Missing a model?](docs/agents.md#troubleshooting)
 
-Settings live in `~/.config/rproxy/settings.json` (or `$XDG_CONFIG_HOME/rproxy/settings.json`). Existing saved settings are retained on upgrade. If upgrading without a settings file, `GENIUS_MODEL` and `CHATGPT_MODEL` no longer seed routes. Map the desired models explicitly with `rproxy provider connect` or `rproxy alias set`. The configuration stores model names, not credentials.
+**3. Send a prompt.** This uses your allowance and **may cost money**.
+Check your provider’s [overage settings](docs/providers.md#spending-controls) first. Run it in an empty directory
+to keep project context out of the test.
 
-### Named routes and quota diagnostics
+```sh
+omp -p --model rproxy/genius 'Reply with PROXY_OK'
+```
 
-Named routes can use `ollama-cloud` and `opencode-go` connections in the same settings JSON. Add `connections` and `routes` alongside existing settings. Use the exact model ID advertised by the provider. `key_env` names an environment variable. The defaults are `OLLAMA_API_KEY` and `OPENCODE_API_KEY`. Keep credentials out of the settings file.
+Look for `PROXY_OK` in the reply. You can now select `rproxy/genius` in OMP
+for regular work. Run `rproxy stop` to stop Proxy. A Meridian process you
+started separately stays running.
+
+## Coding agents
+
+All three builds can report `0.3.0`. Run `command -v rproxy` and `rproxy --help`.
+
+- **Release** is [Homebrew v0.3.0](https://github.com/LennardZuendorf/homebrew-tap/blob/main/Formula/rproxy.rb).
+- **Main** adds `aliases --catalog`, Pi and Codex CLI. It still uses release settings.
+- **Preview** is the [Solid base build](#build-from-source) at `19d7406`.
+  Only this build lists `settings migrate` and `connection`.
+
+| Agent | Release | Main | Preview |
+| --- | --- | --- | --- |
+| [Oh My Pi](docs/agents.md#oh-my-pi) | Alias plugin or Connect | Plugin also lists named routes | Plugin or Connect for routes |
+| [OpenCode v2](docs/agents.md#opencode) | Alias plugin or Connect | Plugin also lists named routes | Plugin or Connect for routes |
+| [Pi](docs/agents.md#pi) | No installer | Plugin, text input | Plugin, text input |
+| [Claude Code](docs/agents.md#claude-code) | Connect for Meridian Claude aliases | Same as release | Connect for Messages routes |
+| [Codex CLI](docs/agents.md#codex-cli) | No installer | Profile for a built-in ChatGPT alias | Profile for one ChatGPT target |
+
+OMP, OpenCode and Pi can use Anthropic Messages or OpenAI Responses.
+Claude Code needs Messages. ChatGPT requires Responses, even when it is
+only a fallback. [See how the agent picks a protocol and keeps a session](docs/agents.md).
+
+## Model providers
+
+| Account | Release and main | Preview |
+| --- | --- | --- |
+| [Claude via Meridian](docs/providers.md#claude-via-meridian) | Claude login | Adds profile and allowance routing |
+| [ChatGPT via Meridian](docs/providers.md#chatgpt-via-meridian) | Use the built-in login instead | GPT model on a Meridian profile |
+| [Built-in ChatGPT](docs/providers.md#built-in-chatgpt-login) | Keychain or access token | Same, allowance unknown |
+| [Ollama Cloud](docs/providers.md#ollama-cloud-and-opencode-go) | Named routes with paid consent | Adds an included-only option |
+| [OpenCode Go](docs/providers.md#ollama-cloud-and-opencode-go) | Paid consent and session ID | Adds an included-only option |
+| [OpenRouter](docs/providers.md#openrouter) | Unavailable | Paid key with optional monthly budget |
+
+OpenCode is an agent. OpenCode Go is a model provider. You can use either
+without the other. Check [spending controls](docs/providers.md#spending-controls)
+before adding a paid target. Unknown usage can still allow a subscription
+request, especially after a restart.
+
+## Tiers and fallback
+
+A tier is a name you map to a model. Only mapped names appear in agents.
+On **Homebrew v0.3.0 and main** the tiers are `ultra`, `genius`, `responsive` and `efficient`.
+Give Genius a second Claude model if your catalog lists `haiku`.
+
+```sh
+rproxy alias set genius --fallback meridian/haiku
+rproxy aliases
+```
+
+If the primary is busy before a reply starts, Proxy can try the fallback
+once. The next request starts with the primary again. Remove the fallback
+with `rproxy alias set genius --no-fallback`.
+
+**Preview** uses `genius`, `smart`, `responsive` and `efficient`. Each can
+point to an ordered list of models. [Choose a routing mode](docs/routing.md#routing-modes)
+to respect reserves, spread new sessions across targets or pin one model.
+**Upgrading can change what `genius` means.** [Preview the migration](docs/upgrade.md)
+before changing your settings or refreshing plugins.
+
+<details>
+<summary>Preview example · Keep Genius on Claude and give Smart a ChatGPT fallback</summary>
+
+This example uses Claude through Meridian and the built-in ChatGPT login.
+Genius stays available to Claude Code. Smart uses Responses because of its
+fallback. Both accounts need to be [connected](docs/providers.md). Substitute
+your own model IDs and check overage settings before use.
 
 ```json
 {
+  "version": 1,
+  "mode": "default",
   "connections": {
-    "cloud": {"provider": "ollama-cloud", "key_env": "OLLAMA_API_KEY"},
-    "go": {"provider": "opencode-go", "key_env": "OPENCODE_API_KEY"}
+    "claude": {"provider": "meridian"},
+    "gpt": {"provider": "chatgpt"}
   },
   "routes": {
-    "coding-cloud": {"preferred": [{"connection": "cloud", "model": "EXACT_MODEL_ID"}]},
-    "coding-go": {"preferred": [{"connection": "go", "model": "EXACT_MODEL_ID"}]}
+    "genius": {"targets": [{"connection": "claude", "model": "opus"}]},
+    "smart": {
+      "targets": [
+        {"connection": "claude", "model": "sonnet"},
+        {"connection": "gpt", "model": "gpt-6.2-sol"}
+      ]
+    },
+    "responsive": {"targets": []},
+    "efficient": {"targets": []}
   }
 }
 ```
 
-Live included-only routing and quota forecasts remain disabled until provider identity and billing are verified. Live hosted dispatch currently requires `"allow_paid": true` on both the connection and the route. This explicitly permits paid usage. Fixture verification is synthetic and does not prove a live account. `quota verify` reads quota. Adding `--inference` tests both inference transports only against the fixture, and live inference verification is blocked.
+With no settings file, these commands create the same configuration.
 
 ```sh
-rproxy quota verify cloud --json
-rproxy route explain coding-cloud --mode intelligent --json
-rproxy route sessions --json
+rproxy connection add claude meridian
+rproxy connection add gpt chatgpt
+rproxy route set genius --target claude/opus
+rproxy route set smart --target claude/sonnet --target gpt/gpt-6.2-sol
 ```
 
-`route explain` previews a decision without sending inference or reserving quota. It and `route sessions` require the running daemon. Start it with `rproxy start` first. Modes are `default`, `pinned`, `intelligent`, and `saving`. For a fresh percentage bucket, the policy compares remaining percentage minus current reservations and the window allowance with the mode reserve. The defaults are 10 percentage points for five-hour allowance, 5 for weekly and monthly, and reserves of 5 for intelligent and 15 for saving. Missing or stale observations are unknown. If a session cannot move because its history is not portable, start a new session or provide self-contained history.
+</details>
 
-OMP, OpenCode, and Pi discover named routes and mapped legacy aliases through `rproxy aliases --catalog`. This offline command lists supported transports for each selectable model. A named route takes priority when it shares an ID with a legacy alias. Existing consumers can continue to use `rproxy aliases --json`. Claude Code's picker uses legacy Messages aliases.
+## Build from source
 
-OMP 19.6.1 and OpenCode 2.5.1 use smart routing automatically for primary requests on named routes. A fresh session can start a binding. Tool calls and resumed sessions continue on the bound target. Copied forks carry their own coding identity, and auxiliary calls leave the primary binding alone. A bound session keeps its model alias and API protocol. Start a new session to use a different model alias or protocol. Trying to switch within a bound session returns HTTP 409. After a first turn fails upstream, retrying in the same session keeps its provisional target. If a resumed smart session has lost its binding, start a new session. Older gateways still accept coding identity. A transient binding lookup failure can reject a resumed turn with HTTP 409, including on an unmanaged route. When the lookup again identifies the route as unmanaged, the same session can continue with identity alone. If OpenCode cannot read the local session, it reports an error and asks you to retry that turn. Pi sends identity for its matching primary session.
-
-A hosted target becomes eligible after its first successful background catalog refresh. After startup, restart, or adding a connection, a named route with no eligible target can return HTTP 503. A resumed bound session can receive HTTP 409 during that window.
-
-The native routing fixtures verify a pinned Claude profile and direct ChatGPT workspace using fixture-only flags. Live native forecasts remain gated. [Verification](docs/verification.md) covers every test.
-
-## Native local plugin installation
-
-For development, link the packages directly from this checkout. Direct links use `rproxy` on `PATH`. The `rproxy install` command supplies an absolute executable path. Link OMP with these commands.
+Install [Rustup](https://rustup.rs/). For **main**, build from this checkout.
+To try the **[Solid base preview](https://github.com/LennardZuendorf/proxy/tree/19d7406686a06e1519dc83a16045d117213a415a)**,
+first [back up your settings](docs/upgrade.md#before-you-switch) and open a
+separate checkout at that revision.
 
 ```sh
-omp plugin link "$PWD/plugins/omp" --scope=user
-omp models list
+# Preview only
+git clone --no-checkout https://github.com/LennardZuendorf/proxy.git proxy-preview
+cd proxy-preview
+git checkout --detach 19d7406686a06e1519dc83a16045d117213a415a
 ```
 
-For OpenCode v2, add the absolute path to this checkout's `plugins/opencode` directory to the top-level `plugins` array in `opencode.json` or `opencode.jsonc`, then run `opencode --standalone models`. Replace the path in this example with your own.
-
-```json
-{"plugins": ["/absolute/path/to/proxy/plugins/opencode"]}
-```
-
-The verified OpenCode 2.5.1 host resolves the SDK import without a separate npm install. Both hosts retain legacy static providers alongside the plugin. When linking directly, remove only the old `providers.rproxy` block from the relevant client configuration first, preserving other providers. `rproxy install` migrates recognized legacy generated blocks. OpenCode merges global, project and system configuration layers; if another layer contains an overlapping provider or plugin, the installer names that file so you can remove the entry and retry. Alternatively, keep a static configuration and do not install the plugin.
-
-For upstream Pi, link the local package with `pi install "$PWD/plugins/pi"` and run `pi --list-models rproxy`. If Pi already loads rproxy from another package path or a static provider entry, the managed installer reports the overlap so you can select the active registration.
-
-## Codex CLI profile
-
-Use a legacy alias with one ChatGPT primary to create an opt-in Responses profile.
+Stop any running release before switching. In the chosen checkout, build
+and use the same shell for setup and agent launch.
 
 ```sh
-rproxy install codex --dry-run
-rproxy install codex
-codex --profile rproxy
+cargo build --locked --target-dir target
+export PATH="$PWD/target/debug:$PATH"
+command -v rproxy
+rproxy --help
 ```
 
-The installer selects an eligible alias and writes a dedicated profile under `CODEX_HOME` or `~/.codex`. Rerun the installer after changing the selected alias or the gateway address. The supported build for this profile is Codex CLI 0.178.0-alpha.5. It passed streaming, a shell-tool round trip, and encrypted reasoning replay through rproxy with an isolated ChatGPT fixture. The profile installer accepts legacy aliases with a single ChatGPT primary and an unshadowed name. Hosted named routes can reject Codex namespace tools, and named Responses routing can reject encrypted reasoning history.
+For a lasting install use `cargo install --path . --locked` and put
+`~/.cargo/bin` first on `PATH`. Plugins record the executable path.
+[Refresh registrations](docs/upgrade.md#refresh-your-agents) if you move it.
 
-## Static OMP example
-
-The [static provider example](examples/omp/models.yml) is a user-chosen mapping, not the fresh default. Merge its `rproxy` entry under `providers` in `~/.omp/agent/models.yml`, then configure matching routes. Substitute models available to you.
-
-```sh
-rproxy alias set genius --primary meridian/opus
-rproxy alias set chatgpt --primary chatgpt/gpt-6.2-sol
-omp --model rproxy/genius
-# Or: omp --model rproxy/chatgpt
-```
-
-Update its `baseUrl` if the listener changes. Copy [icon-512.png](assets/brand/icon-512.png) next to `models.yml` as `rproxy.png` and add `providerIcons: { rproxy: rproxy.png }` to show the icon.
-
-## Service and verification
-
-On macOS and Linux, `rproxy start` launches a background process. Use `rproxy status`, `rproxy stop`, and `rproxy restart` from any terminal. Running `rproxy` without arguments serves in the foreground. An externally started Meridian remains running when rproxy stops.
-
-The checks, as CI runs them ([docs/verification.md](docs/verification.md)):
-
-```sh
-task check            # what a pull request runs for your changes
-task check -- --all   # everything
-task lint             # format, clippy, UI types and bundle, shell and workflow syntax, secret scan
-task test             # unit and integration tests, menu bar crate
-task e2e              # the pinned OMP, OpenCode, Pi and Claude Code against the built binary
-task spec             # docs/spec
-task audit            # known-vulnerable dependencies (weekly in CI)
-```
-
-## Release for Homebrew
-
-The full procedure, the workflow's guarantees and its failure modes are in
-[`docs/spec/areas/release.md`](docs/spec/areas/release.md). In short:
-
-1. open a PR that changes **only** `Cargo.toml` and `Cargo.lock`;
-2. merge it when the `ci` check passes;
-3. tag the merged commit `v<version>` and push the tag.
-
-The Release workflow builds the four archives, publishes them with
-`SHA256SUMS`, installs the Linux arm64 archive with Homebrew as an end-to-end
-proof, then calls the tap's shared `notify.yml`, which sends a `release`
-dispatch and does not wait for the tap. The tap's reconciler renders
-`Formula/rproxy.rb` from the release tag, commits the matching sums fixture
-alongside it, and opens its own PR. Proxy never writes to the tap.
-
-Use the Release workflow's **Run workflow** option with a candidate ref to
-build and test the four archives without publishing.
-
-`HOMEBREW_TAP_TOKEN` is a fine-grained PAT on `LennardZuendorf/homebrew-tap`
-only, with Contents read/write and Pull requests read/write, stored as a Proxy
-secret. A missing token or a failed dispatch fails the `notify` job; re-running
-that job is the recovery.
-
-The tap's PR still needs one manual approval unless the tap repository stores a
-collaborator PAT: the `pr` job pushes as a bot, so its workflow run waits at
-`action_required` and auto-merge cannot fire. That gate is described in the spec
-under "The one gate that is not automatable from here". Published assets are
-never replaced: a broken release gets a new patch version.
+All three builds use explicit `rproxy start`. Automatic startup, recovery
+after crashes and live menu bar status are [planned](docs/spec/plan.md).
+[Agent checks](docs/agents.md#verification-coverage) distinguish simulated
+providers from live results. See [verification](docs/verification.md) for
+the checks in this checkout and the [release process](docs/spec/areas/release.md)
+for packaging.
 
 ## License
 
-rproxy is licensed under the [MIT License](LICENSE). Dependencies have their own licenses. For a distribution, generate their license and notice texts for the target with `python3 scripts/third-party-notices.py --target <rust-target-triple> > THIRD-PARTY-NOTICES.txt` and include the result with the binary. This uses the locked Cargo dependency graph and requires Cargo to have fetched its dependencies.
+[MIT](LICENSE). Distributions also need the dependency notices generated by
+[the notices script](scripts/third-party-notices.py) for each build target.
