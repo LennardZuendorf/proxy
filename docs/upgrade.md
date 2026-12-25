@@ -1,6 +1,29 @@
-# Upgrade from v0.3.0
+# Upgrade Proxy
 
 [Proxy](../README.md) · [Agents](agents.md) · [Providers](providers.md) · [Routing](routing.md)
+
+## Homebrew
+
+Finish active requests and stop Proxy before upgrading. Keep the same
+provider environment when restarting.
+
+```sh
+rproxy stop
+brew upgrade LennardZuendorf/tap/rproxy
+rproxy --version
+rproxy start
+rproxy status
+```
+
+Expect `rproxy is running`. If a plugin still points at the old binary,
+[reinstall it](agents.md) and restart your agent. Stop Proxy before
+uninstalling it, too. Homebrew leaves settings and credentials in place.
+
+## Solid base preview
+
+The rest of this guide applies only to the [development preview](versions.md#build-from-source).
+Follow these steps when moving from Homebrew v0.3.0 or the earlier build
+at `cd90d19` to a build with version 1 settings.
 
 **A client set to `genius` can start using a different model.** If you
 want to keep the former Genius model after migration, select `smart`.
@@ -12,17 +35,10 @@ want to keep the former Genius model after migration, select `smart`.
 | `responsive` and `efficient` | Same names |
 | No mapped `ultra` | The old Genius mapping goes to both `genius` and `smart` |
 
-This guide covers moving to the **[Solid base preview](../README.md#build-from-source)**.
-Neither Homebrew v0.3.0 nor the earlier build at `cd90d19` has a migration command. For ordinary Homebrew updates,
-finish active streams, run `rproxy stop` before `brew upgrade LennardZuendorf/tap/rproxy`,
-then check the installed version. If you are still on v0.3.0, run
-`rproxy start` and reinstall plugins if the executable path changed.
-Stop the server before uninstalling too.
-
 ## Before you switch
 
 1. Save **the path to the v0.3.0 executable** with `command -v rproxy`.
-   Keep the release installed while trying a [separate build](../README.md#build-from-source).
+   Keep the release installed while trying a [separate build](versions.md#build-from-source).
    Record the old mappings with `rproxy aliases`. For release plugins,
    `rproxy aliases --json` is the discovery feed.
 2. Close agents and finish active streams. Run `rproxy stop` for each

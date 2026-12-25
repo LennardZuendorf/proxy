@@ -4,21 +4,18 @@
 
 First [map a model](providers.md) and run `rproxy start`. Examples use
 `genius` on Claude through Meridian unless noted. Substitute your mapped
-name. **Release** is Homebrew v0.3.0. **Main** refers to the earlier build at
-`cd90d19`. **Preview** is this checkout with version 1 settings.
-[Check your build](../README.md#coding-agents).
+name. On Homebrew v0.3.0, use the [OMP](#oh-my-pi) or [OpenCode](#opencode)
+plugin for aliases. Use [Connect](#static-connect) for [Claude Code](#claude-code)
+or for named routes in OMP and OpenCode.
 
-| Agent | Setup | Session routing in the preview |
-| --- | --- | --- |
-| [Oh My Pi](#oh-my-pi) | Plugin or [Connect](#static-connect) | Plugin identifies primary sessions |
-| [OpenCode v2](#opencode) | Plugin or [Connect](#static-connect) | Plugin identifies primary sessions |
-| [Pi](#pi) | Main or preview plugin | Matching coding session ID |
-| [Claude Code](#claude-code) | [Connect](#static-connect) | When Claude sends its session header |
-| [Codex CLI](#codex-cli) | Main or preview profile | No routing identity, one target |
+Building from source? [Check your build](versions.md#identify-your-build)
+before following the instructions for [Pi](#pi) or [Codex CLI](#codex-cli).
+**Earlier main** refers to `cd90d19`. **Preview** refers to builds with
+version 1 settings.
 
 **Choose one registration per agent.** Plugins read the model list when
 the agent loads. Connect writes a fixed list into the agent’s configuration.
-The Codex profile selects one route. Preview changes before applying them.
+Check the proposed changes before applying them.
 The redirect `</dev/null` skips interactive provider setup on plugin installs.
 Omit it to configure a provider during installation.
 
@@ -64,7 +61,7 @@ settings. OpenCode merges them. Resolve the specific overlapping
 
 ## Pi
 
-**Main and preview.** Upstream Pi has its own plugin. Use `pi` even if OMP is
+**Earlier main and preview.** Upstream Pi has its own plugin. Use `pi` even if OMP is
 also installed. The plugin advertises text input.
 
 ```sh
@@ -75,7 +72,7 @@ pi --list-models rproxy
 
 Check for `genius`, then try `pi --model rproxy/genius -p 'Reply with PROXY_OK'`
 (**may cost money**). Expect `PROXY_OK`. A matching session ID lets Proxy remember the
-choice for that route in the preview. On main, Pi sends a coding ID
+choice for that route in the preview. On earlier main, Pi sends a coding ID
 without requesting a session binding.
 
 ## Claude Code
@@ -92,14 +89,16 @@ bare ID on the command line. `claude --model genius --print 'Reply with PROXY_OK
 window for an unfamiliar alias. Check the real model limit before relying
 on that estimate. The warning alone does not mean the request failed.
 
-The release and main list aliases that use Meridian for every target.
+Homebrew v0.3.0 and earlier main list aliases that use Meridian for every target.
 Choose Claude models. The preview lists Messages routes. A ChatGPT target
 anywhere on a preview route, even in its saving list, makes the route
 Responses-only for discovery. Use a separate Claude route. Claude Code to ChatGPT translation is planned.
 
 ## Codex CLI
 
-**Main.** Map a [built-in ChatGPT alias](providers.md#built-in-chatgpt-login)
+The profile selects a single model.
+
+**Earlier main.** Map a [built-in ChatGPT alias](providers.md#built-in-chatgpt-login)
 with no fallback. A named route with the same ID hides that alias.
 
 **Preview.** Create a [ChatGPT route](providers.md#chatgpt-via-meridian)
@@ -146,8 +145,8 @@ and `chatgpt` as in [built-in login](providers.md#built-in-chatgpt-login).
   hides an alias with the same ID. Use Connect for named routes in these
   agents. Meridian-only aliases use Messages. Adding built-in ChatGPT
   switches the alias to Responses. Reload the agent after changing protocol.
-- **Main and preview.** `rproxy aliases --catalog` shows the IDs and protocols
-  used by plugins. On main, OMP and OpenCode bind primary sessions on
+- **Earlier main and preview.** `rproxy aliases --catalog` shows the IDs and protocols
+  used by plugins. On earlier main, OMP and OpenCode bind primary sessions on
   named routes. Keep the model and protocol fixed for a bound session.
   Start a new session if a resumed request has lost its binding.
 - **Preview.** All main and saving targets must support Messages
@@ -155,8 +154,9 @@ and `chatgpt` as in [built-in login](providers.md#built-in-chatgpt-login).
   image, tool call or reasoning option.
 - **Preview sessions.** The OMP and OpenCode plugins distinguish new
   primary sessions from continuations. Forks get separate identities.
-  Static entries do not add those plugin signals. Pi and Claude Code can
-  supply implicit identities. Without identity, [target order applies](routing.md#sessions-and-fallback)
+  Static entries do not add those plugin signals. Pi can supply a matching
+  coding session ID. Claude Code can send its session header. Codex supplies
+  no routing identity. Without identity, [target order applies](routing.md#sessions-and-fallback)
   even in saving mode. OpenCode Go separately requires a coding session ID.
 
 ## Troubleshooting
@@ -165,7 +165,7 @@ and `chatgpt` as in [built-in login](providers.md#built-in-chatgpt-login).
 | --- | --- |
 | Connection refused | Run `rproxy status`, then `rproxy start` if stopped. Keep `PROXY_ADDR` consistent across the agent, installer and server. |
 | No models | Run `rproxy aliases`. Map an empty tier. Reload the plugin or repeat Connect. |
-| Only some routes appear | Check the protocol, name collisions and [plugin version](upgrade.md#refresh-your-agents). |
+| Only some routes appear | Check the protocol, name collisions and [plugin version](versions.md#coding-agents). |
 | Plugin cannot run Proxy | Check `command -v rproxy`. Reinstall the plugin from the desired binary. It records an absolute path. |
 | Missing provider or permission error | Check [authentication and model IDs](providers.md). A catalog entry alone does not establish access. |
 | 400, 409, 429 or 503 | Check [routing errors](routing.md#troubleshooting) before retrying. |
