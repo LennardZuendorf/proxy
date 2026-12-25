@@ -91,7 +91,9 @@ brew install --cask LennardZuendorf/tap/rproxy-ui
 
 Open **rproxy Menu Bar** from Applications to check service health, recent
 routing decisions and quota. The app can start, stop and restart the local
-service. Homebrew installs `rproxy` as a dependency.
+service. Homebrew installs `rproxy` as a dependency on fresh installs.
+If you already have `rproxy` 0.4.0 or earlier, run
+`brew upgrade LennardZuendorf/tap/rproxy` before opening the app.
 
 You can also download the Apple Silicon or Intel DMG from the [latest
 release](https://github.com/LennardZuendorf/proxy/releases/latest) and install

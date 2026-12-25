@@ -91,6 +91,8 @@ def cask(version, sums, base):
   app "rproxy Menu Bar.app"
 
   caveats <<~EOS
+    Requires rproxy 0.5.0 or later. To update an older Homebrew installation, run:
+      brew upgrade LennardZuendorf/tap/rproxy
     This application has no Developer ID signature or Apple notarization.
     If macOS blocks the first launch, use System Settings > Privacy & Security > Open Anyway.
   EOS
