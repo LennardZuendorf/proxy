@@ -27,6 +27,7 @@ mod session_routes;
 mod settings;
 mod settings_shape;
 mod settings_v0;
+mod status;
 
 use std::{
     env,
@@ -62,6 +63,7 @@ type HttpClient = Client<HttpConnector, Body>;
 
 #[derive(Clone)]
 struct Proxy {
+    status: status::StatusStore,
     client: HttpClient,
     meridian: SocketAddr,
     meridian_verified: Arc<AtomicBool>,
@@ -173,6 +175,7 @@ fn explained(result: Result<(), Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
 async fn run(
     owned: &mut Option<tokio::process::Child>,
     control: &service::Control,
+    status: status::StatusStore,
 ) -> Result<(), Box<dyn Error>> {
     let listen = address("PROXY_ADDR", "127.0.0.1:8788")?;
     let meridian = address("MERIDIAN_ADDR", MERIDIAN_ADDR)?;
@@ -228,6 +231,7 @@ async fn run(
     .map_err(|_| eprintln!("Session routing unavailable; routes in default mode remain available."))
     .ok();
     let proxy = Proxy {
+        status,
         sessions,
         quota: quota::QuotaCache::default(),
         providers: provider_runtime::ProviderRuntime::default(),
@@ -304,25 +308,8 @@ async fn run(
 async fn main() -> Result<(), Box<dyn Error>> {
     let mut args = env::args_os().skip(1);
     if let Some(command) = args.next() {
-        const HELP: &str =
-            "Usage: rproxy [aliases|alias|install|settings|start|status|stop|restart|login chatgpt|connection|route|mode|quota]
-
-  aliases [--json | --catalog]        List alias mappings or discover client models
-  install [CLIENT] [--dry-run]       Install or preview OMP, OpenCode, Pi, or Codex CLI
-  provider connect [meridian|chatgpt]  Configure provider routes
-  connection list|add|set|remove     Edit provider accounts
-  route list|show|set|remove|target  Edit routes and their targets
-  route explain ROUTE                Show what a new session would get
-  mode [default|intelligent|spread]  Show or set how routes choose a target
-  quota [--json]                     Show the remaining usage per connection
-  settings validate [FILE]           Check a settings file
-  settings migrate [--dry-run] [--yes]  Convert a 0.3.0 settings file
-  models [--json]                     Discover providers and models
-
-Add --help to connection, route, mode or quota for their flags.
-Run without arguments to start the router. Use login chatgpt to connect your account.";
         if command == "--help" || command == "-h" {
-            println!("{HELP}");
+            say(status::help());
             return Ok(());
         }
         if command == "--version" || command == "-V" {
@@ -392,7 +379,15 @@ Run without arguments to start the router. Use login chatgpt to connect your acc
                 .collect::<Result<Vec<_>, _>>()?;
             return explained(config_cli::command(values).await);
         }
-        if let Some(action @ ("start" | "stop" | "restart" | "status")) = command.to_str()
+        if command == "status" {
+            let json = match (args.next(), args.next()) {
+                (None, None) => false,
+                (Some(flag), None) if flag == "--json" => true,
+                _ => return explained(Err("Usage: rproxy status [--json]".into())),
+            };
+            return explained(service::show_status(json).await);
+        }
+        if let Some(action @ ("start" | "stop" | "restart")) = command.to_str()
             && args.len() == 0
         {
             return service::command(action).await;
@@ -403,7 +398,7 @@ Run without arguments to start the router. Use login chatgpt to connect your acc
         {
             return chatgpt::login().await;
         }
-        return Err(HELP.into());
+        return Err("Unknown command or invalid arguments. Run rproxy --help.".into());
     }
     // Register before spawning so signals during discovery and startup also reap the child.
     #[cfg(unix)]
@@ -421,12 +416,13 @@ Run without arguments to start the router. Use login chatgpt to connect your acc
     };
 
     let control = service::Control::bind()?;
+    let status = status::StatusStore::default();
     let mut owned = None;
     let result = tokio::select! {
         biased;
         _ = shutdown => Ok(()),
-        result = control.serve() => result.map_err(Into::into),
-        result = run(&mut owned, &control) => result,
+        result = control.serve(&status) => result.map_err(Into::into),
+        result = run(&mut owned, &control, status.clone()) => result,
     };
     if let Some(mut child) = owned {
         meridian::stop(&mut child).await?;

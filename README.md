@@ -289,6 +289,19 @@ Update its `baseUrl` if the listener changes. Copy [icon-512.png](assets/brand/i
 
 On macOS and Linux, `rproxy start` launches a background process. Use `rproxy status`, `rproxy stop`, and `rproxy restart` from any terminal. Running `rproxy` without arguments serves in the foreground. An externally started Meridian remains running when rproxy stops.
 
+Both forms of status are read-only. You can check a stopped instance without starting it or fetching usage. The terminal shows the rproxy mark on wide Unicode terminals. Set `NO_COLOR=1` for monochrome.
+
+```sh
+rproxy status
+rproxy status --json
+```
+
+The [menu bar app](crates/rproxy-menu-bar/README.md) reads one version 1 JSON object with `schema_version`, `observed_at_ms` and `service.state`. Times use Unix milliseconds. Stopped is a successful observation. If the service cannot be identified safely, the command exits nonzero with a short diagnostic on stderr. A two-second control deadline leaves room for the app's three-second timeout.
+
+- `recent_routes` holds up to 20 accepted requests, newest first. Each row gives the tier, final provider and model, and the reason recorded during dispatch. A row means the response began. It does not confirm stream completion. History resets on restart. Custom route names and unrecognized models are masked.
+- `quota` reports cached windows, reset times and sample ages for up to 32 targets with eight windows each. A partial list is marked `truncated`. A target waiting for a safe usage reading can coexist with a running server. Missing details mean unavailable.
+- The adapter understands starting, running, stopped, recovering and failed. Recovery and last failure require the supervisor from [#40](https://github.com/LennardZuendorf/proxy/issues/40). On an older server only readiness may be available.
+
 **When GitHub Actions is unavailable.** `task verify -- --pr <n>` ([docs/verification.md](docs/verification.md)) runs the gate on the machine that invokes it and publishes `vm/lint`, `vm/tests`, `vm/gateway` and `vm/secret-scan` as commit statuses on a pull request's head SHA. A check that did not run (for example the client-gateway arm without its pinned harnesses) posts `pending`, never `success`.
 
 `./tests/run.sh` runs the unit tests, the build and the integration suites, which use isolated processes and loopback fixtures. Run a single suite like this.

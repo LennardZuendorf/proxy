@@ -111,13 +111,13 @@ async fn cli_bounds_runtime_and_output_and_sanitizes_failures() {
     fake.install("exec /bin/sleep 15");
     let started = Instant::now();
     assert_eq!(cli.read_status().await.unwrap_err(), ReadError::TimedOut);
-    assert!(started.elapsed() < Duration::from_secs(8));
+    assert!(started.elapsed() < Duration::from_secs(3));
 
     // The status child's exit does not guarantee its stdout has reached EOF.
     fake.install("/bin/sleep 5 &");
     let started = Instant::now();
     assert_eq!(cli.read_status().await.unwrap_err(), ReadError::TimedOut);
-    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(started.elapsed() < Duration::from_secs(3));
 }
 
 #[test]

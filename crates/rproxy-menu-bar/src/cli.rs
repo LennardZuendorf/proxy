@@ -8,12 +8,12 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout_at};
 
-use crate::status::{Snapshot, StatusError, parse_status};
+use crate::status::{MAX_STATUS_BYTES, Snapshot, StatusError, parse_status};
 
-const MAX_STATUS_BYTES: u64 = 256 * 1024;
-const STATUS_TIMEOUT: Duration = Duration::from_secs(3);
+// Leave time for child teardown and publishing the view within three seconds.
+const STATUS_TIMEOUT: Duration = Duration::from_millis(2_800);
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -82,6 +82,15 @@ impl Cli {
     }
 
     pub async fn read_status(&self) -> Result<Snapshot, ReadError> {
+        let deadline = Instant::now() + STATUS_TIMEOUT;
+        let result = timeout_at(deadline, self.read_snapshot()).await;
+        if Instant::now() >= deadline {
+            return Err(ReadError::TimedOut);
+        }
+        result.map_err(|_| ReadError::TimedOut)?
+    }
+
+    async fn read_snapshot(&self) -> Result<Snapshot, ReadError> {
         let mut child = tokio::process::Command::new(&self.executable)
             .args(["status", "--json"])
             .stdin(Stdio::null())
@@ -92,23 +101,18 @@ impl Cli {
             .map_err(|_| ReadError::Launch)?;
         let stdout = child.stdout.take().ok_or(ReadError::Read)?;
         let mut output = Vec::new();
-        timeout(STATUS_TIMEOUT, async {
-            stdout
-                .take(MAX_STATUS_BYTES + 1)
-                .read_to_end(&mut output)
-                .await
-                .map_err(|_| ReadError::Read)?;
-            if output.len() as u64 > MAX_STATUS_BYTES {
-                return Err(ReadError::OutputTooLarge);
-            }
-            let exit = child.wait().await.map_err(|_| ReadError::Read)?;
-            if !exit.success() {
-                return Err(ReadError::Exit(exit.code()));
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|_| ReadError::TimedOut)??;
+        stdout
+            .take(MAX_STATUS_BYTES as u64 + 1)
+            .read_to_end(&mut output)
+            .await
+            .map_err(|_| ReadError::Read)?;
+        if output.len() > MAX_STATUS_BYTES {
+            return Err(ReadError::OutputTooLarge);
+        }
+        let exit = child.wait().await.map_err(|_| ReadError::Read)?;
+        if !exit.success() {
+            return Err(ReadError::Exit(exit.code()));
+        }
         parse_status(&output).map_err(ReadError::Status)
     }
 
