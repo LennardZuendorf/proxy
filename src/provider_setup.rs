@@ -1,6 +1,6 @@
 use crate::{
     address, chatgpt, meridian,
-    settings::{self, Provider, Snapshot, Target, TargetEdit},
+    settings::{self, Provider, Settings, Snapshot, Target, TargetEdit},
 };
 use axum::http::{HeaderValue, StatusCode};
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
@@ -45,11 +45,17 @@ fn executable(name: &str) -> bool {
     })
 }
 
+/// A bare family name, or a `claude-` model ID that carries it.
+pub(crate) fn in_family(id: &str, family: &str) -> bool {
+    let mut parts = id.split('-');
+    id == family || (parts.next() == Some("claude") && parts.any(|part| part == family))
+}
+
 pub fn meridian_suggestions(ids: &[String]) -> BTreeMap<&'static str, String> {
     let mut result = BTreeMap::new();
     for (alias, family) in [
-        ("ultra", "fable"),
-        ("genius", "opus"),
+        ("genius", "fable"),
+        ("smart", "opus"),
         ("responsive", "sonnet"),
         ("efficient", "haiku"),
     ] {
@@ -59,13 +65,13 @@ pub fn meridian_suggestions(ids: &[String]) -> BTreeMap<&'static str, String> {
                 if id.len() > 256 || !id.bytes().all(|b| b.is_ascii_graphic()) {
                     return None;
                 }
+                if !in_family(id, family) {
+                    return None;
+                }
                 if id == family {
                     return Some((id, true, vec![], 0));
                 }
                 let parts: Vec<_> = id.split('-').collect();
-                if parts.first() != Some(&"claude") || !parts.iter().skip(1).any(|p| *p == family) {
-                    return None;
-                }
                 let mut numbers: Vec<u64> = parts
                     .iter()
                     .skip(1)
@@ -221,7 +227,12 @@ pub async fn models(json: bool) -> Result<()> {
     }
     Ok(())
 }
-fn resolve_target(input: &str, models: &[String], default: Provider) -> Result<Target> {
+fn resolve_target(
+    settings: &Settings,
+    input: &str,
+    models: &[String],
+    default: Provider,
+) -> Result<TargetEdit> {
     let model = if let Ok(index) = input.parse::<usize>() {
         Some(
             models
@@ -239,24 +250,34 @@ fn resolve_target(input: &str, models: &[String], default: Provider) -> Result<T
             provider: default,
             model,
         }
+        .into()
     } else if input.contains('/') {
-        Target::parse(input)?
+        settings.parse_target(input)?
     } else {
         Target {
             provider: default,
             model: input.to_owned(),
         }
+        .into()
     };
-    if target.model.is_empty()
-        || target.model.len() > 256
-        || !target.model.bytes().all(|b| b.is_ascii_graphic())
-        || (target.model == "auto" && target.provider != Provider::Meridian)
+    let model = target.model();
+    // Saving checks the model of a named connection.
+    let bad_auto = matches!(&target, TargetEdit::Provider(t)
+        if t.model == "auto" && t.provider != Provider::Meridian);
+    if model.is_empty()
+        || model.len() > 256
+        || !model.bytes().all(|b| b.is_ascii_graphic())
+        || bad_auto
     {
         return Err("Invalid model ID".into());
     }
     Ok(target)
 }
-fn select_target(rows: &[ProviderDiscovery], default: Provider) -> Result<Target> {
+fn select_target(
+    settings: &Settings,
+    rows: &[ProviderDiscovery],
+    default: Provider,
+) -> Result<TargetEdit> {
     let models = rows
         .iter()
         .find(|r| r.id == default)
@@ -269,7 +290,7 @@ fn select_target(rows: &[ProviderDiscovery], default: Provider) -> Result<Target
         let input = prompt(&format!(
             "Provider/model, model number or ID (default provider {default}):"
         ))?;
-        match resolve_target(&input, models, default) {
+        match resolve_target(settings, &input, models, default) {
             Ok(target) => return Ok(target),
             Err(error) => println!("{error}. Try again."),
         }
@@ -278,9 +299,10 @@ fn select_target(rows: &[ProviderDiscovery], default: Provider) -> Result<Target
 pub fn wizard(mut snapshot: Snapshot, providers: &[ProviderDiscovery]) -> Result<()> {
     show(providers)?;
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        println!("Scripted preview: rproxy alias set genius --primary meridian/opus --dry-run");
+        println!("Scripted preview: rproxy alias set genius --primary meridian/fable --dry-run");
         return Ok(());
     }
+    snapshot.check_writable()?;
     let before = snapshot.settings.clone();
     loop {
         println!("Staged routes:");
@@ -308,17 +330,12 @@ pub fn wizard(mut snapshot: Snapshot, providers: &[ProviderDiscovery]) -> Result
         loop {
             println!("{} proposals:", row.id);
             for (name, model) in &row.suggestions {
-                if snapshot
-                    .settings
-                    .aliases
-                    .get(*name)
-                    .is_none_or(|a| a.primary.is_none())
-                {
+                if unmapped(&snapshot.settings, name) {
                     println!("  {name} → {}/{model}", row.id);
                 }
             }
             let action =
-                prompt("[a]ccept proposals, [e]dit alias, [n]ew alias, [s]kip/back, [q] cancel:")?;
+                prompt("[a]ccept proposals, [e]dit route, [n]ew route, [s]kip/back, [q] cancel:")?;
             match action.as_str() {
                 "q" | "cancel" => {
                     println!("Cancelled.");
@@ -327,54 +344,52 @@ pub fn wizard(mut snapshot: Snapshot, providers: &[ProviderDiscovery]) -> Result
                 "s" | "skip" | "back" => break,
                 "a" | "accept" => {
                     for (name, model) in &row.suggestions {
-                        if snapshot
-                            .settings
-                            .aliases
-                            .get(*name)
-                            .is_none_or(|a| a.primary.is_none())
-                        {
-                            snapshot.settings.set_alias(
-                                name,
-                                TargetEdit::Set(Target {
-                                    provider: row.id,
-                                    model: model.clone(),
-                                }),
-                                TargetEdit::Keep,
-                            )?;
+                        if unmapped(&snapshot.settings, name) {
+                            let target = Target {
+                                provider: row.id,
+                                model: model.clone(),
+                            };
+                            snapshot
+                                .settings
+                                .edit_pair(name, [Some(Some(target.into())), None])?;
                         }
                     }
                 }
                 "e" | "edit" | "n" | "new" => {
-                    let name = prompt("Alias name:")?;
+                    let name = prompt("Route name:")?;
                     if action == "e" || action == "edit" {
-                        if !snapshot.settings.aliases.contains_key(&name) {
-                            println!("Unknown alias.");
+                        if !snapshot.settings.routes.contains_key(&name) {
+                            println!("Unknown route.");
                             continue;
                         }
-                    } else if snapshot.settings.aliases.contains_key(&name) {
-                        println!("Alias already exists.");
+                    } else if snapshot.settings.routes.contains_key(&name) {
+                        println!("Route already exists.");
                         continue;
                     }
                     let edit = prompt("Primary: [s]et, [k]eep, [c]lear:")?;
                     let primary = match edit.as_str() {
-                        "s" | "set" => TargetEdit::Set(select_target(providers, row.id)?),
-                        "c" | "clear" => TargetEdit::Clear,
-                        "" | "k" | "keep" => TargetEdit::Keep,
+                        "s" | "set" => {
+                            Some(Some(select_target(&snapshot.settings, providers, row.id)?))
+                        }
+                        "c" | "clear" => Some(None),
+                        "" | "k" | "keep" => None,
                         _ => {
                             println!("Unknown action.");
                             continue;
                         }
                     };
                     let fallback = match prompt("Fallback: [s]et, [k]eep, [c]lear:")?.as_str() {
-                        "s" | "set" => TargetEdit::Set(select_target(providers, row.id)?),
-                        "c" | "clear" => TargetEdit::Clear,
-                        "" | "k" | "keep" => TargetEdit::Keep,
+                        "s" | "set" => {
+                            Some(Some(select_target(&snapshot.settings, providers, row.id)?))
+                        }
+                        "c" | "clear" => Some(None),
+                        "" | "k" | "keep" => None,
                         _ => {
                             println!("Unknown action.");
                             continue;
                         }
                     };
-                    if let Err(e) = snapshot.settings.set_alias(&name, primary, fallback) {
+                    if let Err(e) = snapshot.settings.edit_pair(&name, [primary, fallback]) {
                         println!("{e}");
                     }
                 }
@@ -398,22 +413,20 @@ pub fn wizard(mut snapshot: Snapshot, providers: &[ProviderDiscovery]) -> Result
     }
     Ok(())
 }
+fn unmapped(settings: &settings::Settings, name: &str) -> bool {
+    settings
+        .routes
+        .get(name)
+        .is_none_or(|route| route.targets.is_empty())
+}
 fn preview(settings: &settings::Settings) {
-    for (name, alias) in &settings.aliases {
+    for (name, route) in &settings.routes {
+        let [primary, fallback] = crate::alias_cli::columns(route);
         println!(
-            "{}: primary={} fallback={} transport={}",
-            name,
-            alias
-                .primary
-                .as_ref()
-                .map(ToString::to_string)
-                .unwrap_or_else(|| "unmapped".into()),
-            alias
-                .fallback
-                .as_ref()
-                .map(ToString::to_string)
-                .unwrap_or_else(|| "none".into()),
-            alias.transport().unwrap_or("none")
+            "{name}: primary={} fallback={} transport={}",
+            primary.as_deref().unwrap_or("unmapped"),
+            fallback.as_deref().unwrap_or("none"),
+            crate::alias_cli::transport(settings, name).unwrap_or("none")
         );
     }
 }
@@ -426,20 +439,24 @@ mod tests {
     }
     #[test]
     fn catalog_ids_with_slashes_keep_selected_provider() {
+        let settings = Settings::default();
         let models = vec!["chatgpt/foo".to_owned()];
         for input in ["1", "chatgpt/foo"] {
-            let target = resolve_target(input, &models, Provider::Meridian).unwrap();
-            assert_eq!(target.provider, Provider::Meridian);
-            assert_eq!(target.model, "chatgpt/foo");
+            let target = resolve_target(&settings, input, &models, Provider::Meridian).unwrap();
+            let expected = Target {
+                provider: Provider::Meridian,
+                model: "chatgpt/foo".into(),
+            };
+            assert_eq!(target, TargetEdit::Provider(expected));
         }
-        assert!(resolve_target("2", &models, Provider::Meridian).is_err());
+        assert!(resolve_target(&settings, "2", &models, Provider::Meridian).is_err());
     }
     #[test]
     fn matches_families_and_orders_versions_and_dates() {
         let bare = ["fable", "opus", "sonnet", "haiku"];
         let expected = suggest(&bare);
-        assert_eq!(expected["ultra"], "fable");
-        assert_eq!(expected["genius"], "opus");
+        assert_eq!(expected["genius"], "fable");
+        assert_eq!(expected["smart"], "opus");
         assert_eq!(expected["responsive"], "sonnet");
         assert_eq!(expected["efficient"], "haiku");
         assert_eq!(suggest(&["haiku", "sonnet", "opus", "fable"]), expected);
@@ -459,11 +476,11 @@ mod tests {
             "claude-opus-4-10-20260101",
             "claude-4-10-opus-20260202",
         ];
-        assert_eq!(suggest(&ids)["genius"], "claude-4-10-opus-20260202");
+        assert_eq!(suggest(&ids)["smart"], "claude-4-10-opus-20260202");
         assert_eq!(suggest(&[ids[2], ids[1], ids[0]]), suggest(&ids));
-        assert_eq!(suggest(&["claude-opus-4-10", "opus"])["genius"], "opus");
+        assert_eq!(suggest(&["claude-opus-4-10", "opus"])["smart"], "opus");
         assert_eq!(
-            suggest(&["claude-opus-4-10", "claude-4-10-opus"])["genius"],
+            suggest(&["claude-opus-4-10", "claude-4-10-opus"])["smart"],
             "claude-4-10-opus"
         );
     }

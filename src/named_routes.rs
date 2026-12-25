@@ -1,11 +1,21 @@
 use crate::{
     Proxy, api_error,
-    hosted::{HostedConnection, HostedError, HostedProvider, Protocol},
-    provider_runtime::{NativeTransport, unavailable},
-    quota::{Freshness, QuotaAccountKey, QuotaSnapshot, Scope, Window},
-    route_policy::{self, BillingEligibility, Candidate},
-    session_routes::{Reservation, SessionKey, Target},
-    settings::{ConnectionProvider, NamedTarget, RouteConfig, RouteMode, Settings},
+    hosted::{HostedError, HostedProvider, Protocol},
+    meridian_usage::{credits, spent},
+    openrouter::{MONTHLY_BUDGET, NO_BUDGET},
+    portability,
+    provider_runtime::{
+        HostedContext, NativeTransport, NativeUsage, SEVERAL_PROFILES, Unread, meridian_account,
+        unavailable,
+    },
+    quota::{Freshness, QuotaAccountKey, QuotaBucket, QuotaSnapshot, Units},
+    route_policy::{self, BillingEligibility, Candidate, Classification, RouteDecision},
+    routing::SentModel,
+    session_routes::{
+        Binding, Identity, Reservation, RouteError, SessionKey, SessionRoutes, SessionState,
+        StartGuard, Target,
+    },
+    settings::{Connection, ConnectionProvider, RouteConfig, RouteMode, RouteTarget, Settings},
 };
 use axum::{
     Json,
@@ -16,19 +26,39 @@ use axum::{
 };
 use futures_util::StreamExt;
 use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 enum Transport {
-    Hosted(HostedConnection),
-    Native(crate::settings::Provider),
-    MeridianFixture { profile: String, generation: String },
+    Hosted {
+        context: Arc<HostedContext>,
+        monthly_budget: Option<f64>,
+    },
+    Native {
+        provider: crate::settings::Provider,
+        /// The connection, with the Meridian profile that must serve the request. Usage
+        /// is judged by the same profile.
+        connection: Box<Connection>,
+    },
+    MeridianFixture {
+        profile: String,
+        generation: String,
+    },
     ChatgptFixture(Box<rig_core::providers::openai::OpenAIConfig>),
 }
 struct OptionTarget {
-    spec: NamedTarget,
+    /// Position in the route's target list, which `spread` counts turns by.
+    index: usize,
+    /// The `x-rproxy-route` value of a native target.
+    branch: &'static str,
+    spec: RouteTarget,
+    provider: ConnectionProvider,
     transport: Transport,
     candidate: Candidate,
     snapshot: QuotaSnapshot,
+    /// Why usage is unknown, for the user.
+    note: Option<&'static str>,
 }
 fn now() -> u64 {
     SystemTime::now()
@@ -39,29 +69,56 @@ fn now() -> u64 {
 fn error(status: StatusCode, message: &str) -> Response {
     api_error(status, "api_error", message)
 }
+fn no_eligible_route() -> Response {
+    error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "No eligible route is available.",
+    )
+}
+fn lost_binding() -> Response {
+    error(
+        StatusCode::CONFLICT,
+        "Session route is unavailable; start a new session.",
+    )
+}
+fn not_saved() -> Response {
+    error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Could not save session route.",
+    )
+}
+fn target_not_ready() -> Response {
+    error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "The provider of this session is not available right now. Retry, or start a new session.",
+    )
+}
 fn mode_name(mode: RouteMode) -> &'static str {
     match mode {
         RouteMode::Default => "default",
         RouteMode::Pinned => "pinned",
         RouteMode::Intelligent => "intelligent",
         RouteMode::Saving => "saving",
+        RouteMode::Spread => "spread",
+    }
+}
+fn mode_from(name: &str) -> Option<RouteMode> {
+    match name {
+        "default" => Some(RouteMode::Default),
+        "pinned" => Some(RouteMode::Pinned),
+        "intelligent" => Some(RouteMode::Intelligent),
+        "saving" => Some(RouteMode::Saving),
+        "spread" => Some(RouteMode::Spread),
+        _ => None,
     }
 }
 fn grants(item: &OptionTarget) -> Vec<Reservation> {
     item.snapshot
         .buckets
         .iter()
-        .filter(|b| {
-            matches!(&b.scope, Scope::Account)
-                || matches!(&b.scope, Scope::Models(m) if m.contains(&item.spec.model))
-        })
+        .filter(|b| route_policy::applicable(&b.scope, &item.spec.model))
         .filter_map(|b| {
-            let allowance = match b.window {
-                Window::FiveHour => Some(item.candidate.policy.five_hour),
-                Window::Weekly => Some(item.candidate.policy.weekly),
-                Window::Monthly => Some(item.candidate.policy.monthly),
-                Window::Unknown => item.candidate.policy.other,
-            }?;
+            let allowance = route_policy::allowance(&item.candidate.policy, b.window)?;
             Some(Reservation {
                 bucket: b.id.clone(),
                 allowance,
@@ -83,51 +140,242 @@ fn target(item: &OptionTarget, alias: &str, mode: RouteMode) -> Target {
         alias,
     )
 }
-fn choose(
+/// The latest cached usage of a target at this time, and whether a request may cost
+/// credits.
+fn current(proxy: &Proxy, item: &OptionTarget, now: SystemTime) -> (QuotaSnapshot, bool) {
+    let mut usage = match &item.transport {
+        Transport::Hosted {
+            context,
+            monthly_budget,
+        } => {
+            let usage = context.usage(&proxy.quota, *monthly_budget, now);
+            (usage.0, false)
+        }
+        Transport::Native { connection, .. } => {
+            let usage = (proxy.providers).native_usage(connection, &item.spec.model, now);
+            native_reading(&item.candidate.account, usage, now)
+        }
+        Transport::MeridianFixture { .. } | Transport::ChatgptFixture(_) => {
+            (item.snapshot.clone(), false)
+        }
+    };
+    settle(&mut usage.0, now);
+    usage
+}
+/// Count a reading that came in after `now` was taken as one made at that time.
+/// Otherwise the policy would not see that it leaves nothing.
+fn settle(snapshot: &mut QuotaSnapshot, now: SystemTime) {
+    for bucket in &mut snapshot.buckets {
+        bucket.observed_at = bucket.observed_at.min(now);
+    }
+}
+/// The usage of a native account, and whether a request may cost credits.
+fn native_reading(
+    account: &QuotaAccountKey,
+    usage: NativeUsage,
+    now: SystemTime,
+) -> (QuotaSnapshot, bool) {
+    let (mut snapshot, spends) = match usage {
+        NativeUsage::Known {
+            snapshot, spends, ..
+        } => (snapshot, spends),
+        NativeUsage::Unknown { spends, .. } | NativeUsage::ProfileRequired { spends } => {
+            (unavailable(account.clone(), 0), spends)
+        }
+    };
+    // What the plan has used up may be known although no window shows it now.
+    if spends && !spent(&snapshot.buckets) {
+        snapshot.buckets.push(credits(now));
+    }
+    (snapshot, spends)
+}
+enum Refusal {
+    /// Nothing is left that the user allowed to use.
+    Spent,
+    /// Only a current reading would show that something is left. Holds the reason.
+    Unread(&'static str),
+}
+/// Whether a request may go to the target now, by the latest cached usage. Every path
+/// that sends asks this, as the provider would serve a request that costs money.
+fn permitted(proxy: &Proxy, item: &OptionTarget) -> Result<(), Refusal> {
+    let now = SystemTime::now();
+    permits(item, &current(proxy, item, now), now)
+}
+/// The same by a reading that `current` made for this time.
+fn permits(
+    item: &OptionTarget,
+    (snapshot, spends): &(QuotaSnapshot, bool),
+    now: SystemTime,
+) -> Result<(), Refusal> {
+    let paid = item.candidate.billing == BillingEligibility::PaidAllowed;
+    let budget = match &item.transport {
+        Transport::Hosted { monthly_budget, .. } => monthly_budget.is_some(),
+        _ if *spends && !paid => return Err(Refusal::Spent),
+        // Otherwise the provider has its own limits, and unknown usage is no reason.
+        _ => return Ok(()),
+    };
+    // A budget holds whatever the user pays for. Consent covers everything else.
+    let used_up = |b: &QuotaBucket| {
+        b.id == MONTHLY_BUDGET
+            && b.freshness == Freshness::Fresh
+            && b.remaining_percent == Some(0.0)
+    };
+    if budget && snapshot.buckets.iter().any(used_up) {
+        return Err(Refusal::Spent);
+    }
+    if !paid {
+        let mode = RouteMode::Default;
+        let counts = Default::default();
+        let state = route_policy::assess(&item.candidate, Some(snapshot), &counts, mode, now);
+        if state.class == Classification::Exhausted {
+            return Err(Refusal::Spent);
+        }
+    }
+    match snapshot.freshness {
+        Freshness::Fresh => Ok(()),
+        _ if budget => Err(Refusal::Unread("budget_unverified")),
+        _ if !paid => Err(Refusal::Unread("allowance_unverified")),
+        _ => Ok(()),
+    }
+}
+/// The targets with their latest cached usage, paired by position. Two connections may
+/// share an account and still differ, by their budgets. The policy has to assess them at
+/// the returned time: then a target that `permits` calls spent is exhausted there too.
+fn assessable(
+    proxy: &Proxy,
+    items: &[OptionTarget],
+) -> (Vec<Candidate>, Vec<QuotaSnapshot>, SystemTime) {
+    let now = SystemTime::now();
+    let (candidates, snapshots) = items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let usage = current(proxy, item, now);
+            let mut candidate = item.candidate.clone();
+            let refusal = permits(item, &usage, now);
+            let mut snapshot = usage.0;
+            if let Err(Refusal::Unread(_)) = refusal {
+                candidate.billing = BillingEligibility::Excluded;
+            }
+            candidate.account.workspace = Some(i.to_string());
+            snapshot.account = candidate.account.clone();
+            (candidate, snapshot)
+        })
+        .unzip();
+    (candidates, snapshots, now)
+}
+/// Whether this item asks for the same as one of `tried`.
+fn repeats(items: &[OptionTarget], tried: &[usize], item: &OptionTarget) -> bool {
+    tried.iter().any(|&t| {
+        items[t].candidate.reservation_account == item.candidate.reservation_account
+            && items[t].spec.model == item.spec.model
+    })
+}
+/// Assess the targets against the latest cached usage, and choose among those that
+/// `may` get the request.
+fn decide(
     proxy: &Proxy,
     items: &[OptionTarget],
     mode: RouteMode,
     counts: &crate::session_routes::Counts,
-    skip: Option<usize>,
+    may: impl Fn(&OptionTarget) -> bool,
+) -> RouteDecision {
+    let (mut candidates, snapshots, at) = assessable(proxy, items);
+    for (item, candidate) in items.iter().zip(&mut candidates) {
+        if !may(item) {
+            candidate.billing = BillingEligibility::Excluded;
+        }
+    }
+    route_policy::select_route(mode, &candidates, &snapshots, counts, at)
+}
+/// The target whose turn it is in `spread` mode, else the decision's choice.
+fn spread_choice(
+    items: &[OptionTarget],
+    decision: &RouteDecision,
+    spread: impl FnOnce(&[(usize, u32)]) -> Option<usize>,
 ) -> Option<usize> {
-    let candidates: Vec<_> = items
+    let pool: Vec<_> = decision
+        .pool
         .iter()
-        .map(|x| {
-            let mut c = x.candidate.clone();
-            if skip.is_some_and(|s| {
-                items[s].candidate.reservation_account == c.reservation_account
-                    && items[s].spec.model == x.spec.model
-            }) {
-                c.billing = BillingEligibility::Excluded;
-            }
-            c
-        })
+        .map(|&(i, weight)| (items[i].index, weight))
         .collect();
-    let snapshots: Vec<_> = items
+    if pool.is_empty() {
+        return decision.selected;
+    }
+    let index = spread(&pool)?;
+    items.iter().position(|item| item.index == index)
+}
+/// The `YYYY-MM-DDTHH:MM:SSZ` form of a Unix time.
+fn utc(seconds: u64) -> String {
+    let (days, rest) = (seconds / 86400, seconds % 86400);
+    let (year, month, day) = crate::hosted::civil(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
+}
+/// The limit error for a route on which all `able` targets, those that can carry the
+/// request, are exhausted. `None` when one is usable, or is out for another reason.
+fn exhausted(
+    proxy: &Proxy,
+    items: &[OptionTarget],
+    mode: RouteMode,
+    able: usize,
+) -> Option<Response> {
+    let assessments = decide(proxy, items, mode, &Default::default(), |_| true).assessments;
+    if items.len() != able
+        || assessments
+            .iter()
+            .any(|a| a.class != Classification::Exhausted)
+    {
+        return None;
+    }
+    let now = SystemTime::now();
+    let reset = assessments
         .iter()
-        .map(|x| {
-            proxy
-                .quota
-                .snapshot(
-                    &x.candidate.account,
-                    x.snapshot.generation,
-                    SystemTime::now(),
-                )
-                .unwrap_or_else(|| x.snapshot.clone())
-        })
-        .collect();
-    route_policy::select_route(mode, &candidates, &snapshots, counts, SystemTime::now()).selected
+        .filter_map(|a| a.reset_at)
+        .filter(|&at| at > now)
+        .min();
+    let mut message = "Every target that can take this request is exhausted.".to_owned();
+    // Without a profile, Meridian may pick a seat that spends although another need not.
+    if items.iter().any(|item| {
+        matches!(&item.transport, Transport::Native { connection, .. } if connection.profile.is_none())
+            && permitted(proxy, item).is_err()
+    }) {
+        message = "Every target that can take this request is exhausted or would spend purchased credits. Set a `profile` with usage left on the connection, or allow paid use on the connection and the route.".to_owned();
+    }
+    if let Some(at) = reset.and_then(|at| at.duration_since(UNIX_EPOCH).ok()) {
+        message = format!("{message} The earliest reset is {}.", utc(at.as_secs()));
+    }
+    let mut response = api_error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", &message);
+    retry_after(&mut response, reset, now);
+    Some(response)
+}
+/// Tell the client when to retry, in whole seconds, if that is known and still to come.
+fn retry_after(response: &mut Response, at: Option<SystemTime>, now: SystemTime) {
+    if let Some(wait) = at.and_then(|at| at.duration_since(now).ok())
+        && !wait.is_zero()
+    {
+        let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+        response.headers_mut().insert("retry-after", seconds.into());
+    }
 }
 #[derive(Clone, Copy)]
 struct Requirements<'a> {
     protocol: Protocol,
     tools: bool,
     binding: Option<&'a Target>,
+    /// The request, if there is one, to leave out targets that cannot carry it.
+    body: Option<&'a Value>,
 }
 
 struct Prepared<'a> {
     items: Vec<OptionTarget>,
-    excluded: Vec<(usize, &'a NamedTarget, &'static str)>,
+    excluded: Vec<(usize, &'a RouteTarget, &'static str)>,
+    /// Why each target that cannot carry the request refuses it, for the client.
+    refused: Vec<&'static str>,
 }
 
 fn prepare<'a>(
@@ -140,21 +388,36 @@ fn prepare<'a>(
     let mut prepared = Prepared {
         items: vec![],
         excluded: vec![],
+        refused: vec![],
     };
     let Some(route) = settings.routes.get(name) else {
         return prepared;
     };
-    let targets = route.targets(mode);
+    let targets = route.for_mode(mode);
     for (index, spec) in targets.iter().enumerate() {
         let eligible = if mode == RouteMode::Pinned && targets.len() != 1 {
             Err("invalid_pin")
-        } else if requirements.protocol == Protocol::Messages
-            && !crate::routing::messages_alias(settings, name)
-        {
+        } else if requirements.protocol == Protocol::Messages && !settings.speaks_messages(name) {
             Err("protocol_unsupported")
         } else {
-            prepare_target(proxy, settings, route, spec, mode, requirements)
+            prepare_target(proxy, settings, route, spec, mode, requirements).map(|item| {
+                OptionTarget {
+                    index,
+                    branch: branch(settings, name, index),
+                    ..item
+                }
+            })
         };
+        let eligible = eligible.and_then(|item| {
+            let Some(body) = requirements.body else {
+                return Ok(item);
+            };
+            accepts(&item, requirements.protocol, body).map_err(|message| {
+                prepared.refused.push(message);
+                "content_unsupported"
+            })?;
+            Ok(item)
+        });
         match eligible {
             Ok(item) => prepared.items.push(item),
             Err(reason) => prepared.excluded.push((index, spec, reason)),
@@ -163,11 +426,34 @@ fn prepare<'a>(
     prepared
 }
 
+/// The `x-rproxy-route` value of a native target.
+fn branch(settings: &Settings, name: &str, index: usize) -> &'static str {
+    match index {
+        _ if !settings.is_v0_alias(name) => "named",
+        0 => "primary",
+        _ => "fallback",
+    }
+}
+/// Whether a target is left out only until something is read, not by the settings or
+/// by what the request holds.
+fn temporary(reason: &str) -> bool {
+    matches!(
+        reason,
+        "budget_unverified"
+            | "allowance_unverified"
+            | "catalog_pending"
+            | "catalog_stale"
+            | "catalog_unavailable"
+            | "usage_unreadable"
+            | "account_unverified"
+    )
+}
+
 fn prepare_target(
     proxy: &Proxy,
     settings: &Settings,
     route: &RouteConfig,
-    spec: &NamedTarget,
+    spec: &RouteTarget,
     mode: RouteMode,
     requirements: Requirements<'_>,
 ) -> Result<OptionTarget, &'static str> {
@@ -176,50 +462,46 @@ fn prepare_target(
         .get(&spec.connection)
         .ok_or("connection_missing")?;
     let now = SystemTime::now();
-    let (transport, snapshot, identity, billing) = match connection.provider {
-        ConnectionProvider::Ollama | ConnectionProvider::OpencodeGo => {
-            let paid = connection.allow_paid && route.allow_paid;
+    let paid = connection.allow_paid && route.allow_paid;
+    let billing = if paid {
+        BillingEligibility::PaidAllowed
+    } else {
+        BillingEligibility::Included
+    };
+    let fixture = proxy.providers.native_fixture(connection);
+    let mut note = None;
+    let (transport, snapshot) = match connection.provider {
+        ConnectionProvider::Ollama
+        | ConnectionProvider::OpencodeGo
+        | ConnectionProvider::Openrouter => {
             let context = proxy.providers.hosted(connection, paid)?;
-            let identity = context.account.account.clone();
+            let identity = &context.account.account;
             let bound = requirements.binding.is_some_and(|target| {
                 target.connection == spec.connection
-                    && target.account == identity
+                    && target.account == *identity
                     && target.model == spec.model
                     && target.effort == spec.effort.as_deref().unwrap_or("")
             });
             context.compatible(
                 &spec.model,
+                requirements.protocol,
                 requirements.tools,
                 spec.effort.as_deref(),
                 bound,
                 Instant::now(),
             )?;
-            let snapshot = proxy
-                .quota
-                .snapshot(&context.account, context.generation, now)
-                .unwrap_or_else(|| unavailable(context.account.clone(), context.generation));
-            let billing = if paid {
-                BillingEligibility::PaidAllowed
-            } else {
-                BillingEligibility::Included
+            let monthly_budget = connection.monthly_budget_usd;
+            let (snapshot, reason) = context.usage(&proxy.quota, monthly_budget, now);
+            note = reason;
+            let transport = Transport::Hosted {
+                context,
+                monthly_budget,
             };
-            (
-                Transport::Hosted(context.transport.clone()),
-                snapshot,
-                identity,
-                billing,
-            )
+            (transport, snapshot)
         }
-        provider if mode != RouteMode::Default => {
-            if provider == ConnectionProvider::Meridian && spec.model == "auto" {
-                return Err("model_unverified");
-            }
-            let native = proxy
-                .providers
-                .native(connection)
-                .ok_or("account_unverified")?;
+        _ if mode != RouteMode::Default && fixture.is_some() => {
+            let native = fixture.expect("checked above")?;
             let snapshot = native.quota(now);
-            let identity = snapshot.account.account.clone();
             let transport = match native.transport {
                 NativeTransport::Meridian {
                     profile,
@@ -230,121 +512,116 @@ fn prepare_target(
                 },
                 NativeTransport::Chatgpt(config) => Transport::ChatgptFixture(config),
             };
-            (transport, snapshot, identity, BillingEligibility::Included)
-        }
-        ConnectionProvider::Meridian if connection.profile.is_some() => {
-            return Err("account_unverified");
+            (transport, snapshot)
         }
         provider => {
+            let native = native_account(proxy, connection, spec, mode, requirements.binding)?;
+            note = native.note;
             let provider = match provider {
                 ConnectionProvider::Meridian => crate::settings::Provider::Meridian,
-                ConnectionProvider::Chatgpt => crate::settings::Provider::Chatgpt,
-                _ => unreachable!(),
+                _ => crate::settings::Provider::Chatgpt,
             };
-            let identity = spec.connection.clone();
-            let account = QuotaAccountKey {
-                provider: provider.to_string(),
-                account: identity.clone(),
-                workspace: None,
+            let transport = Transport::Native {
+                provider,
+                connection: Box::new(native.connection),
             };
-            (
-                Transport::Native(provider),
-                unavailable(account, 0),
-                identity,
-                BillingEligibility::Included,
-            )
+            (transport, native.snapshot)
         }
     };
-    Ok(OptionTarget {
+    let item = OptionTarget {
+        index: 0,
+        branch: "named",
         spec: spec.clone(),
+        provider: connection.provider,
         transport,
         candidate: Candidate {
             account: snapshot.account.clone(),
-            reservation_account: identity,
+            reservation_account: snapshot.account.account.clone(),
             model: spec.model.clone(),
             billing,
             policy: route.policy.clone(),
+            weight: spec.weight,
+            reserve: spec.reserve,
         },
         snapshot,
+        note,
+    };
+    match permitted(proxy, &item) {
+        Err(Refusal::Unread(reason)) => Err(reason),
+        // A used-up target stays, to say so and when it resets.
+        Ok(()) | Err(Refusal::Spent) => Ok(item),
+    }
+}
+
+struct NativeAccount {
+    connection: Connection,
+    snapshot: QuotaSnapshot,
+    note: Option<&'static str>,
+}
+/// The account that serves a native target. Without a profile that is whichever one
+/// the provider picks, known only by the connection.
+fn native_account(
+    proxy: &Proxy,
+    connection: &Connection,
+    spec: &RouteTarget,
+    mode: RouteMode,
+    binding: Option<&Target>,
+) -> Result<NativeAccount, &'static str> {
+    let mut connection = connection.clone();
+    // A session that began without a known profile goes on, and takes the only one.
+    let untied = binding.is_some_and(|target| target.account == spec.connection);
+    if connection.provider == ConnectionProvider::Meridian
+        && connection.profile.is_none()
+        && !untied
+        && let Some(target) = binding
+    {
+        let profile = (proxy.providers).meridian_profile(&target.account, &spec.model)?;
+        connection.profile = Some(profile);
+    }
+    let now = SystemTime::now();
+    let usage = (proxy.providers).native_usage(&connection, &spec.model, now);
+    let note = match &usage {
+        NativeUsage::Known { profile, .. } => {
+            connection.profile = Some(profile.clone());
+            None
+        }
+        NativeUsage::Unknown { note, .. } => Some(*note),
+        NativeUsage::ProfileRequired { .. } if mode == RouteMode::Default || untied => {
+            Some(SEVERAL_PROFILES)
+        }
+        NativeUsage::ProfileRequired { .. } => return Err("profile_required"),
+    };
+    let account = match &connection.profile {
+        Some(profile) => meridian_account(profile),
+        None => QuotaAccountKey {
+            provider: format!("{:?}", connection.provider),
+            account: spec.connection.clone(),
+            workspace: None,
+        },
+    };
+    Ok(NativeAccount {
+        snapshot: native_reading(&account, usage, now).0,
+        connection,
+        note,
     })
 }
 
-fn portable(payload: &Map<String, Value>) -> bool {
-    if ["previous_response_id", "conversation", "prompt"]
-        .iter()
-        .any(|k| payload.get(*k).is_some_and(|v| !v.is_null()))
-        || payload.get("store") == Some(&Value::Bool(true))
-    {
-        return false;
-    }
-    let Some(input) = payload.get("input") else {
-        // A Messages tool result may depend on an upstream-only call.
-        fn has_tool(value: &Value) -> bool {
-            match value {
-                Value::Array(values) => values.iter().any(has_tool),
-                Value::Object(object) => {
-                    object
-                        .get("type")
-                        .and_then(Value::as_str)
-                        .is_some_and(|t| matches!(t, "tool_use" | "tool_result"))
-                        || object.values().any(has_tool)
-                }
-                _ => false,
-            }
-        }
-        return payload
-            .get("messages")
-            .is_some_and(|v| v.is_array() && !has_tool(v));
-    };
-    if input.is_string() {
-        return true;
-    }
-    let Some(items) = input.as_array() else {
-        return false;
-    };
-    let mut calls = std::collections::HashSet::new();
-    for item in items {
-        match item.get("type").and_then(Value::as_str) {
-            Some(
-                "item_reference" | "reasoning" | "custom_tool_call" | "custom_tool_call_output",
-            ) => return false,
-            Some("function_call") => {
-                let Some(id) = item.get("call_id").and_then(Value::as_str) else {
-                    return false;
-                };
-                calls.insert(id);
-            }
-            Some("function_call_output")
-                if !item
-                    .get("call_id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| calls.contains(id)) =>
-            {
-                return false;
-            }
-            _ => {}
-        }
-    }
-    true
-}
-fn definitive(err: &HostedError) -> bool {
-    matches!(
-        err,
-        HostedError::InvalidRequest
-            | HostedError::Unauthorized
-            | HostedError::Forbidden
-            | HostedError::Payment
-            | HostedError::Throttled { .. }
-            | HostedError::GoQuota { .. }
-    )
-}
-fn retryable(err: &HostedError, payload: &Map<String, Value>) -> bool {
-    matches!(
-        err,
-        HostedError::Throttled { .. } | HostedError::GoQuota { .. }
-    ) && portable(payload)
+pub(crate) fn retry_status(status: u16) -> bool {
+    matches!(status, 429 | 500 | 502 | 503 | 504 | 529)
 }
 fn upstream_error(err: HostedError) -> Response {
+    // Credential, configuration and unreadable-response failures must not move
+    // the request, even where they are reported to the client as a 502.
+    let no_fallback = matches!(
+        err,
+        HostedError::Unauthorized | HostedError::Forbidden | HostedError::InvalidResponse
+    );
+    let retry_at = match err {
+        HostedError::Throttled { retry_at }
+        | HostedError::Exhausted { retry_at }
+        | HostedError::Server { retry_at, .. } => retry_at,
+        _ => None,
+    };
     let (status, message) = match err {
         HostedError::InvalidRequest => (StatusCode::BAD_REQUEST, "Upstream rejected the request."),
         HostedError::Unauthorized | HostedError::Forbidden => {
@@ -354,13 +631,22 @@ fn upstream_error(err: HostedError) -> Response {
             StatusCode::PAYMENT_REQUIRED,
             "Upstream payment is required.",
         ),
-        HostedError::Throttled { .. } | HostedError::GoQuota { .. } => (
+        HostedError::Throttled { .. } | HostedError::Exhausted { .. } => (
             StatusCode::TOO_MANY_REQUESTS,
             "Upstream quota is exhausted.",
         ),
+        HostedError::Server { status, .. } => (
+            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+            "Upstream request failed.",
+        ),
         _ => (StatusCode::BAD_GATEWAY, "Upstream request failed."),
     };
-    error(status, message)
+    let mut response = error(status, message);
+    retry_after(&mut response, retry_at, SystemTime::now());
+    if no_fallback {
+        response.extensions_mut().insert(crate::routing::NoFallback);
+    }
+    response
 }
 fn session_identity(headers: &HeaderMap) -> Result<SessionKey, ()> {
     if headers.get_all("x-rproxy-session").iter().count() != 1
@@ -383,23 +669,81 @@ fn session_identity(headers: &HeaderMap) -> Result<SessionKey, ()> {
     Ok(SessionKey::new(client, id))
 }
 
-fn metadata(headers: &HeaderMap) -> Result<Option<(SessionKey, bool)>, ()> {
-    let Some(state) = headers.get("x-rproxy-session-state") else {
-        return Ok(None);
-    };
-    if headers.get_all("x-rproxy-session-state").iter().count() != 1 {
-        return Err(());
+/// The session a request on this route may bind. A client with a session ID but no
+/// state has none, except Claude Code and Pi, which never send a state.
+fn identify(headers: &HeaderMap, route: &str) -> Result<Option<Identity>, ()> {
+    if let Some(state) = headers.get("x-rproxy-session-state") {
+        if headers.get_all("x-rproxy-session-state").iter().count() != 1 {
+            return Err(());
+        }
+        let state = match state.to_str().map_err(|_| ())? {
+            "continue" => SessionState::Continue,
+            "new" => SessionState::New,
+            _ => return Err(()),
+        };
+        return Ok(Some(Identity {
+            key: session_identity(headers)?,
+            state,
+        }));
     }
-    let continuation = match state.to_str().map_err(|_| ())? {
-        "continue" => true,
-        "new" => false,
-        _ => return Err(()),
+    let key = if headers.contains_key("x-rproxy-session") {
+        session_identity(headers)
+            .ok()
+            .filter(|key| key.namespace == "pi")
+    } else {
+        let mut ids = headers.get_all("x-claude-code-session-id").iter();
+        match (ids.next().and_then(|id| id.to_str().ok()), ids.next()) {
+            (Some(id), None) if !id.is_empty() && id.len() <= 256 => {
+                Some(SessionKey::new("claude-code", id))
+            }
+            _ => None,
+        }
     };
-    Ok(Some((session_identity(headers)?, continuation)))
+    Ok(key.map(|key| Identity {
+        key: key.on_route(route),
+        state: SessionState::Implicit,
+    }))
+}
+/// The key under which a session is looked up or observed, with or without a state.
+fn session_key(headers: &HeaderMap, route: &str) -> Option<SessionKey> {
+    match identify(headers, route) {
+        Ok(Some(identity)) => Some(identity.key),
+        _ => session_identity(headers).ok(),
+    }
+}
+
+/// The session ID of a coding client, which OpenCode Go needs with every request.
+fn coding_session(headers: &HeaderMap) -> Option<&str> {
+    [
+        "x-opencode-session",
+        "session-id",
+        "session_id",
+        "x-session-affinity",
+        "x-rproxy-session",
+        "x-claude-code-session-id",
+    ]
+    .iter()
+    .filter_map(|name| headers.get(*name)?.to_str().ok())
+    .find(|id| !id.is_empty() && id.len() <= 256)
 }
 
 pub(crate) fn explicit_continuation(headers: &HeaderMap) -> bool {
-    matches!(metadata(headers), Ok(Some((_, true))))
+    matches!(
+        identify(headers, ""),
+        Ok(Some(Identity {
+            state: SessionState::Continue,
+            ..
+        }))
+    )
+}
+/// The configured target an entry stands for, if the route still lists it.
+fn listed<'a>(route: &'a RouteConfig, target: &Target) -> Option<&'a RouteTarget> {
+    route.all_targets().find(|spec| stands_for(target, spec))
+}
+fn stands_for(target: &Target, spec: &RouteTarget) -> bool {
+    spec.connection == target.connection
+        && spec.model == target.model
+        && spec.effort.as_deref().unwrap_or("") == target.effort
 }
 
 fn bound(mut response: Response) -> Response {
@@ -409,33 +753,85 @@ fn bound(mut response: Response) -> Response {
     );
     response
 }
+/// Ask for this effort where the API reads it, and leave the other fields alone.
+pub(crate) fn set_effort(protocol: Protocol, payload: &mut Map<String, Value>, effort: &str) {
+    let name = match protocol {
+        Protocol::Responses => "reasoning",
+        Protocol::Messages => "output_config",
+    };
+    let field = payload.entry(name).or_insert(Value::Null);
+    if !field.is_object() {
+        *field = json!({});
+    }
+    field["effort"] = effort.into();
+}
+fn protocol(uri: &Uri) -> Protocol {
+    if uri.path() == "/v1/messages" {
+        Protocol::Messages
+    } else {
+        Protocol::Responses
+    }
+}
+/// The body this target is sent.
+fn outgoing(
+    item: &OptionTarget,
+    protocol: Protocol,
+    mut payload: Map<String, Value>,
+) -> Map<String, Value> {
+    payload.insert("model".into(), Value::String(item.spec.model.clone()));
+    if let Some(effort) = &item.spec.effort {
+        set_effort(protocol, &mut payload, effort);
+    }
+    payload
+}
+/// Whether this target can carry the body, or what is wrong with it for the client.
+fn accepts(item: &OptionTarget, protocol: Protocol, body: &Value) -> Result<(), &'static str> {
+    match &item.transport {
+        Transport::Hosted { context, .. } => context.accepts(&item.spec.model, protocol, body),
+        Transport::ChatgptFixture(_)
+        | Transport::Native {
+            provider: crate::settings::Provider::Chatgpt,
+            ..
+        } => crate::chatgpt::accepts(body),
+        Transport::Native { .. } | Transport::MeridianFixture { .. } => Ok(()),
+    }
+}
+fn content_unsupported(message: &str) -> Response {
+    api_error(StatusCode::BAD_REQUEST, "invalid_request_error", message)
+}
+/// The answer when no target can carry the request, whose `refused` reasons may differ.
+fn none_carries(refused: &[&'static str]) -> Response {
+    content_unsupported(match refused {
+        [first, rest @ ..] if rest.iter().all(|reason| reason == first) => first,
+        _ => {
+            "No target on this route can carry this request. Check its images, reasoning items, custom tools, stored responses and stream setting."
+        }
+    })
+}
+/// The request headers with this Meridian profile, whichever one the client named.
+fn pin(headers: &HeaderMap, profile: &str) -> Option<HeaderMap> {
+    let mut pinned = headers.clone();
+    // A `Connection` header must not be able to strip the profile later.
+    crate::strip_hop_headers(&mut pinned);
+    let value = axum::http::HeaderValue::from_str(profile).ok()?;
+    pinned.insert("x-meridian-profile", value);
+    Some(pinned)
+}
 async fn send(
     proxy: &Proxy,
     item: &OptionTarget,
     uri: &Uri,
     headers: &HeaderMap,
-    mut payload: Map<String, Value>,
+    payload: Map<String, Value>,
 ) -> Result<Response, HostedError> {
-    payload.insert("model".into(), Value::String(item.spec.model.clone()));
-    if let Some(effort) = &item.spec.effort {
-        payload.insert("reasoning".into(), json!({"effort":effort}));
-    }
-    let protocol = if uri.path() == "/v1/messages" {
-        Protocol::Messages
-    } else {
-        Protocol::Responses
-    };
+    let protocol = protocol(uri);
+    let payload = outgoing(item, protocol, payload);
     let fixture_response = match &item.transport {
         Transport::MeridianFixture {
             profile,
             generation,
         } => {
-            let mut pinned = headers.clone();
-            crate::strip_hop_headers(&mut pinned);
-            let Ok(value) = axum::http::HeaderValue::from_str(profile) else {
-                return Err(HostedError::InvalidResponse);
-            };
-            pinned.insert("x-meridian-profile", value);
+            let pinned = pin(headers, profile).ok_or(HostedError::InvalidResponse)?;
             let target = crate::settings::Target {
                 provider: crate::settings::Provider::Meridian,
                 model: item.spec.model.clone(),
@@ -447,11 +843,10 @@ async fn send(
                 uri,
                 &pinned,
                 payload.clone(),
-                None,
+                &[],
             )
             .await
-            .expect("no target is skipped")
-            .0;
+            .expect("nothing was sent before");
             if (response.status().is_success()
                 || response.status() == StatusCode::TOO_MANY_REQUESTS)
                 && !crate::meridian::fixture_profile_matches(
@@ -490,44 +885,44 @@ async fn send(
             {
                 Err(HostedError::Throttled { retry_at: None })
             }
-            StatusCode::BAD_REQUEST => Err(HostedError::InvalidRequest),
             StatusCode::UNAUTHORIZED => Err(HostedError::Unauthorized),
             StatusCode::FORBIDDEN => Err(HostedError::Forbidden),
             StatusCode::PAYMENT_REQUIRED => Err(HostedError::Payment),
             status if status.is_success() => Ok(response),
+            status if status.is_client_error() && status != StatusCode::TOO_MANY_REQUESTS => {
+                Err(HostedError::InvalidRequest)
+            }
+            status
+                if status.is_server_error()
+                    && response
+                        .extensions()
+                        .get::<crate::routing::NoFallback>()
+                        .is_none() =>
+            {
+                Err(HostedError::Server {
+                    status: status.as_u16(),
+                    retry_at: None,
+                })
+            }
             _ => Err(HostedError::InvalidResponse),
         };
     }
-    if let Transport::Native(provider) = &item.transport {
-        let target = crate::settings::Target {
-            provider: *provider,
-            model: item.spec.model.clone(),
-        };
-        let mut response =
-            crate::routing::attempt(proxy, &target, "named", uri, headers, payload, None)
-                .await
-                .expect("no target is skipped")
-                .0;
-        response.headers_mut().remove("x-rproxy-session-bound");
-        return Ok(response);
-    }
-    let Transport::Hosted(transport) = &item.transport else {
+    let Transport::Hosted { context, .. } = &item.transport else {
         unreachable!()
     };
-    let session = headers
-        .get("x-opencode-session")
-        .or_else(|| headers.get("session-id"))
-        .or_else(|| headers.get("session_id"))
-        .or_else(|| headers.get("x-session-affinity"))
-        .or_else(|| headers.get("x-rproxy-session"))
-        .and_then(|v| v.to_str().ok());
+    let transport = &context.transport;
     let response = match transport
-        .inference(protocol, Value::Object(payload), session)
+        .inference(
+            protocol,
+            Value::Object(payload),
+            coding_session(headers),
+            headers,
+        )
         .await
     {
         Ok(response) => response,
         Err(err) => {
-            if let HostedError::GoQuota { retry_at } = &err {
+            if let HostedError::Exhausted { retry_at } = &err {
                 proxy.quota.block(
                     &item.candidate.account,
                     item.snapshot.generation,
@@ -562,6 +957,7 @@ async fn send(
         axum::http::HeaderValue::from_static(match transport.provider() {
             HostedProvider::Go => "opencode-go",
             HostedProvider::Ollama => "ollama-cloud",
+            HostedProvider::Openrouter => "openrouter",
         }),
     );
     if let Ok(model) = axum::http::HeaderValue::from_str(&item.spec.model) {
@@ -572,6 +968,273 @@ async fn send(
     }
     Ok(result)
 }
+/// A rejection after which the upstream is certainly not working on the request.
+fn definitive(err: &HostedError) -> bool {
+    matches!(
+        err,
+        HostedError::InvalidRequest
+            | HostedError::Unauthorized
+            | HostedError::Forbidden
+            | HostedError::Payment
+            | HostedError::Throttled { .. }
+            | HostedError::Exhausted { .. }
+    )
+}
+/// Whether a native target certainly is not working on the request: it rejected the
+/// request, or rproxy had no usable credential to send it with.
+fn native_rejection(response: &Response) -> bool {
+    response.status().is_client_error()
+        || response
+            .extensions()
+            .get::<crate::routing::NoFallback>()
+            .is_some()
+}
+/// The response for the client, and whether it is a definitive rejection. `None`
+/// when a native target turns out to be one of `sent`, the models its connection
+/// already got for this request.
+async fn redispatch(
+    proxy: &Proxy,
+    item: &OptionTarget,
+    uri: &Uri,
+    headers: &HeaderMap,
+    payload: Map<String, Value>,
+    sent: &[String],
+) -> Option<(Response, bool)> {
+    if let Transport::Native {
+        provider,
+        connection,
+    } = &item.transport
+    {
+        let pinned = connection
+            .profile
+            .as_ref()
+            .map(|profile| pin(headers, profile).expect("profile names fit a header"));
+        let target = crate::settings::Target {
+            provider: *provider,
+            model: item.spec.model.clone(),
+        };
+        let payload = outgoing(item, protocol(uri), payload);
+        let response = crate::routing::attempt(
+            proxy,
+            &target,
+            item.branch,
+            uri,
+            pinned.as_ref().unwrap_or(headers),
+            payload,
+            sent,
+        )
+        .await?;
+        let rejected = native_rejection(&response);
+        return Some((response, rejected));
+    }
+    Some(match send(proxy, item, uri, headers, payload).await {
+        Ok(response) => (response, false),
+        Err(err) => {
+            let definitive = definitive(&err);
+            (upstream_error(err), definitive)
+        }
+    })
+}
+async fn dispatch(
+    proxy: &Proxy,
+    item: &OptionTarget,
+    uri: &Uri,
+    headers: &HeaderMap,
+    payload: Map<String, Value>,
+) -> (Response, bool) {
+    redispatch(proxy, item, uri, headers, payload, &[])
+        .await
+        .expect("nothing was sent before")
+}
+/// The next untried eligible target in the mode's order that `may` get the request.
+fn next_target(
+    proxy: &Proxy,
+    items: &[OptionTarget],
+    mode: RouteMode,
+    counts: &crate::session_routes::Counts,
+    tried: &[usize],
+    may: impl Fn(&OptionTarget) -> bool,
+) -> Option<usize> {
+    let left = |item: &OptionTarget| !repeats(items, tried, item) && may(item);
+    decide(proxy, items, mode, counts, left).selected
+}
+/// Where the history of an unbound request may be sent.
+struct History<'a> {
+    payload: &'a Map<String, Value>,
+    /// The provider that made it. `None` if that is no longer known.
+    home: Option<ConnectionProvider>,
+    /// The position in the route of the target that last answered the session. It made
+    /// the history, so it can read it even when no other target can.
+    remembered: Option<usize>,
+}
+impl History<'_> {
+    fn fits(&self, item: &OptionTarget) -> bool {
+        self.remembered == Some(item.index)
+            || portability::portable(self.payload, self.home == Some(item.provider))
+    }
+}
+/// What a `default` route remembers of a session: the provider that last answered, if
+/// it is still known, and its target, if that passes every check for this request.
+fn remembered(
+    proxy: &Proxy,
+    settings: &Settings,
+    name: &str,
+    headers: &HeaderMap,
+    requirements: Requirements<'_>,
+) -> Option<(Option<ConnectionProvider>, Option<OptionTarget>)> {
+    let key = session_key(headers, name)?;
+    let entry = proxy.sessions.as_deref()?.get_at(&key, now())?;
+    if entry.held || entry.target.alias != name {
+        return None;
+    }
+    let connection = settings.connections.get(&entry.target.connection);
+    let targets = settings.routes.get(name)?.for_mode(RouteMode::Default);
+    let target = targets
+        .iter()
+        .position(|spec| stands_for(&entry.target, spec))
+        .and_then(|index| {
+            let (_, item) = bound_target(proxy, settings, name, &entry, requirements).ok()?;
+            let body = requirements.body?;
+            accepts(&item, requirements.protocol, body).ok()?;
+            Some(OptionTarget {
+                index,
+                branch: branch(settings, name, index),
+                ..item
+            })
+        });
+    Some((connection.map(|c| c.provider), target))
+}
+/// A session that binds on this request or already has a binding.
+struct Session<'a> {
+    store: &'a SessionRoutes,
+    identity: Identity,
+    guard: StartGuard<'a>,
+    entry: Option<Binding>,
+}
+/// `None` when the request routes without a session. That includes a session on a
+/// default route, which only remembers its last target, unless a binding from
+/// another mode still holds it.
+async fn open_session<'a>(
+    proxy: &'a Proxy,
+    identity: Identity,
+    name: &str,
+    default_mode: bool,
+    protocol: &str,
+) -> Result<Option<Session<'a>>, Response> {
+    let continuation = identity.state == SessionState::Continue;
+    let Some(store) = proxy.sessions.as_deref() else {
+        return match identity.state {
+            SessionState::Continue => Err(lost_binding()),
+            SessionState::New if !default_mode => Err(error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Session routing is unavailable.",
+            )),
+            _ => Ok(None),
+        };
+    };
+    let mut guard = None;
+    let (guard, entry) = loop {
+        let entry = store.get_at(&identity.key, now());
+        // A binding that no target answered does not hold the session, once no other
+        // request is working on it.
+        let holds =
+            |b: &Binding| b.held && (b.committed || b.target.alias != name || guard.is_none());
+        if default_mode && !entry.as_ref().is_some_and(holds) {
+            let known = entry.is_some_and(|b| b.target.alias == name);
+            return if continuation && !known {
+                Err(lost_binding())
+            } else {
+                Ok(None)
+            };
+        }
+        if let Some(guard) = guard.take() {
+            break (guard, entry);
+        }
+        guard = Some(store.acquire_start(&identity.key).await);
+    };
+    let seen = |b: &Binding| b.held || b.target.alias == name;
+    if continuation && !entry.as_ref().is_some_and(seen) {
+        return Err(lost_binding());
+    }
+    if entry.as_ref().is_some_and(|b| {
+        b.held
+            && (b.target.alias != name || b.target.protocol.as_ref().is_some_and(|p| p != protocol))
+    }) {
+        return Err(error(
+            StatusCode::CONFLICT,
+            "Session route changed; start a new session.",
+        ));
+    }
+    Ok(Some(Session {
+        store,
+        identity,
+        guard,
+        // Without an answer the session has no target yet, so it chooses again.
+        entry: entry.filter(|b| !b.held || b.committed),
+    }))
+}
+/// The answer for a session or a history that has only this target.
+fn refused_by(proxy: &Proxy, item: &OptionTarget, mode: RouteMode, refusal: Refusal) -> Response {
+    match refusal {
+        Refusal::Spent => {
+            exhausted(proxy, std::slice::from_ref(item), mode, 1).unwrap_or_else(no_eligible_route)
+        }
+        Refusal::Unread(_) => target_not_ready(),
+    }
+}
+enum Unfit {
+    /// The route no longer has or allows the target, or its credential changed.
+    Gone,
+    /// The daemon does not have a current catalog for the target yet.
+    NotReady,
+    /// The account or usage of the target is not known right now. A new session would
+    /// not get further, so even an explicit one waits.
+    Unread,
+    /// The model cannot take what the request holds.
+    Content(&'static str),
+}
+/// The target an entry stands for, prepared for the mode the session runs in.
+fn bound_target(
+    proxy: &Proxy,
+    settings: &Settings,
+    name: &str,
+    binding: &Binding,
+    requirements: Requirements<'_>,
+) -> Result<(RouteMode, OptionTarget), Unfit> {
+    let route = settings.routes.get(name).ok_or(Unfit::Gone)?;
+    if binding.target.alias != name {
+        return Err(Unfit::Gone);
+    }
+    let spec = listed(route, &binding.target).ok_or(Unfit::Gone)?;
+    let held_in = binding.held.then(|| mode_from(&binding.target.mode));
+    let mode = settings.effective_mode(name, held_in.flatten());
+    let requirements = Requirements {
+        binding: Some(&binding.target),
+        ..requirements
+    };
+    let item =
+        prepare_target(proxy, settings, route, spec, mode, requirements).map_err(|reason| {
+            match reason {
+                "catalog_pending" | "catalog_stale" | "catalog_unavailable" => Unfit::NotReady,
+                "account_unverified" => Unfit::Unread,
+                // Another target may do for a session that is not held to this one.
+                "budget_unverified" | "allowance_unverified" | "usage_unreadable"
+                    if binding.held =>
+                {
+                    Unfit::Unread
+                }
+                "tools_unverified" if binding.held => {
+                    Unfit::Content("This model takes no function tools.")
+                }
+                _ => Unfit::Gone,
+            }
+        })?;
+    if binding.covers(&target(&item, name, mode)) {
+        Ok((mode, item))
+    } else {
+        Err(Unfit::Gone)
+    }
+}
 pub async fn inference(
     proxy: &Proxy,
     settings: &Settings,
@@ -580,289 +1243,337 @@ pub async fn inference(
     headers: &HeaderMap,
     payload: Map<String, Value>,
 ) -> Response {
-    let requested_metadata = match metadata(headers) {
-        Ok(value) => value,
-        Err(()) => return error(StatusCode::BAD_REQUEST, "Invalid session metadata."),
-    };
-    let _guard = if let (Some((key, _)), Some(sessions)) = (&requested_metadata, &proxy.sessions) {
-        Some(sessions.acquire_start(key).await)
-    } else {
-        None
-    };
-    let existing = requested_metadata
-        .as_ref()
-        .and_then(|(key, _)| proxy.sessions.as_ref()?.get_at(key, now()));
-    if requested_metadata
-        .as_ref()
-        .is_some_and(|(_, continuation)| *continuation)
-        && existing.is_none()
-    {
-        return error(
-            StatusCode::CONFLICT,
-            "Session route is unavailable; start a new session.",
-        );
-    }
+    let body = Value::Object(payload);
+    let payload = body.as_object().expect("built from an object");
+    // In 0.3.0 session headers meant nothing on an alias.
+    let v0_alias = settings.is_v0_alias(name);
+    let configured_mode = settings.effective_mode(name, None);
+    let default_mode = v0_alias || configured_mode == RouteMode::Default;
     let protocol = uri.path().to_string();
-    if existing.as_ref().is_some_and(|binding| {
-        binding.target.alias != name
-            || binding
-                .target
-                .protocol
-                .as_ref()
-                .is_some_and(|stored| stored != &protocol)
-    }) {
-        return error(
-            StatusCode::CONFLICT,
-            "Session route changed; start a new session.",
+    let mut session = match identify(headers, name) {
+        Ok(Some(identity)) if !v0_alias => {
+            match open_session(proxy, identity, name, default_mode, &protocol).await {
+                Ok(session) => session,
+                Err(response) => return response,
+            }
+        }
+        Err(()) if !v0_alias => {
+            return error(StatusCode::BAD_REQUEST, "Invalid session metadata.");
+        }
+        _ => None,
+    };
+    if uri.path() == "/v1/messages" && !settings.speaks_messages(name) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "This route requires the Responses API. Run Connect to update your client.",
         );
     }
-    let existing_mode = existing
-        .as_ref()
-        .and_then(|binding| match binding.target.mode.as_str() {
-            "default" => Some(RouteMode::Default),
-            "pinned" => Some(RouteMode::Pinned),
-            "intelligent" => Some(RouteMode::Intelligent),
-            "saving" => Some(RouteMode::Saving),
-            _ => None,
-        });
-    let mode = if requested_metadata.is_some() {
-        existing_mode.unwrap_or_else(|| settings.effective_mode(name, None))
-    } else {
-        RouteMode::Default
-    };
     let requirements = Requirements {
-        protocol: if uri.path() == "/v1/messages" {
-            Protocol::Messages
-        } else {
-            Protocol::Responses
-        },
+        protocol: self::protocol(uri),
         tools: payload
             .get("tools")
             .and_then(Value::as_array)
             .is_some_and(|a| !a.is_empty()),
-        binding: existing.as_ref().map(|binding| &binding.target),
+        binding: None,
+        body: Some(&body),
     };
-    let mut items = prepare(proxy, settings, name, mode, requirements).items;
-    let coding_id = [
-        "x-opencode-session",
-        "session-id",
-        "session_id",
-        "x-session-affinity",
-        "x-rproxy-session",
-    ]
-    .iter()
-    .any(|name| {
-        headers
-            .get(*name)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|s| !s.is_empty() && s.len() <= 256)
-    });
-    if !coding_id {
-        items.retain(
-            |i| !matches!(&i.transport, Transport::Hosted(t) if t.provider() == HostedProvider::Go),
-        );
-    }
-    if uri.path() == "/v1/messages" && !crate::routing::messages_alias(settings, name) {
-        return error(StatusCode::BAD_REQUEST, "This route requires Responses.");
-    }
-    if uri.path() == "/v1/responses"
-        && !crate::routing::messages_alias(settings, name)
-        && !portable(&payload)
+    let mut bound_to = None;
+    if let Some(Session {
+        store,
+        identity,
+        entry: Some(binding),
+        ..
+    }) = &session
     {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "This route requires portable history.",
-        );
+        // A bound session stays on its target, which answers for what it cannot
+        // carry. One that is only remembered may go to another target.
+        let found = match bound_target(proxy, settings, name, binding, requirements) {
+            Ok((_, item)) if !binding.held && permitted(proxy, &item).is_err() => Err(Unfit::Gone),
+            Ok(found) => match accepts(&found.1, requirements.protocol, &body) {
+                Err(message) if binding.held => return content_unsupported(message),
+                Err(_) => Err(Unfit::Gone),
+                Ok(()) => Ok(found),
+            },
+            Err(unfit) => Err(unfit),
+        };
+        match found {
+            Ok((mode, item)) => match permitted(proxy, &item) {
+                Err(refusal) if binding.held => return refused_by(proxy, &item, mode, refusal),
+                _ => bound_to = Some((mode, item)),
+            },
+            Err(Unfit::Content(message)) => return content_unsupported(message),
+            Err(Unfit::Unread) => return target_not_ready(),
+            // The binding stays valid while its target cannot be checked.
+            Err(Unfit::NotReady) => return target_not_ready(),
+            Err(_) if binding.held && identity.state != SessionState::Implicit => {
+                return lost_binding();
+            }
+            // The session binds afresh. An observed entry gives way by itself.
+            Err(Unfit::Gone) => {
+                if binding.held && store.forget(&identity.key, &binding.target).is_err() {
+                    return not_saved();
+                }
+                if default_mode {
+                    session = None;
+                }
+            }
+        }
     }
-    let metadata = if mode == RouteMode::Default {
-        None
-    } else {
-        requested_metadata
+    let holds = session
+        .as_ref()
+        .and_then(|session| session.entry.as_ref())
+        .is_some_and(|binding| binding.held);
+    // Items that only a session observed on them may use, not a new choice.
+    let mut unlisted = vec![];
+    let mut refused = vec![];
+    // Targets left out only for now, as (position, provider).
+    let mut waiting: Vec<(usize, ConnectionProvider)> = vec![];
+    let (mode, mut items) = match bound_to {
+        Some((mode, item)) if holds => (mode, vec![item]),
+        observed => {
+            let mode = if session.is_some() {
+                configured_mode
+            } else {
+                RouteMode::Default
+            };
+            let prepared = prepare(proxy, settings, name, mode, requirements);
+            let mut items = prepared.items;
+            refused = prepared.refused;
+            waiting = (prepared.excluded.iter())
+                .filter(|(_, _, reason)| temporary(reason))
+                .filter_map(|(index, spec, _)| {
+                    let connection = settings.connections.get(&spec.connection)?;
+                    Some((*index, connection.provider))
+                })
+                .collect();
+            if let Some((_, item)) = observed {
+                let observed = target(&item, name, mode);
+                if !items.iter().any(|x| target(x, name, mode) == observed) {
+                    unlisted.push(items.len());
+                    items.push(item);
+                }
+            }
+            (mode, items)
+        }
     };
+    let configured = settings
+        .routes
+        .get(name)
+        .map_or(0, |route| route.for_mode(mode).len());
+    let able = configured - refused.len();
+    if coding_session(headers).is_none() {
+        items.retain(|item| item.provider != ConnectionProvider::OpencodeGo);
+        waiting.retain(|(_, provider)| *provider != ConnectionProvider::OpencodeGo);
+    }
     if items.is_empty() {
-        return if existing.is_some() {
-            error(
-                StatusCode::CONFLICT,
-                "Session route is unavailable; start a new session.",
-            )
-        } else {
-            error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "No eligible route is available.",
-            )
-        };
+        if able == 0 && !refused.is_empty() {
+            return none_carries(&refused);
+        }
+        return no_eligible_route();
     }
-    let Some((key, continuation)) = metadata else {
-        let Some(i) = choose(proxy, &items, RouteMode::Default, &Default::default(), None) else {
-            return error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "No eligible route is available.",
-            );
+    let Some(session) = session else {
+        // The first target that could take the request, if nothing were in the way now.
+        let first = (items.iter().map(|item| (item.index, item.provider)))
+            .chain(waiting)
+            .min_by_key(|(index, _)| *index);
+        let mut history = History {
+            payload,
+            home: first.map(|(_, provider)| provider),
+            remembered: None,
         };
-        return match send(proxy, &items[i], uri, headers, payload.clone()).await {
-            Ok(response)
-                if response.status() == StatusCode::TOO_MANY_REQUESTS
-                    && response
-                        .extensions()
-                        .get::<crate::routing::NoFallback>()
-                        .is_none()
-                    && portable(&payload) =>
+        if default_mode
+            && !portability::portable(payload, false)
+            && let Some((home, target)) = remembered(proxy, settings, name, headers, requirements)
+        {
+            history.home = home;
+            if let Some(target) = target {
+                history.remembered = Some(target.index);
+                // It keeps the account that made the history. The first target gets
+                // its requests as always.
+                let at = items.partition_point(|item| item.index < target.index);
+                if items.get(at).is_none_or(|item| item.index != target.index) {
+                    items.insert(at, target);
+                } else if first.is_some_and(|(index, _)| index != target.index) {
+                    items[at] = target;
+                }
+            }
+        }
+        let may = |item: &OptionTarget| history.fits(item);
+        let none = Default::default();
+        let mode = RouteMode::Default;
+        let any = decide(proxy, &items, mode, &none, |_| true).selected;
+        let first = first.map(|(index, _)| index);
+        // Skipping a first target that is used up or not readable now is a move, which
+        // skips the targets that the history cannot move to. Targets that cannot carry
+        // the request at all are not among the items.
+        let i = match any {
+            None => {
+                return exhausted(proxy, &items, mode, able).unwrap_or_else(no_eligible_route);
+            }
+            Some(i) if Some(items[i].index) == first => i,
+            Some(_) => match decide(proxy, &items, mode, &none, may).selected {
+                Some(i) => i,
+                // History that cannot move goes to the first target, which answers
+                // with its own limit error.
+                None if Some(items[0].index) == first => {
+                    if let Err(refusal) = permitted(proxy, &items[0]) {
+                        return refused_by(proxy, &items[0], mode, refusal);
+                    }
+                    0
+                }
+                None => return target_not_ready(),
+            },
+        };
+        let mut i = i;
+        // Without session headers a pinned route is dispatched in default order.
+        let pinned = settings.effective_mode(name, None) == RouteMode::Pinned;
+        let mut tried = vec![i];
+        let mut sent: HashMap<&str, Vec<String>> = HashMap::new();
+        let (mut response, _) = dispatch(proxy, &items[i], uri, headers, payload.clone()).await;
+        while !pinned && crate::routing::retryable(&response) {
+            let Some(next) = next_target(proxy, &items, mode, &none, &tried, may) else {
+                break;
+            };
+            if let Some(SentModel(model)) = response.extensions().get() {
+                let models = sent.entry(&items[i].spec.connection).or_default();
+                models.push(model.clone());
+            }
+            tried.push(next);
+            let item = &items[next];
+            let models = sent.get(item.spec.connection.as_str());
+            if let Some((reply, _)) = redispatch(
+                proxy,
+                item,
+                uri,
+                headers,
+                payload.clone(),
+                models.map_or(&[], Vec::as_slice),
+            )
+            .await
             {
-                if let Some(next) = choose(
-                    proxy,
-                    &items,
-                    RouteMode::Default,
-                    &Default::default(),
-                    Some(i),
-                ) {
-                    send(proxy, &items[next], uri, headers, payload)
-                        .await
-                        .unwrap_or_else(upstream_error)
-                } else {
-                    response
-                }
+                (i, response) = (next, reply);
             }
-            Ok(response) => response,
-            Err(err) if retryable(&err, &payload) => {
-                if let Some(next) = choose(
-                    proxy,
-                    &items,
-                    RouteMode::Default,
-                    &Default::default(),
-                    Some(i),
-                ) {
-                    send(proxy, &items[next], uri, headers, payload)
-                        .await
-                        .unwrap_or_else(upstream_error)
-                } else {
-                    upstream_error(err)
-                }
-            }
-            Err(err) => upstream_error(err),
-        };
+        }
+        if default_mode
+            && response.status().is_success()
+            && let (Some(sessions), Some(key)) = (&proxy.sessions, session_key(headers, name))
+            && let Err(err) =
+                sessions.observe(&key, target(&items[i], name, RouteMode::Default), now())
+        {
+            eprintln!(
+                "Could not remember the target of a session: {}.",
+                err.kind()
+            );
+        }
+        return response;
     };
-    let Some(sessions) = &proxy.sessions else {
-        return error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Session routing is unavailable.",
-        );
+    let Session {
+        store: sessions,
+        identity: Identity { key, state },
+        guard,
+        ..
+    } = session;
+    let implicit = state == SessionState::Implicit;
+    let session_target = |item: &OptionTarget| {
+        let mut t = target(item, name, mode);
+        // An implicit session may use both protocols.
+        t.protocol = (!implicit).then(|| protocol.clone());
+        t
     };
+    let mut picked = None;
     let mut created = false;
+    let mut none_usable = false;
     let binding = sessions.begin_or_resume(
         &key,
         name,
         mode_name(mode),
-        continuation,
+        state == SessionState::Continue,
         now(),
         |counts, old| {
             if let Some(old) = old {
-                return items
+                picked = items
                     .iter()
-                    .find(|x| {
-                        let mut t = target(x, name, mode);
-                        t.protocol = old.target.protocol.clone();
-                        t == old.target
-                            && old.target.protocol.as_ref().is_none_or(|p| p == &protocol)
-                    })
-                    .map(|item| (old.target.clone(), grants(item)));
+                    .position(|x| old.covers(&target(x, name, mode)));
+                if old.held && old.committed {
+                    let item = &items[picked?];
+                    let mut target = old.target.clone();
+                    // A session that began without a known account keeps the one it gets.
+                    target
+                        .account
+                        .clone_from(&item.candidate.reservation_account);
+                    return Some((target, grants(item)));
+                }
+                if let Some(i) =
+                    picked.filter(|&i| !old.held && permitted(proxy, &items[i]).is_ok())
+                {
+                    return Some((session_target(&items[i]), grants(&items[i])));
+                }
+                // No target answered the session yet, or a request from `default` mode
+                // changed the entry just now.
             }
             created = true;
-            let i = choose(proxy, &items, mode, counts, None)?;
-            {
-                let mut t = target(&items[i], name, mode);
-                t.protocol = Some(protocol.clone());
-                Some((t, grants(&items[i])))
-            }
+            let listed = |item: &OptionTarget| !repeats(&items, &unlisted, item);
+            let decision = decide(proxy, &items, mode, counts, listed);
+            picked = spread_choice(&items, &decision, |pool| proxy.spread.pick(name, pool));
+            none_usable = picked.is_none();
+            let i = picked?;
+            Some((session_target(&items[i]), grants(&items[i])))
         },
     );
-    let Ok(binding) = binding else {
-        return error(
-            StatusCode::CONFLICT,
-            "Session route is unavailable; start a new session.",
-        );
-    };
-    let Some(i) = items.iter().position(|x| {
-        let mut t = target(x, name, mode);
-        t.protocol = binding.target.protocol.clone();
-        t == binding.target
-            && binding
-                .target
-                .protocol
-                .as_ref()
-                .is_none_or(|p| p == &protocol)
-    }) else {
-        return error(
-            StatusCode::CONFLICT,
-            "Session route changed; start a new session.",
-        );
-    };
-    let result = send(proxy, &items[i], uri, headers, payload.clone()).await;
-    match result {
-        Ok(response) if response.status().is_success() => {
-            if sessions.commit(&key, now()).is_err() {
-                return error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Could not save session route.",
-                );
-            }
-            bound(response)
+    let (binding, mut i) = match (binding, picked) {
+        (Ok(binding), Some(i)) => (binding, i),
+        _ if none_usable => {
+            return exhausted(proxy, &items, mode, able).unwrap_or_else(no_eligible_route);
         }
-        Ok(response) => response,
-        Err(err) => {
-            let retry = retryable(&err, &payload);
-            if created && retry && mode != RouteMode::Pinned {
-                let replacement = sessions.replace_failed_start(&key, now(), |counts| {
-                    let next = choose(proxy, &items, mode, counts, Some(i))?;
-                    {
-                        let mut t = target(&items[next], name, mode);
-                        t.protocol = Some(protocol.clone());
-                        Some((t, grants(&items[next])))
-                    }
-                });
-                if let Ok(binding) = replacement
-                    && let Some(next) = items.iter().position(|x| {
-                        let mut t = target(x, name, mode);
-                        t.protocol = binding.target.protocol.clone();
-                        t == binding.target
-                            && binding
-                                .target
-                                .protocol
-                                .as_ref()
-                                .is_none_or(|p| p == &protocol)
-                    })
-                {
-                    return match send(proxy, &items[next], uri, headers, payload).await {
-                        Ok(response) if response.status().is_success() => {
-                            if sessions.commit(&key, now()).is_ok() {
-                                bound(response)
-                            } else {
-                                error(
-                                    StatusCode::INTERNAL_SERVER_ERROR,
-                                    "Could not save session route.",
-                                )
-                            }
-                        }
-                        Ok(response) => response,
-                        Err(next_error) => {
-                            if definitive(&next_error) {
-                                let _ = sessions.release_failed_start_reservations(&key);
-                            }
-                            upstream_error(next_error)
-                        }
-                    };
-                }
-            }
-            if !binding.committed && definitive(&err) {
-                let _ = sessions.release_failed_start_reservations(&key);
-            }
-            upstream_error(err)
-        }
+        (Err(RouteError::Persistence(_)), _) => return not_saved(),
+        // An implicit session never sees a conflict, which it could not act on.
+        _ if implicit => return target_not_ready(),
+        _ => return lost_binding(),
+    };
+    // Once the binding is saved, requests of one session need not wait for each
+    // other. From here on this request no longer writes to it.
+    let _guard = (!binding.committed).then_some(guard);
+    let mut tried = unlisted;
+    tried.push(i);
+    let (mut response, mut rejected) =
+        dispatch(proxy, &items[i], uri, headers, payload.clone()).await;
+    // Only the request that created the binding may move it, and only before
+    // any output reaches the client.
+    while created && mode != RouteMode::Pinned && crate::routing::retryable(&response) {
+        let mut next = None;
+        let replaced = sessions.replace_failed_start(&key, now(), |counts| {
+            let may = |item: &OptionTarget| {
+                portability::portable(payload, item.provider == items[i].provider)
+            };
+            let n = next_target(proxy, &items, mode, counts, &tried, may)?;
+            next = Some(n);
+            Some((session_target(&items[n]), grants(&items[n])))
+        });
+        let (Ok(_), Some(next)) = (replaced, next) else {
+            break;
+        };
+        i = next;
+        tried.push(i);
+        (response, rejected) = dispatch(proxy, &items[i], uri, headers, payload.clone()).await;
     }
+    if response.status().is_success() {
+        if !binding.committed && sessions.commit(&key, now()).is_err() {
+            return not_saved();
+        }
+        return bound(response);
+    }
+    // An ambiguous failure keeps its reservation: the upstream may still be working.
+    // It does not hold the session, whose next request chooses again.
+    if !binding.committed && rejected {
+        let _ = sessions.release_failed_start_reservations(&key);
+    }
+    response
 }
 pub async fn binding(State(proxy): State<Proxy>, uri: Uri, headers: HeaderMap) -> Response {
-    let Ok(key) = session_identity(&headers) else {
+    if session_key(&headers, "").is_none() {
         return error(StatusCode::BAD_REQUEST, "Invalid session identity.");
-    };
+    }
     let Ok(query) = rig_reqwest::reqwest::Url::parse(&format!(
         "http://localhost/?{}",
         uri.query().unwrap_or_default()
@@ -899,10 +1610,26 @@ pub async fn binding(State(proxy): State<Proxy>, uri: Uri, headers: HeaderMap) -
             "Invalid rproxy settings.",
         );
     };
-    let state = match sessions.get_at(&key, now()) {
+    let route = settings
+        .resolve(&alias)
+        .map(|(name, _)| name)
+        .filter(|name| !settings.is_v0_alias(name));
+    let binds = route.is_some_and(|name| settings.effective_mode(name, None) != RouteMode::Default);
+    let entry = session_key(&headers, route.unwrap_or(&alias))
+        .and_then(|key| sessions.get_at(&key, now()))
+        // An observed target counts once its route binds, if it is still there.
+        .filter(|b| {
+            b.held
+                || (binds
+                    && route == Some(&b.target.alias)
+                    && settings
+                        .routes
+                        .get(&b.target.alias)
+                        .is_some_and(|route| listed(route, &b.target).is_some()))
+        });
+    let state = match entry {
         Some(binding)
-            if !settings.routes.contains_key(&alias)
-                || binding.target.alias != alias
+            if route != Some(&binding.target.alias)
                 || binding
                     .target
                     .protocol
@@ -913,11 +1640,7 @@ pub async fn binding(State(proxy): State<Proxy>, uri: Uri, headers: HeaderMap) -
         }
         Some(binding) if binding.committed => "bound",
         Some(_) => "pending",
-        None if settings.routes.contains_key(&alias)
-            && settings.effective_mode(&alias, None) != RouteMode::Default =>
-        {
-            "unbound"
-        }
+        None if binds => "unbound",
         None => "unmanaged",
     };
     (
@@ -934,7 +1657,7 @@ pub async fn sessions(State(proxy): State<Proxy>) -> impl IntoResponse {
             Json(json!({"error":"Session routing is unavailable"})),
         );
     };
-    let entries: Vec<_> = sessions.list_at(now()).into_iter().map(|(_,b)| json!({"alias":b.target.alias,"connection":b.target.connection,"model":b.target.model,"effort":b.target.effort,"mode":b.target.mode,"last_activity":b.last_activity})).collect();
+    let entries: Vec<_> = sessions.list_at(now()).into_iter().filter(|(_, b)| b.held).map(|(_,b)| json!({"alias":b.target.alias,"connection":b.target.connection,"model":b.target.model,"effort":b.target.effort,"mode":b.target.mode,"last_activity":b.last_activity})).collect();
     (StatusCode::OK, Json(json!({"sessions":entries})))
 }
 pub async fn explain(State(proxy): State<Proxy>, uri: Uri) -> impl IntoResponse {
@@ -959,19 +1682,13 @@ pub async fn explain(State(proxy): State<Proxy>, uri: Uri) -> impl IntoResponse 
     let Ok(settings) = crate::settings::load() else {
         return Json(json!({"alias":alias,"decision":"unavailable","candidates":[]}));
     };
-    if !settings.routes.contains_key(alias) {
+    let Some((alias, _)) = settings.resolve(alias) else {
         return Json(json!({"alias":alias,"decision":"unavailable","candidates":[]}));
-    }
+    };
     let requested = pairs
         .iter()
         .find(|(k, _)| k == "mode")
-        .and_then(|(_, v)| match v.as_str() {
-            "default" => Some(RouteMode::Default),
-            "pinned" => Some(RouteMode::Pinned),
-            "intelligent" => Some(RouteMode::Intelligent),
-            "saving" => Some(RouteMode::Saving),
-            _ => None,
-        });
+        .and_then(|(_, v)| mode_from(v));
     let mode = settings.effective_mode(alias, requested);
     let protocol = match pairs
         .iter()
@@ -980,7 +1697,7 @@ pub async fn explain(State(proxy): State<Proxy>, uri: Uri) -> impl IntoResponse 
     {
         Some("messages") => Protocol::Messages,
         Some("responses") => Protocol::Responses,
-        None if crate::routing::messages_alias(&settings, alias) => Protocol::Messages,
+        None if settings.speaks_messages(alias) => Protocol::Messages,
         _ => Protocol::Responses,
     };
     let requirements = Requirements {
@@ -989,31 +1706,40 @@ pub async fn explain(State(proxy): State<Proxy>, uri: Uri) -> impl IntoResponse 
             .iter()
             .any(|(key, value)| key == "tools" && value == "true"),
         binding: None,
+        body: None,
     };
-    let Prepared { items, excluded } = prepare(&proxy, &settings, alias, mode, requirements);
-    let candidates: Vec<_> = items.iter().map(|x| x.candidate.clone()).collect();
-    let snapshots: Vec<_> = items.iter().map(|x| x.snapshot.clone()).collect();
+    let Prepared {
+        items, excluded, ..
+    } = prepare(&proxy, &settings, alias, mode, requirements);
+    let (candidates, snapshots, at) = assessable(&proxy, &items);
     let decide = |counts: &crate::session_routes::Counts| {
-        route_policy::select_route(mode, &candidates, &snapshots, counts, SystemTime::now())
+        route_policy::select_route(mode, &candidates, &snapshots, counts, at)
     };
     let decision = if let Some(sessions) = &proxy.sessions {
         sessions.preview(now(), decide)
     } else {
         decide(&Default::default())
     };
+    let selected = spread_choice(&items, &decision, |pool| proxy.spread.peek(alias, pool));
     let mut rows: Vec<_> = items.iter().zip(&decision.assessments).map(|(item, assessment)| {
         let freshness = item.snapshot.freshness;
         let reason = if assessment.reason == "unknown_quota" && freshness == Freshness::Stale {
             "stale_quota"
+        } else if assessment.reason == "unknown_quota" && item.note == Some(NO_BUDGET) {
+            NO_BUDGET
         } else {
             assessment.reason
         };
-        json!({
+        let mut row = json!({
             "connection": item.spec.connection, "model": item.spec.model, "effort": item.spec.effort,
             "classification": format!("{:?}", assessment.class).to_lowercase(), "reason": reason,
             "quota_freshness": format!("{freshness:?}").to_lowercase(),
             "limiting_buckets": assessment.limiting_buckets,
-        })
+        });
+        if let Some(note) = item.note.filter(|note| *note != NO_BUDGET) {
+            row["usage"] = note.into();
+        }
+        row
     }).collect();
     for (index, spec, reason) in excluded {
         rows.insert(
@@ -1026,6 +1752,249 @@ pub async fn explain(State(proxy): State<Proxy>, uri: Uri) -> impl IntoResponse 
         );
     }
     Json(
-        json!({"alias":alias,"mode":mode_name(mode),"decision":decision.selected.map(|i| json!({"connection":items[i].spec.connection,"model":items[i].spec.model})).unwrap_or(Value::Null),"candidates":rows}),
+        json!({"alias":alias,"mode":mode_name(mode),"decision":selected.map(|i| json!({"connection":items[i].spec.connection,"model":items[i].spec.model})).unwrap_or(Value::Null),"candidates":rows}),
     )
+}
+
+/// The cached usage of every connection. Reads nothing from a provider, and names no account.
+pub async fn quota(State(proxy): State<Proxy>) -> Response {
+    let Ok(settings) = crate::settings::load() else {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "configuration_error",
+            "Invalid rproxy settings. Run rproxy settings validate.",
+        );
+    };
+    let now = SystemTime::now();
+    let rows: Vec<_> = (settings.connections.iter())
+        .map(|(name, connection)| connection_usage(&proxy, &settings, name, connection, now))
+        .collect();
+    Json(json!({"connections": rows})).into_response()
+}
+
+fn usage_state(freshness: Freshness) -> &'static str {
+    match freshness {
+        Freshness::Fresh | Freshness::Inapplicable => "fresh",
+        Freshness::Stale => "stale",
+        Freshness::Unavailable => "unknown",
+    }
+}
+
+fn connection_usage(
+    proxy: &Proxy,
+    settings: &Settings,
+    name: &str,
+    connection: &Connection,
+    now: SystemTime,
+) -> Value {
+    let uses: Vec<_> = (settings.routes.values())
+        .flat_map(|route| route.all_targets().map(move |target| (route, target)))
+        .filter(|(_, target)| target.connection == name)
+        .collect();
+    let mut states = vec![];
+    let mut windows = vec![];
+    let mut unread: Option<Unread> = None;
+    let mut block = None;
+    let mut add = |buckets: &[QuotaBucket], freshness, serves: Option<&str>| {
+        states.push(usage_state(freshness));
+        windows.extend(buckets.iter().map(|b| window_json(b, serves, now)));
+    };
+    match connection.provider {
+        _ if uses.is_empty() => {
+            let usage = "No route uses this connection, so its usage is not read.";
+            unread = Some(("unknown_quota", Some(usage)));
+        }
+        ConnectionProvider::Meridian | ConnectionProvider::Chatgpt => {
+            let kinds: Vec<_> = [false, true]
+                .into_iter()
+                .filter(|&chatgpt| {
+                    (uses.iter()).any(|(_, t)| crate::settings::is_gpt(&t.model) == chatgpt)
+                })
+                .collect();
+            for &chatgpt in &kinds {
+                // Two profiles have windows of the same name.
+                let kind = if chatgpt { "chatgpt" } else { "claude" };
+                let serves = (kinds.len() > 1).then_some(kind);
+                match (proxy.providers).native_windows(connection, chatgpt, now) {
+                    Ok((seen, problem)) => {
+                        add(&seen.buckets, seen.freshness, serves);
+                        if seen.freshness != Freshness::Fresh && problem.is_some() {
+                            unread = unread.or(Some(("unknown_quota", problem)));
+                        }
+                    }
+                    Err(reason) => {
+                        add(&[], Freshness::Unavailable, serves);
+                        unread = Some(reason);
+                    }
+                }
+            }
+        }
+        ConnectionProvider::Ollama
+        | ConnectionProvider::OpencodeGo
+        | ConnectionProvider::Openrouter => {
+            let paid = connection.allow_paid && uses.iter().any(|(route, _)| route.allow_paid);
+            match proxy.providers.hosted(connection, paid) {
+                Ok(context) => {
+                    let budget = connection.monthly_budget_usd;
+                    let (seen, reason) = context.usage(&proxy.quota, budget, now);
+                    add(&seen.buckets, seen.freshness, None);
+                    block = (seen.blocks.into_iter())
+                        .filter(|block| block.until > now)
+                        .max_by_key(|block| block.until);
+                    unread = reason.map(|reason| (reason, None));
+                }
+                Err(reason) => unread = Some((reason, None)),
+            }
+        }
+    }
+    let state = if block.is_some() {
+        "exhausted"
+    } else if states.is_empty() || states.contains(&"unknown") {
+        "unknown"
+    } else if states.contains(&"stale") {
+        "stale"
+    } else {
+        "fresh"
+    };
+    let (reason, usage) = unread.unzip();
+    let reason = match state {
+        "exhausted" => Some("exhausted"),
+        "stale" => Some("stale_quota"),
+        "unknown" => reason.or(Some("unknown_quota")),
+        _ => None,
+    };
+    // When an exhausted connection works again, if the provider said so.
+    let reset = block
+        .filter(|block| block.until_known)
+        .and_then(|block| block.until.duration_since(UNIX_EPOCH).ok());
+    json!({"connection": name, "provider": connection.provider, "state": state,
+           "reason": reason, "usage": usage.flatten(),
+           "resets_at": reset.map(|at| utc(at.as_secs())), "windows": windows})
+}
+
+fn window_json(bucket: &QuotaBucket, serves: Option<&str>, now: SystemTime) -> Value {
+    let reset = bucket
+        .reset_at
+        .and_then(|at| at.duration_since(UNIX_EPOCH).ok());
+    let age = now.duration_since(bucket.observed_at).unwrap_or_default();
+    let mut row = json!({
+        "id": bucket.id, "state": usage_state(bucket.freshness),
+        "remaining_percent": bucket.remaining_percent.filter(|_| bucket.units == Units::Percent),
+        "resets_at": reset.map(|at| utc(at.as_secs())), "age_seconds": age.as_secs(),
+    });
+    if let Some(serves) = serves {
+        row["serves"] = serves.into();
+    }
+    row
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn native_rejections_are_definitive() {
+        let answer = |status: u16| error(StatusCode::from_u16(status).unwrap(), "fixture");
+        for status in [400, 401, 403, 404, 429] {
+            assert!(native_rejection(&answer(status)), "{status}");
+        }
+        for status in [200, 500, 502, 503, 529] {
+            assert!(!native_rejection(&answer(status)), "{status}");
+        }
+        let mut no_credential = answer(502);
+        no_credential
+            .extensions_mut()
+            .insert(crate::routing::NoFallback);
+        assert!(native_rejection(&no_credential));
+    }
+    #[test]
+    fn a_spent_target_is_exhausted_at_the_same_time() {
+        let now = SystemTime::now();
+        let account = meridian_account("fixture");
+        let item = OptionTarget {
+            index: 0,
+            branch: "named",
+            spec: serde_json::from_value(json!({"connection": "gpt", "model": "gpt-6"})).unwrap(),
+            provider: ConnectionProvider::Meridian,
+            transport: Transport::Native {
+                provider: crate::settings::Provider::Meridian,
+                connection: Box::new(Connection::new(ConnectionProvider::Meridian)),
+            },
+            candidate: Candidate {
+                account: account.clone(),
+                reservation_account: account.account.clone(),
+                model: "gpt-6".into(),
+                billing: BillingEligibility::Included,
+                policy: Default::default(),
+                weight: 1,
+                reserve: None,
+            },
+            snapshot: unavailable(account.clone(), 0),
+            note: None,
+        };
+        let window = |observed_at, freshness| QuotaSnapshot {
+            buckets: vec![QuotaBucket {
+                observed_at,
+                freshness,
+                ..credits(now)
+            }],
+            freshness,
+            ..unavailable(account.clone(), 0)
+        };
+        let known = |snapshot| NativeUsage::Known {
+            profile: "fixture".into(),
+            snapshot,
+            spends: true,
+        };
+        let second = std::time::Duration::from_secs(1);
+        for usage in [
+            NativeUsage::ProfileRequired { spends: true },
+            NativeUsage::Unknown {
+                note: "fixture",
+                spends: true,
+            },
+            known(unavailable(account.clone(), 0)),
+            known(window(now - 120 * second, Freshness::Fresh)),
+            known(window(now - 121 * second, Freshness::Stale)),
+            // A read that ended after `now` was taken.
+            known(window(now + second, Freshness::Fresh)),
+        ] {
+            let mut usage = native_reading(&account, usage, now);
+            settle(&mut usage.0, now);
+            assert!(matches!(permits(&item, &usage, now), Err(Refusal::Spent)));
+            let counts = Default::default();
+            let mode = RouteMode::Default;
+            let state = route_policy::assess(&item.candidate, Some(&usage.0), &counts, mode, now);
+            assert_eq!(state.class, Classification::Exhausted, "{usage:?}");
+        }
+    }
+    #[test]
+    fn only_claude_code_and_pi_are_implicit() {
+        let identity = |pairs: &[(&'static str, &str)]| {
+            let headers = pairs
+                .iter()
+                .map(|(name, value)| (name.parse().unwrap(), value.parse().unwrap()));
+            identify(&HeaderMap::from_iter(headers), "tier").map(|found| {
+                found.map(|Identity { key, state }| (key.namespace, key.route.is_some(), state))
+            })
+        };
+        const CLAUDE: (&str, &str) = ("x-claude-code-session-id", "a");
+        const SESSION: (&str, &str) = ("x-rproxy-session", "b");
+        let found = |client: &str, by_route, state| Ok(Some((client.to_owned(), by_route, state)));
+        let implicit = SessionState::Implicit;
+        assert_eq!(identity(&[CLAUDE]), found("claude-code", true, implicit));
+        let pi = ("x-rproxy-client", "pi");
+        assert_eq!(
+            identity(&[CLAUDE, pi, SESSION]),
+            found("pi", true, implicit)
+        );
+        let omp = ("x-rproxy-client", "omp");
+        assert_eq!(identity(&[CLAUDE, omp, SESSION]), Ok(None));
+        let state = ("x-rproxy-session-state", "new");
+        assert_eq!(
+            identity(&[CLAUDE, omp, SESSION, state]),
+            found("omp", false, SessionState::New)
+        );
+        assert_eq!(identity(&[CLAUDE, state]), Err(()));
+        assert_eq!(identity(&[]), Ok(None));
+    }
 }

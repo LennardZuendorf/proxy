@@ -36,7 +36,7 @@ export default Plugin.define({
     const path = new URL("../omp/skills/rproxy/SKILL.md", import.meta.url);
     await ctx.skill.transform((editor) => editor.add({
       id: Skill.ID.make("rproxy"), name: Skill.Name.make("rproxy"),
-      description: "Inspect and configure rproxy aliases and providers.",
+      description: "Inspect and configure rproxy routes and connections.",
       path: Skill.Info.fields.path.make(fileURLToPath(path)), content: readFileSync(path, "utf8"),
     }));
     const promptAdmissions = new Map<string, "new" | "lookup-error">();

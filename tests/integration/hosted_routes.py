@@ -112,6 +112,18 @@ def run(binary):
                                 assert lower.get('x-opencode-session'), lower
                             if protocol == 'messages':
                                 assert lower.get('anthropic-version') == '2023-06-01', lower
+                    # Claude Code sends only its own session header, which is also the last choice.
+                    body = {'model': 'go-model', 'messages': [{'role': 'user', 'content': 'hello'}], 'max_tokens': 16}
+                    claude = {'Content-Type': 'application/json', 'x-claude-code-session-id': 'fixture-claude'}
+                    others = ('x-opencode-session', 'session-id', 'session_id', 'x-session-affinity', 'x-rproxy-session')
+                    for extra, session in [({}, 'fixture-claude')] + [({name: 'fixture-other'}, 'fixture-other') for name in others]:
+                        before = len(Fixture.calls)
+                        status, data = request('POST', '/v1/messages', body, {**claude, **extra})
+                        assert status == 200, (extra, status, data)
+                        posts = [call for call in Fixture.calls[before:] if call[0] == 'POST']
+                        assert [call[1] for call in posts] == ['/inference/go/anthropic/v1/messages'], posts
+                        lower = {k.lower(): v for k, v in posts[0][2].items()}
+                        assert lower.get('x-opencode-session') == session, (extra, lower)
                 finally:
                     proc.terminate()
                     proc.wait(timeout=5)

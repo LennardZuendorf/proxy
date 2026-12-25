@@ -5,17 +5,18 @@ use rig_reqwest::reqwest;
 use serde_json::{Value, json};
 use std::{
     error::Error,
+    hash::{BuildHasher, RandomState},
     io::{self, IsTerminal, Write},
     time::Duration,
 };
 
 use crate::{
-    HttpClient, address, connect, meridian, service,
-    settings::{self, Provider, Settings, Snapshot, Target, TargetEdit},
+    HttpClient, address, connect, meridian, migrate, service,
+    settings::{self, Provider, Settings, Snapshot, Target},
 };
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-fn prompt(label: &str) -> io::Result<String> {
+pub(crate) fn prompt(label: &str) -> io::Result<String> {
     print!("{label} ");
     io::stdout().flush()?;
     let mut input = String::new();
@@ -26,16 +27,16 @@ fn prompt(label: &str) -> io::Result<String> {
 }
 
 fn choose_alias(settings: &Settings) -> Result<String> {
-    for (i, name) in settings.aliases.keys().enumerate() {
+    for (i, name) in settings.routes.keys().enumerate() {
         println!("  {}. {}", i + 1, name);
     }
     let input = prompt("Alias (number or name):")?;
-    if settings.aliases.contains_key(&input) {
+    if settings.routes.contains_key(&input) {
         return Ok(input);
     }
     let index = input.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
     index
-        .and_then(|i| settings.aliases.keys().nth(i))
+        .and_then(|i| settings.routes.keys().nth(i))
         .cloned()
         .ok_or_else(|| "Unknown alias".into())
 }
@@ -108,41 +109,65 @@ async fn target(role: &str, old: Option<&Target>) -> Result<Target> {
 }
 
 async fn edit(mut snapshot: Snapshot, existing: bool) -> Result<()> {
+    snapshot.check_writable()?;
     let name = if existing {
         choose_alias(&snapshot.settings)?
     } else {
         prompt("New alias name:")?
     };
-    let old = snapshot.settings.aliases.get(&name);
-    if !existing && old.is_some() {
+    if !existing && snapshot.settings.routes.contains_key(&name) {
         return Err("Alias already exists. Choose Edit.".into());
     }
-    let primary = target("Primary", old.and_then(|a| a.primary.as_ref())).await?;
-    let current = old.and_then(|a| a.fallback.as_ref());
+    let [primary, fallback] = snapshot.settings.pair(&name)?;
+    let short = |old: &Option<_>| old.as_ref().and_then(|t| snapshot.settings.shorthand(t));
+    let current = short(&primary);
+    // A target with more than a provider and model can be kept or replaced.
+    let keep = match &primary {
+        Some(old) if current.is_none() => {
+            match prompt(&format!("Primary {old}: [s]et, or Enter to keep:"))?
+                .to_lowercase()
+                .as_str()
+            {
+                "" => true,
+                "s" | "set" => false,
+                _ => return Err("Unknown primary action".into()),
+            }
+        }
+        _ => false,
+    };
+    let primary = if keep {
+        None
+    } else {
+        Some(Some(target("Primary", current.as_ref()).await?.into()))
+    };
     let action = prompt("Fallback: [s]et, [n]one, or Enter to keep:")?;
     let fallback = match action.to_lowercase().as_str() {
-        "" => current.cloned(),
-        "n" | "none" => None,
-        "s" | "set" => Some(target("Fallback", current).await?),
+        "" => None,
+        "n" | "none" => Some(None),
+        "s" | "set" => Some(Some(
+            target("Fallback", short(&fallback).as_ref()).await?.into(),
+        )),
         _ => return Err("Unknown fallback action".into()),
     };
-    snapshot.settings.set_alias(
-        &name,
-        TargetEdit::Set(primary),
-        fallback.map_or(TargetEdit::Clear, TargetEdit::Set),
-    )?;
+    snapshot.settings.edit_pair(&name, [primary, fallback])?;
     snapshot.save()?;
     println!("Saved {name}. Connect updates its client entries.");
     Ok(())
 }
 
+/// A new ID for each call. The standard library seeds each hasher from the system.
+fn random_id() -> String {
+    let part = || RandomState::new().hash_one(std::time::SystemTime::now());
+    format!("{:016x}{:016x}", part(), part())
+}
+
 pub async fn test(settings: &Settings, name: &str) -> Result<()> {
-    let alias = settings.aliases.get(name).ok_or("Unknown alias")?;
-    if alias.primary.is_none() {
+    let (name, route) = settings.resolve(name).ok_or("Unknown alias")?;
+    if route.targets.is_empty() {
         return Err("Alias is unmapped. Run rproxy provider connect.".into());
     }
     let addr = address("PROXY_ADDR", "127.0.0.1:8788")?;
-    let (path, body) = if alias.messages() {
+    let (path, body) = if settings.speaks_messages(name) {
         (
             "messages",
             json!({"model":name,"max_tokens":40,"stream":true,"messages":[{"role":"user","content":"Reply with only OK."}]}),
@@ -159,6 +184,9 @@ pub async fn test(settings: &Settings, name: &str) -> Result<()> {
         .build()?;
     let mut reply = client
         .post(format!("http://{addr}/v1/{path}"))
+        // OpenCode Go refuses a request without one. No session gets bound by this
+        // header alone.
+        .header("x-opencode-session", random_id())
         .json(&body)
         .send()
         .await?;
@@ -229,9 +257,18 @@ pub async fn test(settings: &Settings, name: &str) -> Result<()> {
 }
 
 pub async fn run() -> Result<()> {
+    let args: Vec<_> = std::env::args().skip(2).collect();
+    if let [action, rest @ ..] = args.as_slice()
+        && action == "migrate"
+    {
+        return migrate::command(rest).await;
+    }
+    if args.first().is_some_and(|action| action == "validate") {
+        let args = std::iter::once("settings".into()).chain(args).collect();
+        return crate::config_cli::command(args).await;
+    }
     let path = settings::path()?;
     let initial = Snapshot::read(path.clone())?;
-    let args: Vec<_> = std::env::args().skip(2).collect();
     if !args.is_empty() {
         let mut snapshot = initial;
         return match args.as_slice() {
@@ -241,14 +278,15 @@ pub async fn run() -> Result<()> {
             }
             [action, name] if action == "test" => test(&snapshot.settings, name).await,
             [action, name, primary, rest @ ..] if action == "set" && rest.len() <= 1 => {
-                let primary = Target::parse(primary)?;
-                let fallback = rest.first().map(|s| Target::parse(s)).transpose()?;
-                snapshot.settings.set_alias(name, TargetEdit::Set(primary), fallback.map_or(TargetEdit::Clear, TargetEdit::Set))?;
+                snapshot.check_writable()?;
+                let primary = snapshot.settings.parse_target(primary)?;
+                let fallback = rest.first().map(|s| snapshot.settings.parse_target(s)).transpose()?;
+                snapshot.settings.edit_pair(name, [Some(Some(primary)), Some(fallback)])?;
                 snapshot.save()?;
                 println!("Saved {name}.");
                 Ok(())
             }
-            _ => Err("Usage: rproxy settings [list | test ALIAS | set ALIAS PROVIDER/MODEL [FALLBACK_PROVIDER/MODEL]]".into()),
+            _ => Err("Usage: rproxy settings [list | test ALIAS | set ALIAS PROVIDER/MODEL [FALLBACK_PROVIDER/MODEL] | validate [FILE] | migrate [--dry-run] [--yes]]".into()),
         };
     }
     loop {

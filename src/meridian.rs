@@ -1,4 +1,10 @@
-use std::{error::Error, io, net::SocketAddr, process::Stdio, time::Duration};
+use std::{
+    error::Error,
+    io,
+    net::SocketAddr,
+    process::Stdio,
+    time::{Duration, SystemTime},
+};
 
 use axum::{
     body::{Body, to_bytes},
@@ -10,7 +16,10 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-use crate::HttpClient;
+use crate::{
+    HttpClient,
+    meridian_usage::{self, ProfileUsage},
+};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -148,6 +157,41 @@ pub(crate) async fn probe(
                 "Requested Meridian model is absent from the model catalog.",
             )
         })
+}
+
+const USAGE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Read the usage of every profile, or say why it is unknown.
+pub(crate) async fn usage(
+    client: &HttpClient,
+    addr: SocketAddr,
+    key: Option<&HeaderValue>,
+) -> Result<Vec<ProfileUsage>, &'static str> {
+    const FAILED: &str = "Could not read usage from Meridian.";
+    let read = async {
+        let mut request = Request::get(format!("http://{addr}/v1/usage/quota/all"));
+        if let Some(key) = key {
+            request = request.header("x-api-key", key);
+        }
+        let request = request
+            .body(Body::empty())
+            .expect("validated socket address");
+        let response = client.request(request).await.map_err(|_| FAILED)?;
+        match response.status() {
+            StatusCode::OK => {}
+            StatusCode::NOT_FOUND => {
+                return Err("Update Meridian to 1.83.0 or newer to read usage.");
+            }
+            _ => return Err(FAILED),
+        }
+        let bytes = to_bytes(Body::new(response.into_body()), 1024 * 1024)
+            .await
+            .map_err(|_| FAILED)?;
+        let value = serde_json::from_slice(&bytes).map_err(|_| FAILED)?;
+        meridian_usage::parse(&value, SystemTime::now())
+            .map_err(|_| "Meridian sent usage that rproxy cannot read.")
+    };
+    timeout(USAGE_TIMEOUT, read).await.unwrap_or(Err(FAILED))
 }
 
 pub async fn prepare(

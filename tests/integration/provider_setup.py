@@ -25,7 +25,7 @@ with tempfile.TemporaryDirectory() as home:
     assert next(row for row in data['providers'] if row['id'] == 'meridian')['status'] == 'unreachable'
     p = subprocess.run([binary, 'provider', 'connect', 'chatgpt'], env=env, capture_output=True, text=True)
     assert p.returncode == 0, p.stderr
-    assert 'rproxy alias set genius --primary meridian/opus --dry-run' in p.stdout
+    assert 'rproxy alias set genius --primary meridian/fable --dry-run' in p.stdout
     assert not os.listdir(home), os.listdir(home)
 
 class Fixture(http.server.BaseHTTPRequestHandler):
@@ -67,7 +67,7 @@ try:
         assert '\x1b' not in result.stdout
         assert '\\u{1b}' in result.stdout
         Fixture.payload = b'{"object":"list","data":[{"id":"opus"},{"id":"sonnet"}]}'
-        def terminal(inputs):
+        def terminal(inputs, code=0):
             master, slave = pty.openpty()
             proc = subprocess.Popen([binary, 'provider', 'connect'], stdin=slave, stdout=slave, stderr=slave, env=env)
             os.close(slave)
@@ -90,7 +90,7 @@ try:
                     proc.wait(timeout=max(.1, deadline - time.monotonic()))
                 except subprocess.TimeoutExpired:
                     raise AssertionError('terminal timed out: ' + output.decode(errors='replace'))
-                assert proc.returncode == 0, output.decode(errors='replace')
+                assert proc.returncode == code, output.decode(errors='replace')
                 return output.decode(errors='replace')
             finally:
                 if proc.poll() is None:
@@ -103,14 +103,18 @@ try:
         output = terminal('meridian\na\ns\nf\ny\n')
         assert 'transport=anthropic-messages' in output
         saved = json.loads(path.read_text())
-        assert saved['aliases']['genius']['primary'] == {'provider': 'meridian', 'model': 'opus'}
-        terminal('meridian\ne\ngenius\nk\ns\nchatgpt/gpt-fixture\ns\nchatgpt\nn\ncustom\ns\nmanual-model\nk\ns\nf\ny\n')
+        assert saved['version'] == 1
+        assert saved['connections'] == {'meridian': {'provider': 'meridian'}}
+        assert saved['routes'] == {'genius': {'targets': []}, 'efficient': {'targets': []},
+                                   'smart': {'targets': [{'connection': 'meridian', 'model': 'opus'}]},
+                                   'responsive': {'targets': [{'connection': 'meridian', 'model': 'sonnet'}]}}
+        terminal('meridian\ne\nsmart\nk\ns\nchatgpt/gpt-fixture\ns\nchatgpt\nn\ncustom\ns\nmanual-model\nk\ns\nf\ny\n')
         saved = json.loads(path.read_text())
-        assert saved['aliases']['genius']['primary']['model'] == 'opus'
-        assert saved['aliases']['genius']['fallback'] == {'provider': 'chatgpt', 'model': 'gpt-fixture'}
-        assert saved['aliases']['custom']['primary'] == {'provider': 'chatgpt', 'model': 'manual-model'}
+        assert saved['routes']['smart']['targets'] == [{'connection': 'meridian', 'model': 'opus'},
+                                                       {'connection': 'chatgpt', 'model': 'gpt-fixture'}]
+        assert saved['routes']['custom']['targets'] == [{'connection': 'chatgpt', 'model': 'manual-model'}]
         original = path.read_bytes()
-        output = terminal('meridian\ne\ngenius\nk\nc\ns\nf\nn\n')
+        output = terminal('meridian\ne\nsmart\nk\nc\ns\nf\nn\n')
         assert 'Save these routes?' in output
         assert path.read_bytes() == original
         # Race the final confirmation: another writer wins after the snapshot.
@@ -118,7 +122,7 @@ try:
         proc = subprocess.Popen([binary, 'provider', 'connect', 'meridian'], stdin=slave, stdout=slave, stderr=slave, env=env)
         os.close(slave)
         try:
-            os.write(master, b'meridian\ne\ngenius\nk\nc\ns\nf\n')
+            os.write(master, b'meridian\ne\nsmart\nk\nc\ns\nf\n')
             output = b''
             deadline = time.monotonic() + 10
             while b'Save these routes?' not in output and time.monotonic() < deadline:
@@ -131,17 +135,44 @@ try:
                         break
                     output += chunk
             assert b'Save these routes?' in output, output
-            winning = b'{"aliases":{}}\n'
+            winning = b'{"version":1,"routes":{}}\n'
             path.write_bytes(winning)
             os.write(master, b'y\n')
             proc.wait(timeout=5)
             assert proc.returncode != 0
             assert path.read_bytes() == winning
+            # A 0.3.0 file is not offered for editing.
+            legacy = b'{"aliases":{}}\n'
+            path.write_bytes(legacy)
+            assert 'rproxy settings migrate' in terminal('meridian\na\ns\nf\ny\n', code=1)
+            assert path.read_bytes() == legacy
         finally:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=5)
             os.close(master)
+        # One family for each free tier. What the wizard does not touch stays as it is.
+        Fixture.payload = json.dumps({"object": "list", "data": [
+            {"id": f"claude-{family}-5"} for family in ("fable", "opus", "sonnet", "haiku")]}).encode()
+        kept = {'version': 1, 'mode': 'spread',
+                'connections': {'cloud': {'provider': 'ollama-cloud', 'included_only_confirmed': True},
+                                'meridian': {'provider': 'meridian', 'profile': 'work'}},
+                'routes': {'custom': {'mode': 'saving', 'policy': {'weekly': 9.0},
+                                      'targets': [{'connection': 'cloud', 'model': m} for m in 'abc'],
+                                      'saving': [{'connection': 'cloud', 'model': 'd', 'effort': 'high'}]},
+                           'smart': {'targets': [{'connection': 'cloud', 'model': 'mine', 'weight': 4}]}}}
+        path.write_text(json.dumps(kept))
+        output = terminal('meridian\na\ns\nf\ny\n')
+        saved = json.loads(path.read_text())
+        weekly = saved['routes']['custom']['policy']['weekly']
+        saved['routes']['custom']['policy'] = {'weekly': weekly}
+        assert saved == {**kept, 'connections': {**kept['connections'], 'meridian-2': {'provider': 'meridian'}},
+                         'routes': {**kept['routes'], **{
+                             tier: {'targets': [{'connection': 'meridian-2', 'model': f'claude-{family}-5'}]}
+                             for tier, family in [('genius', 'fable'), ('responsive', 'sonnet'), ('efficient', 'haiku')]}}}, saved
+        # It names the commands for a route that has more targets than it can edit.
+        output = terminal('meridian\ne\ncustom\nc\nk\nq\n')
+        assert 'rproxy route target' in output, output
 finally:
     server.shutdown()
     server.server_close()

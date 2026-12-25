@@ -20,6 +20,9 @@ class Provider(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if self.path == "/v1/usage/quota/all":
+            self.send_error(404)
+            return
         assert self.path == "/v1/models"
         self.server.gets += 1
         self.send_response(self.server.catalog_status)
@@ -119,7 +122,8 @@ def run(binary):
                 assert response.status == 400
                 assert json.loads(response.read())["error"] == {"type":"configuration_error", "message":"Alias genius is unmapped. Run rproxy provider connect."}
                 conn.close()
-                assert post()[0] == 404
+                assert post(model="ultra")[0] == 400
+                assert post(model="unknown")[0] == 404
                 assert not meridian.gets and not meridian.calls
                 route(a, b)
                 deadline = time.monotonic() + 10
@@ -143,11 +147,16 @@ def run(binary):
                 assert len(chatgpt.calls) == 1
                 path, body, hdr = chatgpt.calls[-1]
                 assert path == "/responses" and hdr["Authorization"] == "Bearer chatgpt-key" and hdr["x-api-key"] is None
-                before = len(meridian.calls)
-                assert post(previous_response_id="resp_private")[0] == 400
-                assert post(store=True)[0] == 400
-                assert post(input=[{"type":"item_reference","id":"msg_private"}])[0] == 400
-                assert len(meridian.calls) == before
+                # Stored history does not stop the primary. It only cannot move.
+                for bound in ({"previous_response_id": "resp_private"}, {"store": True},
+                              {"input": [{"type":"item_reference","id":"msg_private"}]},
+                              {"prompt": {"id": "pmpt_fixture"}}):
+                    before = len(meridian.calls)
+                    assert post(check_route=True, **bound)[0] == 429
+                    assert len(meridian.calls) == before + 1 and len(chatgpt.calls) == 1
+                    meridian.codes.clear()
+                    assert post(**bound) == (200, "meridian", "claude-opus-5")
+                    meridian.codes["claude-opus-5"] = 429
                 assert post(input=[{"type":"function_call_output","call_id":"orphan","output":"ok"}])[0] == 429
                 assert post("/v1/messages")[0] == 400
                 assert len(chatgpt.calls) == 1
@@ -199,6 +208,36 @@ def run(binary):
                 assert post(check_route=True) == (502, "meridian", "claude-opus-5")
                 assert len(meridian.calls) == before_calls + 1
                 assert meridian.gets == before_gets + 1
+
+                # Version 1 routes: any number of targets, and the same rules.
+                def routes(**named):
+                    settings.write_text(json.dumps({
+                        "version": 1,
+                        "connections": {"claude": {"provider": "meridian"}, "gpt": {"provider": "chatgpt"}},
+                        "routes": {name: {"targets": [dict(zip(("connection", "model"), t.split("/"))) for t in targets]}
+                                   for name, targets in named.items()}}))
+                messages = {"messages": [{"role":"user","content":"hello"}], "max_tokens": 10}
+                meridian.catalog_status = 200
+                meridian.codes = {"claude-opus-5": 429}
+                chatgpt.codes.clear()
+                routes(smart=["claude/auto", "claude/claude-opus-5", "gpt/gpt-fixture"],
+                       genius=["claude/claude-secondary"], seat=["claude/gpt-seat"])
+                # `auto` was the second target already, so the third is next.
+                before = len(meridian.calls)
+                assert post(expected_route="named") == (200, "chatgpt", "gpt-fixture")
+                assert len(meridian.calls) == before + 1
+                assert post("/v1/messages", **messages)[0] == 400
+                assert post(expected_route="named", model="ultra") == (200, "meridian", "claude-secondary")
+                assert post("/v1/messages", expected_route="named", model="ultra", **messages) == (200, "meridian", "claude-secondary")
+                # GPT models speak only Responses, also through Meridian.
+                assert post(expected_route="named", model="seat") == (200, "meridian", "gpt-seat")
+                assert post("/v1/messages", model="seat", **messages)[0] == 400
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                conn.request("GET", "/v1/models")
+                assert [m["id"] for m in json.loads(conn.getresponse().read())["data"]] == ["genius", "seat", "smart"]
+                conn.close()
+                routes(genius=["claude/claude-secondary"], ultra=["gpt/gpt-fixture"])
+                assert post(expected_route="named", model="ultra") == (200, "chatgpt", "gpt-fixture")
                 print("Live config reload, primary/fallback protocol, nonretryable and state-bound requests passed")
             finally:
                 proc.terminate()

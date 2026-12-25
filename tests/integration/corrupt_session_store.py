@@ -1,4 +1,4 @@
-"""A damaged smart-session store must not prevent legacy routes starting."""
+"""A damaged smart-session store must not prevent routes in default mode starting."""
 import http.client
 import json
 import os

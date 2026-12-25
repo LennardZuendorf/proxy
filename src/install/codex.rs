@@ -1,5 +1,5 @@
 use super::{Result, read};
-use crate::settings::{self, Provider, Settings};
+use crate::settings::{self, Settings};
 use std::{
     env, fs,
     io::ErrorKind,
@@ -54,17 +54,18 @@ fn generated_model(text: &str) -> Option<String> {
     (address.ip().is_loopback() && render(model, address) == text).then(|| model.to_owned())
 }
 
+/// A route that always answers from one GPT model. Codex replays encrypted
+/// reasoning, which cannot move to another target.
 fn choose_model<'a>(settings: &'a Settings, previous: Option<&str>) -> Option<&'a str> {
-    // Named routes can reject Codex's reasoning history. The qualified path is
-    // a legacy ChatGPT alias without a fallback.
     let mut selected = None;
-    for (id, alias) in &settings.aliases {
-        if alias
-            .primary
-            .as_ref()
-            .is_none_or(|target| target.provider != Provider::Chatgpt)
-            || alias.fallback.is_some()
-            || settings.routes.contains_key(id)
+    for (id, route) in &settings.routes {
+        let ([target], None) = (route.targets.as_slice(), &route.saving) else {
+            continue;
+        };
+        if !settings
+            .connections
+            .get(&target.connection)
+            .is_some_and(|connection| settings::responses_only(connection, &target.model))
         {
             continue;
         }
@@ -163,7 +164,7 @@ pub(super) fn run(dry_run: bool) -> Result<()> {
         .transpose()?;
     let settings = settings::load()?;
     let model = choose_model(&settings, previous.as_deref())
-        .ok_or("No qualified Codex route. Configure a ChatGPT alias with a single primary and no named route of the same ID.")?;
+        .ok_or("No qualified Codex route. Configure a route whose only target is a ChatGPT connection or a GPT model on Meridian.")?;
     let address = crate::address("PROXY_ADDR", "127.0.0.1:8788")?;
     if address.port() == 0 {
         return Err("PROXY_ADDR requires a nonzero port for the Codex profile.".into());
@@ -194,4 +195,37 @@ pub(super) fn run(dry_run: bool) -> Result<()> {
         println!("Run codex --profile rproxy.");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn picks_a_single_gpt_target() {
+        let choose = |routes: serde_json::Value, previous| {
+            let settings: Settings = serde_json::from_value(json!({
+                "version": 1,
+                "connections": {"gpt": {"provider": "chatgpt"}, "seat": {"provider": "meridian"},
+                                "cloud": {"provider": "ollama-cloud"}},
+                "routes": routes,
+            }))
+            .unwrap();
+            choose_model(&settings, previous).map(str::to_owned)
+        };
+        let gpt = json!({"connection": "gpt", "model": "gpt-6"});
+        let seat = json!({"connection": "seat", "model": "gpt-6"});
+        let claude = json!({"connection": "seat", "model": "opus"});
+        let cloud = json!({"connection": "cloud", "model": "gpt-oss"});
+        let routes = json!({"alpha": {"targets": [gpt]}, "genius": {"targets": [seat]}});
+        assert_eq!(choose(routes.clone(), None).as_deref(), Some("genius"));
+        assert_eq!(choose(routes, Some("alpha")).as_deref(), Some("alpha"));
+        let none = json!({
+            "claude": {"targets": [claude]}, "cloud": {"targets": [cloud]},
+            "genius": {"targets": []}, "pair": {"targets": [gpt, seat]},
+            "saver": {"targets": [gpt], "saving": [seat]},
+        });
+        assert_eq!(choose(none, Some("pair")), None);
+    }
 }

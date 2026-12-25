@@ -34,18 +34,22 @@ def environment(root):
             'XDG_CONFIG_HOME': str(root / 'config'), 'CODEX_HOME': str(root / 'Codex home with spaces')}
 
 
-def configure(env, aliases, named=()):
+def write(env, settings):
     path = Path(env['XDG_CONFIG_HOME']) / 'rproxy/settings.json'
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({
-        'aliases': aliases,
-        'connections': {'fixture': {'provider': 'chatgpt'}},
-        'routes': {name: {'preferred': [{'connection': 'fixture', 'model': UPSTREAM_MODEL}]} for name in named},
-    }))
+    path.write_text(json.dumps(settings))
 
 
-def alias(provider='chatgpt', **extra):
-    return {'primary': {'provider': provider, 'model': UPSTREAM_MODEL}, **extra}
+def configure(env, routes):
+    write(env, {
+        'version': 1,
+        'connections': {'gpt': {'provider': 'chatgpt'}, 'seat': {'provider': 'meridian'}},
+        'routes': routes,
+    })
+
+
+def route(*connections, model=UPSTREAM_MODEL):
+    return {'targets': [{'connection': connection, 'model': model} for connection in connections or ['gpt']]}
 
 
 def install(binary, env, *args, error=None):
@@ -63,7 +67,7 @@ def check_install(binary):
         env = environment(Path(tmp))
         home = Path(env['CODEX_HOME'])
         target = home / PROFILE
-        configure(env, {'zulu': alias(), 'alpha': alias()})
+        configure(env, {'zulu': route(), 'alpha': route()})
         preview = install(binary, env, '--dry-run')
         assert str(target) in preview and 'alpha' in preview and not home.exists()
         install(binary, {**env, 'PROXY_ADDR': '127.0.0.1:0'}, '--dry-run', error='PROXY_ADDR requires a nonzero port')
@@ -86,22 +90,26 @@ def check_install(binary):
         }
         assert user_config.read_text() == user_contents
         first_mtime = target.stat().st_mtime_ns
-        configure(env, {'genius': alias(), 'zulu': alias(), 'alpha': alias()})
+        configure(env, {'genius': route(), 'zulu': route(), 'alpha': route()})
         install(binary, env)
         assert target.read_bytes() == first_profile and target.stat().st_mtime_ns == first_mtime
-        configure(env, {'genius': alias(), 'zulu': alias(), 'alpha': alias()}, named=['alpha'])
+        # `alpha` no longer has a single GPT target. A Meridian GPT seat qualifies.
+        configure(env, {'genius': route('seat', model='gpt-fixture'), 'zulu': route(), 'alpha': route('gpt', 'seat')})
         install(binary, {**env, 'PROXY_ADDR': '[::1]:8877'})
         config = tomllib.loads(target.read_text())
         assert config['model'] == 'genius'
         assert config['model_providers'][PROVIDER]['base_url'] == 'http://[::1]:8877/v1'
         kept = target.read_bytes()
-        configure(env, {'genius': alias('meridian'), 'alpha': alias(),
-                        'fallback': alias(fallback={'provider': 'meridian', 'model': 'fixture-other'})},
-                  named=['alpha'])
+        configure(env, {'genius': route('seat'), 'smart': {'targets': []}, 'alpha': route('gpt', 'seat'),
+                        'saver': {**route(), 'saving': route('seat')['targets']}})
         install(binary, env, error='No qualified Codex route')
         assert target.read_bytes() == kept
 
-        configure(env, {'genius': alias()})
+        # A 0.3.0 file still offers its ChatGPT aliases.
+        write(env, {'aliases': {'genius': {'primary': {'provider': 'chatgpt', 'model': UPSTREAM_MODEL}}}})
+        install(binary, {**env, 'PROXY_ADDR': '[::1]:8877'})
+        assert target.read_bytes() == kept
+        configure(env, {'genius': route()})
         inherited = 'model_providers."rproxy-local".http_headers = { X-Fixture = "synthetic-collision" }\n'
         user_config.write_text(inherited)
         failure = install(binary, env, '--dry-run', error='already defines model_providers.rproxy-local')
@@ -211,7 +219,7 @@ def run_wire(binary, codex):
         marker = root / 'marker.txt'
         marker.write_text(MARKER)
         env = environment(root)
-        configure(env, {'genius': alias()})
+        configure(env, {'genius': route()})
         with socket.socket() as reserve:
             reserve.bind(('127.0.0.1', 0))
             port = reserve.getsockname()[1]
