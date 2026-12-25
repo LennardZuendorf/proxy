@@ -1,5 +1,5 @@
 use crate::{
-    Proxy, api_error, chatgpt, meridian, named_routes, rig_meridian,
+    Proxy, api_error, chatgpt, named_routes, rig_meridian,
     settings::{self, Provider, Target},
     strip_hop_headers,
 };
@@ -15,10 +15,6 @@ use serde_json::{Map, Value, json};
 /// Auth/configuration errors detected locally are never retried with another credential.
 #[derive(Clone)]
 pub(crate) struct NoFallback;
-
-/// The model a native provider was asked for, with `auto` resolved.
-#[derive(Clone)]
-pub(crate) struct SentModel(pub(crate) String);
 
 pub(crate) fn retryable(response: &Response) -> bool {
     response.extensions().get::<NoFallback>().is_none()
@@ -75,8 +71,7 @@ async fn meridian_responses(
     }
 }
 
-/// Send to a native provider. `None` when the model is one of `sent`, those this
-/// connection already got for the request. Only `auto` can hide such a repeat.
+/// Send the native model already resolved and authorized by the route.
 pub(crate) async fn attempt(
     proxy: &Proxy,
     target: &Target,
@@ -84,57 +79,24 @@ pub(crate) async fn attempt(
     uri: &Uri,
     headers: &HeaderMap,
     payload: Map<String, Value>,
-    sent: &[String],
-) -> Option<Response> {
-    if sent.contains(&target.model) {
-        return None;
-    }
-    let (provider, model, mut response) = match target.provider {
+) -> Response {
+    let model = target.model.as_str();
+    let (provider, mut response) = match target.provider {
         Provider::Meridian => {
-            if let Err(status) = proxy.ready_meridian().await {
-                return Some(api_error(
-                    status,
-                    "api_error",
-                    "Meridian is unavailable. Check its address and credentials.",
-                ));
-            }
-            let model = if target.model == "auto" {
-                match meridian::probe(&proxy.client, proxy.meridian, proxy.api_key.as_ref(), None)
-                    .await
-                {
-                    Ok(model) => model,
-                    Err(err) => {
-                        return Some(api_error(
-                            meridian::catalog_status(&err),
-                            "api_error",
-                            "Could not resolve a Meridian Opus model. Check the upstream catalog and credentials.",
-                        ));
-                    }
-                }
-            } else {
-                target.model.clone()
-            };
-            if sent.contains(&model) {
-                return None;
-            }
             let headers = upstream_headers(headers.clone(), proxy);
             let response = if uri.path() == "/v1/messages" {
-                rig_meridian::forward(proxy.meridian, &model, uri.clone(), headers, payload).await
+                rig_meridian::forward(proxy.meridian, model, uri.clone(), headers, payload).await
             } else {
-                meridian_responses(proxy, &model, uri, headers, payload).await
+                meridian_responses(proxy, model, uri, headers, payload).await
             };
             if response.status() == StatusCode::BAD_GATEWAY {
                 proxy
                     .meridian_verified
                     .store(false, std::sync::atomic::Ordering::Release);
             }
-            ("meridian", model, response)
+            ("meridian", response)
         }
-        Provider::Chatgpt => (
-            "chatgpt",
-            target.model.clone(),
-            chatgpt::responses(&target.model, headers, payload).await,
-        ),
+        Provider::Chatgpt => ("chatgpt", chatgpt::responses(model, headers, payload).await),
     };
     response.headers_mut().remove("x-rproxy-session-bound");
     response
@@ -143,11 +105,10 @@ pub(crate) async fn attempt(
     response
         .headers_mut()
         .insert("x-rproxy-provider", HeaderValue::from_static(provider));
-    if let Ok(value) = HeaderValue::from_str(&model) {
+    if let Ok(value) = HeaderValue::from_str(model) {
         response.headers_mut().insert("x-rproxy-model", value);
     }
-    response.extensions_mut().insert(SentModel(model));
-    Some(response)
+    response
 }
 
 pub(crate) async fn inference(

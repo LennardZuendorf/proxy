@@ -228,6 +228,11 @@ def run(binary):
                 assert post(expected_route="named", model="ultra") == (200, "meridian", "claude-secondary")
                 assert post("/v1/messages", expected_route="named", model="ultra", **messages) == (200, "meridian", "claude-secondary")
                 # GPT models speak only Responses, also through Meridian.
+                before = len(meridian.calls)
+                assert post(model="seat")[0] == 503 and len(meridian.calls) == before
+                paid = json.loads(settings.read_text())
+                paid["connections"]["claude"]["allow_paid"] = paid["routes"]["seat"]["allow_paid"] = True
+                settings.write_text(json.dumps(paid))
                 assert post(expected_route="named", model="seat") == (200, "meridian", "gpt-seat")
                 assert post("/v1/messages", model="seat", **messages)[0] == 400
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)

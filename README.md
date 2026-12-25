@@ -169,11 +169,11 @@ In `default`, a session whose history cannot move goes on at the target that las
 
 The server reads usage in the background: Meridian and Ollama Cloud every 60 seconds, OpenCode Go and OpenRouter every 30. A reading older than 120 seconds counts as unknown. `rproxy quota` shows what it last read.
 
-Use that rproxy knows to cost extra money needs `allow_paid` on both the connection and the route.
+If a request could cost extra, set `allow_paid` on **both** the connection and the route to permit it. The server checks again before each send, including fallback and session resume.
 
-- **Claude and ChatGPT** usage comes from Meridian 1.83.0 or newer. A ChatGPT seat whose plan is used up can go on with purchased credits, so rproxy refuses it without paid consent, unless its credits policy in Meridian is `never`. A used-up plan counts as used up until it resets or a newer reading shows usage left, even if later readings fail. After a restart of the server, rproxy does not know about it until the first reading.
-- **Unknown usage** does not stop Claude and ChatGPT targets in `default`, `intelligent` and `spread`. `saving` does not use them until their usage is known.
-- **Several accounts in Meridian.** Add one connection for each, for example `rproxy connection add work meridian --profile work`. Without `profile`, modes other than `default` skip the target (`profile_required`) if several accounts could serve it, and `default` runs with unknown usage. A running session that was not yet tied to an account can move when you set `profile` later.
+- **ChatGPT through Meridian** can use purchased credits. Without both permissions, rproxy must pin the request to a specific seat. It needs a fresh report showing included usage left in both the five-hour and weekly windows and any applicable model window, or a current `creditsPolicy` of `never`. A missing, stale or failed read cannot establish a balance. This also applies to 0.3.0 aliases and the first request after a restart. Wait for a refresh or run `rproxy route explain NAME` if you see `allowance_unverified`.
+- **Several accounts in Meridian.** Set a profile on each connection, for example `rproxy connection add work meridian --profile work`. With one reported seat rproxy can pin it automatically. With several, modes other than `default` require a profile. In `default`, an unpinned GPT request needs both paid permissions because a report can omit an exhausted seat.
+- **Claude through Meridian** can still run with unknown usage in `default`, `intelligent` and `spread`. Use Meridian 1.83.0 or newer for ChatGPT usage. A new identified session in `saving` needs healthy usage.
 - **The built-in ChatGPT login** reports no usage, so it is always unknown, and `saving` never chooses it.
 - **Ollama Cloud and OpenCode Go** also work without `allow_paid` if you confirm with `--included-only-confirmed` on the connection that the account cannot bill beyond its allowance. rproxy then uses them only while a fresh reading shows allowance left.
 - **OpenRouter** costs money on every call, so it always needs `allow_paid` on both. `monthly_budget_usd` stops requests once the key has spent that much in the calendar month (UTC), or while spending cannot be read. It goes by the last reading, so it can overshoot slightly. The limit you set on the key at OpenRouter is the hard cap.
@@ -215,18 +215,30 @@ The preview shows every route before and after, and what clients set to `genius`
 - **Fallback now tries every target** of a route, not only a second one.
 - **The migration stops with instructions** if you already have an alias or route called `smart`, a `pinned` route with several targets, or a named route with the model `auto` on a `chatgpt` connection. It also stops if a server runs and this shell lacks a provider key that the server needs.
 
-Afterwards, run Connect again for clients with a static configuration, run `rproxy install codex` again if you use it, and restart sessions that ran on `ultra` or `genius`.
+**Refresh the plugins you use.** The published 0.3.0 OMP and OpenCode plugins read `aliases --json`. That feed cannot describe routes with profiles, saving lists or more than two targets. Run the matching commands below with the upgraded binary. Restart the clients so they read the full catalog. Run Connect again for static configurations and restart sessions that used `ultra` or `genius`.
 
-To go back, stop the server and restore the backup. rproxy 0.3.0 cannot read version 1 settings. It may also be unable to open the new session store, so the commands move that away if it exists. Changes made since the migration are lost. Replace `TIME` with the number in the name of your backup, and uninstall a Homebrew version after stopping it.
+```sh
+rproxy install omp
+rproxy install opencode
+rproxy install codex
+```
+
+**If restart fails after the write**, version 1 settings are already saved. Fix the startup problem and run `rproxy start` to keep them. To revert instead, stop the server. Use the matching timestamp for both backups. The migration backs up the session store after the old server stops. The rollback copy keeps explicit bindings that 0.3.0 understands. If the upgraded server already recorded per-route sessions or unbound activity, migration also saves the full original as `session-routes.before.TIME.json`. Use the `v0` copy with the old binary. Save any changes made since the upgrade before restoring.
+
+To return to 0.3.0, replace `TIME` below with the number from your settings backup. Check that the backup files are present before continuing. If there was no session store before migration, keep the newer one aside. The refreshed plugins can still read the old alias feed.
 
 ```sh
 rproxy stop
 cd "${XDG_CONFIG_HOME:-$HOME/.config}/rproxy"
 cp -p settings.v0.TIME.json settings.json
-if [ -e session-routes.json ]; then mv session-routes.json session-routes.new.json; fi
-cargo install --git https://github.com/LennardZuendorf/proxy --tag v0.3.0 --locked --force rproxy
-rproxy start
+if [ -f session-routes.v0.TIME.json ]; then
+  cp -p session-routes.v0.TIME.json session-routes.json
+elif [ -e session-routes.json ]; then
+  mv -i session-routes.json session-routes.new.json
+fi
 ```
+
+Restore the published 0.3.0 binary at its previous path, then run `rproxy start`. The old binary rejects version 1 settings with an unknown `version` field error.
 
 ## Native local plugin installation
 

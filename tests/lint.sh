@@ -27,9 +27,7 @@ if command -v shellcheck >/dev/null 2>&1; then
   shfiles=()
   while IFS= read -r -d '' f; do
     [ -f "$f" ] && shfiles+=("$f")
-  done < <(git ls-files -z -- tests | while IFS= read -r -d '' f; do
-    case $f in *.sh) printf '%s\0' "$f" ;; esac
-  done)
+  done < <(git ls-files -z -- 'tests/*.sh')
   for f in "${shfiles[@]}"; do
     shellcheck --severity=warning "$f" || bad "shellcheck failed: $f"
   done
