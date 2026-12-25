@@ -199,18 +199,17 @@ impl StatusStore {
         model: &str,
         reason: &'static str,
     ) {
-        let row = Route {
-            alias: labels::tier(alias).into(),
-            provider: provider_name(provider).into(),
-            model: labels::model(model).into(),
-            reason: labels::reason(reason).into(),
-            at_ms: millis(SystemTime::now()).unwrap_or_default(),
-        };
         if let Ok(mut rows) = self.routes.lock() {
             if rows.len() == HISTORY {
                 rows.pop_back();
             }
-            rows.push_front(row);
+            rows.push_front(Route {
+                alias: labels::tier(alias).into(),
+                provider: provider_name(provider).into(),
+                model: labels::model(model).into(),
+                reason: labels::reason(reason).into(),
+                at_ms: millis(SystemTime::now()).unwrap_or_default(),
+            });
         }
     }
     pub fn publish_quota(&self, projection: Option<usage::QuotaProjection>) {
