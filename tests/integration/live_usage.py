@@ -62,6 +62,7 @@ class Upstream(BaseHTTPRequestHandler):
         state = self.server.state
         with state['lock']:
             state['gets'].append(self.path)
+            state['lock'].notify_all()
         if self.path == '/v1/models' and 'rows' in state:
             rows = state['rows']
             self.reply({'data': rows}) if isinstance(rows, list) else self.reply({}, rows)
@@ -258,7 +259,7 @@ class Router:
 
 @contextlib.contextmanager
 def router(binary, settings, answers, start=True):
-    state = {'lock': threading.Lock(), 'done': threading.Event(), 'gets': [], 'posts': [], 'status': {}, 'hold': {}, 'usage': answers}
+    state = {'lock': threading.Condition(), 'done': threading.Event(), 'gets': [], 'posts': [], 'status': {}, 'hold': {}, 'usage': answers}
     server = LoopbackServer(('127.0.0.1', 0), Upstream)
     server.state, server.daemon_threads = state, True
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -416,8 +417,11 @@ def slow_reads(binary):
     with router(binary, {'routes': routes}, dict.fromkeys((MERIDIAN, OLLAMA, GO, KEY), 'hang')) as daemon:
         daemon.ready('five', ['unknown_quota'] * 2 + ['allowance_unverified'] * 2 + ['unknown_quota'])
         assert daemon.sent('five', 'warm')[0] == CLAUDE
+        # Readiness can precede the background requests reaching the fixture.
+        with daemon.state['lock']:
+            gets = daemon.state['gets']
+            assert daemon.state['lock'].wait_for(lambda: MERIDIAN in gets and KEY in gets, timeout=5), gets
         for attempt in range(5):
-            assert MERIDIAN in daemon.state['gets'] and KEY in daemon.state['gets'], daemon.state['gets']
             started = time.monotonic()
             daemon.sent('five', f'quick-{attempt}')
             took = time.monotonic() - started

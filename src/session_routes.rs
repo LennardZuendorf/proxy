@@ -801,7 +801,7 @@ mod tests {
             "account"
         );
         for account in ["conn", "another"] {
-            assert!(resume(to(account, "model")).is_err(), "{account}");
+            assert!(resume(to(account, "model")).is_err());
         }
     }
     #[test]
