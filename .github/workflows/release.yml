@@ -116,18 +116,20 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           set -euo pipefail
+          unset MACOSX_DEPLOYMENT_TARGET
+          test "$(rustc --print host-tuple)" = "$TARGET"
           menu=crates/rproxy-menu-bar
           npm --prefix "$menu/ui" ci --no-audit --no-fund
           npm --prefix "$menu/ui" run build
-          cargo build --manifest-path "$menu/Cargo.toml" --release --locked --target "$TARGET" --features custom-protocol
+          cargo build --manifest-path "$menu/Cargo.toml" --release --locked --features custom-protocol
           (
             cd "$menu"
-            ui/node_modules/.bin/tauri bundle --target "$TARGET" --bundles app --features custom-protocol --ci
+            ui/node_modules/.bin/tauri bundle --bundles app --features custom-protocol --ci
           )
-          app="$menu/target/$TARGET/release/bundle/macos/rproxy Menu Bar.app"
+          app="$menu/target/release/bundle/macos/rproxy Menu Bar.app"
           bash scripts/package-menu-bar.sh package "$VERSION" "$TARGET" "$app" dist
           RPROXY_TEST_BIN="$PWD/extracted/rproxy" cargo test --manifest-path "$menu/Cargo.toml" \
-            --release --locked --target "$TARGET" --lib controller_candidate_cycle -- --ignored
+            --release --locked --features custom-protocol --lib controller_candidate_cycle -- --ignored
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}

@@ -10,13 +10,14 @@ Use macOS 15 or later, the repository’s Rust toolchain and Node.js. The UI loc
 
 ```sh
 npm --prefix ui ci
-ui/node_modules/.bin/tauri build --bundles app -- --locked
+npm --prefix ui run build
+cargo build --release --locked --features custom-protocol
+ui/node_modules/.bin/tauri bundle --bundles app --features custom-protocol --ci
 ```
 
-The app is under `target/release/bundle/macos/rproxy Menu Bar.app`. Run the following to build the WebView assets and run the crate tests.
+The app is under `target/release/bundle/macos/rproxy Menu Bar.app`. Run the crate tests after building the WebView assets.
 
 ```sh
-npm --prefix ui run build
 cargo test --locked
 ```
 
