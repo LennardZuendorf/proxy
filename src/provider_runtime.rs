@@ -51,9 +51,10 @@ impl HostedContext {
         monthly_budget: Option<f64>,
         now: SystemTime,
     ) -> (QuotaSnapshot, Option<&'static str>) {
-        let mut snapshot = cache
-            .snapshot(&self.account, self.generation, now)
-            .unwrap_or_else(|| unavailable(self.account.clone(), self.generation));
+        let Some(mut snapshot) = cache.snapshot(&self.account, self.generation, now) else {
+            // A retired generation cannot reuse its private OpenRouter key reading.
+            return (unavailable(self.account.clone(), self.generation), None);
+        };
         let mut reason = None;
         if self.transport.provider() == HostedProvider::Openrouter {
             snapshot.buckets.clear();
@@ -259,6 +260,7 @@ pub enum NativeUsage {
     /// Inference belongs to the same account if it is pinned to this profile.
     Known {
         profile: String,
+        no_credits: bool,
         snapshot: QuotaSnapshot,
         /// A request may cost purchased credits.
         spends: bool,
@@ -317,7 +319,7 @@ impl MeridianUsage {
     /// Drop the last read, except for what is used up.
     fn forget_reading(&mut self, now: SystemTime) {
         self.gone.append(&mut self.profiles);
-        self.gone.retain(|p| p.used_up(now));
+        self.gone.retain(|p| p.used_up(now, None));
         self.read_at = None;
         self.problem = None;
     }
@@ -347,20 +349,24 @@ impl MeridianUsage {
 
     /// Whether a request may cost credits, by all that is known to be used up. That does
     /// not need a current read.
-    fn spends(&self, connection: &Connection, chatgpt: bool, now: SystemTime) -> bool {
+    fn spends(&self, connection: &Connection, model: &str, now: SystemTime) -> bool {
+        let chatgpt = crate::settings::is_gpt(model);
         let mut seats = self.candidates(connection, chatgpt);
-        if seats.is_empty() {
-            seats = Self::matching(&self.gone, connection, chatgpt);
+        // A single usable profile will be pinned. With a pool, omitted seats
+        // can still serve the request, even after a successful partial read.
+        if seats.len() != 1 || seats[0].problem.is_some() || seats[0].chatgpt != chatgpt {
+            seats.extend(Self::matching(&self.gone, connection, chatgpt));
         }
         seats.retain(|p| p.chatgpt == chatgpt);
         // Meridian picks the seat. A used-up one comes last, unless it goes on at once.
-        let last = seats.iter().all(|p| p.used_up(now));
-        (seats.iter()).any(|p| p.spends(now) && (last || p.credits == CreditsPolicy::Immediately))
+        let last = seats.iter().all(|p| p.used_up(now, Some(model)));
+        (seats.iter())
+            .any(|p| p.spends(now, model) && (last || p.credits == CreditsPolicy::Immediately))
     }
 
     fn of(&self, connection: &Connection, model: &str, now: SystemTime) -> NativeUsage {
         let chatgpt = crate::settings::is_gpt(model);
-        let spends = self.spends(connection, chatgpt, now);
+        let spends = self.spends(connection, model, now);
         let unknown = |note| NativeUsage::Unknown { note, spends };
         if !self.current(now) {
             return unknown(self.problem.unwrap_or(NOT_READ));
@@ -378,6 +384,9 @@ impl MeridianUsage {
         };
         NativeUsage::Known {
             profile: profile.id.clone(),
+            no_credits: profile.credits == CreditsPolicy::Never
+                && profile.problem.is_none()
+                && now.duration_since(seen.observed_at).unwrap_or_default() <= USAGE_LIFETIME,
             snapshot: QuotaSnapshot {
                 account: meridian_account(&profile.id),
                 generation: 0,
@@ -505,7 +514,7 @@ impl ProviderRuntime {
             .filter(|p| p.problem != Some(ODD_ID))
             .find(|p| meridian_account(&p.id).account == account);
         // Meridian leaves Claude out while its default profile has no reading.
-        let unread = !crate::settings::is_gpt(model) && usage.profiles.iter().all(|p| p.chatgpt);
+        let unread = crate::settings::is_gpt(model) || usage.profiles.iter().all(|p| p.chatgpt);
         match known {
             Some(profile) => Ok(profile.id.clone()),
             None if usage.current(SystemTime::now()) && !unread => Err("profile_missing"),
@@ -717,6 +726,11 @@ async fn refresh_hosted(
                                 .await
                                 .expect("runtime owns quota semaphore");
                             let read = reader.read_usage().await;
+                            if read.is_err()
+                                && reader.transport.provider() == HostedProvider::Openrouter
+                            {
+                                *reader.key.write().unwrap() = None;
+                            }
                             let _ = done.send(read.is_ok());
                             read
                         },
@@ -745,10 +759,13 @@ async fn refresh_meridian(usage: Arc<RwLock<MeridianUsage>>, proxy: Proxy) {
                 usage.write().unwrap().update(profiles, SystemTime::now());
                 MERIDIAN_INTERVAL
             }
-            // The last good reading stays until it is stale.
+            // A failed refresh cannot keep authorizing a formerly healthy seat.
             Err(problem) => {
                 failures += 1;
-                let old = usage.write().unwrap().problem.replace(problem);
+                let mut usage = usage.write().unwrap();
+                let old = usage.problem;
+                usage.forget_reading(SystemTime::now());
+                usage.problem = Some(problem);
                 if old != Some(problem) {
                     eprintln!("{problem}");
                 }
@@ -953,7 +970,7 @@ mod tests {
         };
         let connection = Connection::new(ConnectionProvider::Meridian);
         let of = |usage: &MeridianUsage, at| usage.of(&connection, "claude-opus-5-6", at);
-        // A failed read leaves the last good one alone until that is stale.
+        // A cached read is usable up to the lifetime boundary.
         assert!(matches!(
             of(&usage, later(120)),
             NativeUsage::Known { profile, .. } if profile == "work"
@@ -982,7 +999,8 @@ mod tests {
         };
         let seat = |id: &str, used: f64, policy: &str, read: u64| {
             json!({"id": id, "type": "chatgpt", "fetchedAt": millis(at(read)) - 1, "creditsPolicy": policy,
-                "windows": [{"type": "five_hour", "utilization": used, "resetsAt": millis(at(3600))}]})
+                "windows": [{"type": "five_hour", "utilization": used, "resetsAt": millis(at(3600))},
+                            {"type": "seven_day", "utilization": 0.1, "resetsAt": null}]})
         };
         let update = |usage: &mut MeridianUsage, seats: Vec<Value>, read| {
             let body = json!({"profiles": seats});
@@ -1040,10 +1058,11 @@ mod tests {
             (0.1, "immediately", true),
             (1.0, "never", false),
         ] {
-            both(&mut usage, home, policy);
+            let mut independent = MeridianUsage::default();
+            both(&mut independent, home, policy);
             for seconds in [220, 341] {
                 assert_eq!(
-                    spends(&usage, &open, seconds),
+                    spends(&independent, &open, seconds),
                     expected,
                     "{home} {policy} {seconds}"
                 );
