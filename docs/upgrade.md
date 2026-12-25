@@ -5,7 +5,9 @@
 ## Homebrew
 
 Finish active requests and stop Proxy before upgrading. Keep the same
-provider environment when restarting.
+provider environment when restarting. If you are switching from v0.3.0
+to a build with version 1 settings, [preview the migration](#preview-and-migrate)
+and review the [tier mapping](#solid-base-preview) before launching agents.
 
 ```sh
 rproxy stop
@@ -21,7 +23,6 @@ uninstalling it, too. Homebrew leaves settings and credentials in place.
 
 ## Solid base preview
 
-The rest of this guide applies only to the [development preview](versions.md#build-from-source).
 Follow these steps when moving from Homebrew v0.3.0 or the earlier build
 at `cd90d19` to a build with version 1 settings.
 
@@ -56,8 +57,8 @@ want to keep the former Genius model after migration, select `smart`.
 
 ## Preview and migrate
 
-Select the preview binary on `PATH`. Both builds can print `0.3.0`.
-Check for `settings migrate` in help, then inspect the proposed changes.
+Select the new binary on `PATH`. Check for `settings migrate` in help,
+then inspect the proposed changes.
 
 ```sh
 command -v rproxy
