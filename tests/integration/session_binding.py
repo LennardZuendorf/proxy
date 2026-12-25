@@ -580,10 +580,13 @@ def header_precedence(binary):
     with gateway(binary) as g:
         g.route('smart', BOTH, 'intelligent')
         with g.running():
-            assert g.post('smart', {**claude('claude'), **omp('mine', 'new')}) == (200, '1', 'go-fixture')
-            assert g.post('smart', {**claude('claude'), **pi('pi')}) == (200, '1', 'go-fixture')
+            # OMP's Anthropic transport also sends the Claude header during compaction.
+            transport = {**claude('claude'), 'x-meridian-agent': 'pi'}
+            assert g.post('smart', transport) == (200, None, 'go-fixture')
+            assert g.post('smart', {**transport, **omp('mine', 'new')}) == (200, '1', 'go-fixture')
+            assert g.post('smart', {**transport, **pi('pi')}) == (200, '1', 'go-fixture')
             # Without a state this session stays unbound, as before.
-            assert g.post('smart', {**claude('claude'), **omp('fork')}) == (200, None, 'go-fixture')
+            assert g.post('smart', {**transport, **omp('fork')}) == (200, None, 'go-fixture')
             assert g.entries('claude') == g.entries('fork') == []
             assert [key for key, _ in g.entries('mine')] == [{'namespace': 'omp', 'session': 'mine'}]
             assert [key for key, _ in g.entries('pi')] == [{'namespace': 'pi', 'session': 'pi', 'route': 'smart'}]

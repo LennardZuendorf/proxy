@@ -690,6 +690,13 @@ fn identify(headers: &HeaderMap, route: &str) -> Result<Option<Identity>, ()> {
         session_identity(headers)
             .ok()
             .filter(|key| key.namespace == "pi")
+    } else if headers
+        .get("x-meridian-agent")
+        .is_some_and(|agent| agent == "pi")
+    {
+        // OMP also sends the Claude header for compaction. Only its explicit
+        // session headers can identify a primary request.
+        None
     } else {
         let mut ids = headers.get_all("x-claude-code-session-id").iter();
         match (ids.next().and_then(|id| id.to_str().ok()), ids.next()) {
