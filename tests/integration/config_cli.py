@@ -37,7 +37,7 @@ EXAMPLE = {
         'smart': {'targets': []},
     },
 }
-README = Path(__file__).resolve().parents[2] / 'README.md'
+VERSIONS_GUIDE = Path(__file__).resolve().parents[2] / 'docs/versions.md'
 OLD = {'aliases': {'genius': {'primary': {'provider': 'meridian', 'model': 'opus'}}}}
 NEW_SESSIONS = 'Changes apply to new sessions.'
 NEXT_REQUEST = 'Changes apply from the next request, except in sessions bound under another mode.'
@@ -178,10 +178,10 @@ def when_changes_apply(binary):
 
 
 def readme(binary):
-    """The README's settings file is valid, and the commands below it write the same settings."""
-    blocks = re.findall(r'^```(\w+)\n(.*?)^```$', README.read_text(), re.M | re.S)
+    """The versions guide's settings and shell examples create the same configuration."""
+    blocks = re.findall(r'^```(\w+)\n(.*?)^```$', VERSIONS_GUIDE.read_text(), re.M | re.S)
     found = [i for i, (kind, text) in enumerate(blocks) if kind == 'json' and '"version"' in text]
-    assert len(found) == 1, f'expected one settings example in {README}, found {len(found)}'
+    assert len(found) == 1, f'expected one settings example in {VERSIONS_GUIDE}, found {len(found)}'
     text = blocks[found[0]][1]
     with cli(binary) as c:
         path = c.path.parent.parent / 'example.json'
