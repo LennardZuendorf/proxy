@@ -143,7 +143,8 @@ def without_server(s):
     preview = s.migrate('--dry-run')
     for part in ('genius (from ultra)', f'before: meridian/{MID}', f'after:  meridian/{TOP}', 'smart (from genius)',
                  'Dropped: alias empty', 'A client set to genius', 'A client set to ultra',
-                 'Restart client sessions', 'Connect', 'rproxy install codex', 'Active streams end',
+                 'Restart client sessions', 'rproxy install omp', 'rproxy install opencode', 'session-routes.v0.',
+                 'Connect', 'rproxy install codex', 'Active streams end',
                  "this shell's environment", 'nothing was changed'):
         assert part in preview, (part, preview)
     s.untouched()
@@ -337,6 +338,9 @@ def read_only_directory(s):
 
 def failed_start(s):
     """This shell's environment does not suit the server."""
+    store = s.path.with_name('session-routes.json')
+    original = b'{"entries":[]}\n'
+    store.write_bytes(original)
     with s.foreground() as proc:
         error = s.migrate('--yes', ok=False, MERIDIAN_ADDR='fixture')
         assert proc.wait(5) == 0
@@ -346,8 +350,13 @@ def failed_start(s):
     assert 'stopped' in s.status()
     # The command it prints does go back.
     copy = error[error.index('cp -p '):error.index(' && rproxy start')]
-    assert shlex.split(copy) == ['cp', '-p', str(backup), str(s.path)], copy
+    sessions = backup.with_name(backup.name.replace('settings.', 'session-routes.'))
+    assert sessions.read_bytes() == original
+    assert shlex.split(copy) == ['cp', '-p', str(backup), str(s.path), '&&',
+                                 'cp', '-p', str(sessions), str(store)], copy
+    store.write_bytes(b'{}')
     subprocess.run(['sh', '-c', copy], check=True)
+    assert store.read_bytes() == original and s.path.read_bytes() == s.original
     assert s.cli('start').returncode == 0
     s.serves_old()
 

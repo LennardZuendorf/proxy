@@ -360,16 +360,24 @@ fn back_up(snapshot: &Snapshot, seconds: u64) -> io::Result<PathBuf> {
     let path = snapshot
         .path()
         .with_file_name(format!("settings.v0.{seconds}.json"));
+    write_backup(
+        &path,
+        snapshot.bytes().unwrap_or_default(),
+        snapshot.path().metadata()?.permissions(),
+    )?;
+    Ok(path)
+}
+
+fn write_backup(path: &Path, bytes: &[u8], permissions: fs::Permissions) -> io::Result<()> {
     let explain = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
-    let permissions = snapshot.path().metadata()?.permissions();
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(&path).map_err(explain)?;
+    let mut file = options.open(path).map_err(explain)?;
     let written = (|| {
         file.set_permissions(permissions)?;
-        file.write_all(snapshot.bytes().unwrap_or_default())?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         #[cfg(unix)]
         fs::File::open(path.parent().unwrap_or(Path::new(".")))?.sync_all()?;
@@ -377,10 +385,37 @@ fn back_up(snapshot: &Snapshot, seconds: u64) -> io::Result<PathBuf> {
     })();
     if let Err(error) = written {
         // It is this call's own file, and half a backup is worse than none.
-        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path);
         return Err(explain(error));
     }
-    Ok(path)
+    Ok(())
+}
+
+// The last active session may still change until the old server has stopped.
+fn back_up_sessions(path: &Path, seconds: u64) -> io::Result<Option<PathBuf>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => metadata,
+        Ok(_) => {
+            return Err(io::Error::other(
+                "Expected a regular session-routes.json file",
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let backup = path.with_file_name(format!("session-routes.v0.{seconds}.json"));
+    let bytes = fs::read(path)?;
+    let compatible = crate::session_routes::v0_backup(&bytes)?;
+    if compatible.is_some() {
+        let full = path.with_file_name(format!("session-routes.before.{seconds}.json"));
+        write_backup(&full, &bytes, metadata.permissions())?;
+    }
+    write_backup(
+        &backup,
+        compatible.as_deref().unwrap_or(&bytes),
+        metadata.permissions(),
+    )?;
+    Ok(Some(backup))
 }
 
 fn show(path: &Path, plan: &Plan) -> io::Result<()> {
@@ -392,10 +427,14 @@ fn show(path: &Path, plan: &Plan) -> io::Result<()> {
     writeln!(
         out,
         "
+The published 0.3.0 plugins read aliases --json and can miss routes with profiles, saving lists or more than two targets.
+Refresh installed plugins with rproxy install omp and rproxy install opencode, then restart those clients.
 Afterwards, run Connect in rproxy settings and rproxy install codex again to update your clients.
 A running server restarts. Active streams end, and it then runs in the background with this shell's environment.
 A server that uses this file with another PROXY_ADDR is not restarted. Stop it first.
-The old file is kept beside the new one as settings.v0.<time>.json."
+The old file is kept beside the new one as settings.v0.<time>.json.
+Existing sessions are backed up for rollback as session-routes.v0.<time>.json.
+If the store includes newer session records, its exact copy is session-routes.before.<time>.json."
     )?;
     out.flush()
 }
@@ -484,7 +523,7 @@ pub async fn command(args: &[String]) -> Result<(), Box<dyn Error>> {
     })?;
 
     snapshot.settings = plan.settings;
-    replace(&snapshot, running, &backup).await?;
+    replace(&snapshot, running, &backup, seconds).await?;
     // The work is done, whether or not someone still reads this.
     let _ = writeln!(
         io::stdout(),
@@ -497,7 +536,12 @@ pub async fn command(args: &[String]) -> Result<(), Box<dyn Error>> {
 
 /// Save with the server stopped, and start it again whatever happens. Between the
 /// two nothing may end this process: not a signal, and not output nobody reads.
-async fn replace(snapshot: &Snapshot, running: bool, backup: &Path) -> Result<(), String> {
+async fn replace(
+    snapshot: &Snapshot,
+    running: bool,
+    backup: &Path,
+    seconds: u64,
+) -> Result<(), String> {
     let stopped = if running {
         match service::hold_signals() {
             Ok(()) => service::command("stop").await,
@@ -506,10 +550,21 @@ async fn replace(snapshot: &Snapshot, running: bool, backup: &Path) -> Result<()
     } else {
         Ok(())
     };
+    let store = snapshot.path().with_file_name("session-routes.json");
     let saved = match stopped {
-        Ok(()) => snapshot
-            .save()
-            .map_err(|error| failed_save(snapshot, error)),
+        Ok(()) => back_up_sessions(&store, seconds)
+            .map_err(|error| {
+                format!(
+                    "The settings were not migrated. Session backup failed. {}",
+                    sentence(error)
+                )
+            })
+            .and_then(|sessions| {
+                snapshot
+                    .save()
+                    .map(|()| sessions)
+                    .map_err(|error| failed_save(snapshot, error))
+            }),
         Err(error) => Err(format!(
             "The settings were not migrated: {}",
             sentence(error)
@@ -521,13 +576,20 @@ async fn replace(snapshot: &Snapshot, running: bool, backup: &Path) -> Result<()
         Ok(())
     };
     match (saved, started) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Ok(()), Err(error)) => Err(format!(
-            "The settings were migrated, but the server did not start again: {error} The old file is at {}. To go back, run: cp -p {} {} && rproxy start",
-            backup.display(),
-            quoted(backup),
-            quoted(snapshot.path())
-        )),
+        (Ok(_), Ok(())) => Ok(()),
+        (Ok(sessions), Err(error)) => {
+            let restore = if let Some(session_backup) = sessions {
+                format!(" && cp -p {} {}", quoted(&session_backup), quoted(&store))
+            } else {
+                String::new()
+            };
+            Err(format!(
+                "The settings were migrated, but the server did not start again. {error} The old file is at {}. Fix the startup problem and run rproxy start to keep the migration. To go back while stopped, run cp -p {} {}{restore} && rproxy start",
+                backup.display(),
+                quoted(backup),
+                quoted(snapshot.path())
+            ))
+        }
         (Err(problem), started) => {
             let server = match started {
                 Ok(()) if running => {
