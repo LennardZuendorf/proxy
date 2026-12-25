@@ -3,24 +3,48 @@
 import gzip
 import hashlib
 import io
+import json
 import pathlib
 import re
 import subprocess
 import sys
 import tarfile
+import tomllib
 
 TARGETS = ('aarch64-apple-darwin', 'x86_64-apple-darwin', 'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu')
+MAC_TARGETS = TARGETS[:2]
 MEMBERS = ('rproxy', 'LICENSE', 'THIRD-PARTY-NOTICES.txt')
+ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
-def names(version):
+def archive_names(version):
     if not re.fullmatch(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)', version):
         raise ValueError('invalid stable version')
     return [f'rproxy-{version}-{target}.tar.gz' for target in TARGETS]
 
 
 def digest(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    with path.open('rb') as asset:
+        return hashlib.file_digest(asset, 'sha256').hexdigest()
+
+
+def check_versions():
+    menu = ROOT / 'crates/rproxy-menu-bar'
+    version = tomllib.loads((ROOT / 'Cargo.toml').read_text())['package']['version']
+    archive_names(version)
+    for crate, directory in [('rproxy', ROOT), ('rproxy-menu-bar', menu)]:
+        manifest = tomllib.loads((directory / 'Cargo.toml').read_text())['package']['version']
+        locked = next(p['version'] for p in tomllib.loads((directory / 'Cargo.lock').read_text())['package'] if p['name'] == crate)
+        if manifest != version or locked != version:
+            raise ValueError(f'{crate} manifest and lock versions must match {version}')
+    for file in ('tauri.conf.json', 'ui/package.json', 'ui/package-lock.json'):
+        data = json.loads((menu / file).read_text())
+        versions = [data['version']]
+        if file.endswith('package-lock.json'):
+            versions.append(data['packages']['']['version'])
+        if any(value != version for value in versions):
+            raise ValueError(f'{file} version must match {version}')
+    print(version)
 
 
 def check_archive(path):
@@ -32,9 +56,22 @@ def check_archive(path):
             raise ValueError(f'invalid archive files: {path}')
 
 
+def check_dmg(path):
+    # Native build jobs mount and inspect the app. Check the UDIF trailer during assembly.
+    with path.open('rb') as image:
+        if path.stat().st_size <= 512:
+            raise ValueError(f'invalid disk image: {path}')
+        image.seek(-512, io.SEEK_END)
+        if image.read(4) != b'koly':
+            raise ValueError(f'invalid disk image: {path}')
+
+
 def main(args):
+    if args == ['version']:
+        check_versions()
+        return
     command, version = args[:2]
-    archives = names(version)
+    archives = archive_names(version)
     if command == 'package':
         _, _, target, binary, license_file, notices, directory = args
         if target not in TARGETS:
@@ -56,12 +93,16 @@ def main(args):
                         archive.addfile(entry, io.BytesIO(data))
     elif command in ('checksums', 'verify'):
         directory = pathlib.Path(args[2])
-        expected = set(archives) | ({'SHA256SUMS'} if command == 'verify' else set())
+        images = [f'rproxy-ui-{version}-{target}.dmg' for target in MAC_TARGETS]
+        assets = archives + images
+        expected = set(assets) | ({'SHA256SUMS'} if command == 'verify' else set())
         if {p.name for p in directory.iterdir()} != expected:
             raise ValueError('release asset set mismatch')
         for name in archives:
             check_archive(directory / name)
-        sums = ''.join(f'{digest(directory / name)}  {name}\n' for name in archives)
+        for name in images:
+            check_dmg(directory / name)
+        sums = ''.join(f'{digest(directory / name)}  {name}\n' for name in assets)
         if command == 'checksums':
             (directory / 'SHA256SUMS').write_text(sums)
         elif (directory / 'SHA256SUMS').read_text() != sums:

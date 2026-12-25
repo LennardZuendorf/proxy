@@ -1,24 +1,16 @@
 # rproxy Menu Bar
 
-A macOS accessory for rproxy. Click the rproxy glyph in the menu bar to see service health, the latest routing decisions and available quota freshness. Use Start, Stop and Restart to control the service. Quit rproxy Menu Bar closes the accessory. A lifecycle command already started can finish after the app exits.
+A macOS accessory for rproxy. Click the rproxy glyph in the menu bar to see service health, the latest routing decisions and remaining allowance by target. Use Start, Stop and Restart to control the service. Quit rproxy Menu Bar closes the accessory. A lifecycle command already started can finish after the app exits.
 
-The accessory uses a native AppKit status item and a Tauri WebView that bundles React and shadcn/ui. It builds independently from the rproxy CLI.
+The accessory uses a native AppKit status item and a Tauri WebView that bundles React and shadcn/ui. Build the app from a full checkout. The adapter shares the CLI’s display labels and quota format without linking the server.
 
 ## Build locally
 
-Use macOS, the repository’s Rust toolchain, Node.js and Tauri CLI 2.12.6. Run from this directory.
+Use macOS 15 or later, the repository’s Rust toolchain and Node.js. The UI lockfile pins the Tauri CLI. Run from this directory.
 
 ```sh
 npm --prefix ui ci
-cargo tauri build --bundles app -- --locked
-```
-
-Install the pinned bundler into a temporary directory if needed.
-
-```sh
-rproxy_tool_dir="$(mktemp -d)"
-cargo install tauri-cli --version '=2.12.6' --locked --root "$rproxy_tool_dir"
-PATH="$rproxy_tool_dir/bin:$PATH" cargo tauri build --bundles app -- --locked
+ui/node_modules/.bin/tauri build --bundles app -- --locked
 ```
 
 The app is under `target/release/bundle/macos/rproxy Menu Bar.app`. Run the following to build the WebView assets and run the crate tests.
@@ -30,7 +22,7 @@ cargo test --locked
 
 ## Preview with fixtures
 
-Run the executable inside the bundle with one of `running`, `stale` or `offline`. Click the rproxy glyph to open the panel.
+Run the executable inside the bundle with one of `running`, `starting`, `recovering`, `failed`, `stale` or `offline`. Click the rproxy glyph to open the panel.
 
 ```sh
 RPROXY_MENU_BAR_PREVIEW=running \
@@ -41,20 +33,32 @@ Previews use a fixed clock for status age. The preview controller disables servi
 
 ## CLI integration
 
-The accessory resolves `rproxy` from absolute directories on its PATH, then searches `/opt/homebrew/bin` and `/usr/local/bin`. It uses the same executable and inherited environment for status and lifecycle calls. Finder and Terminal can provide different PATH, XDG_CONFIG_HOME, HOME and PROXY_ADDR values. Launch the bundle executable from the shell that selects the intended rproxy instance when you use a custom profile.
+The accessory resolves `rproxy` from absolute directories on its PATH, then `/opt/homebrew/bin` and `/usr/local/bin`. Status and lifecycle calls use the same executable and pass those directories to the CLI so it can also find dependencies such as Meridian. Finder and Terminal can provide different PATH, XDG_CONFIG_HOME, HOME and PROXY_ADDR values. Launch the bundle executable from the shell that selects the intended rproxy instance when you use a custom profile.
 
-The live adapter expects a versioned `rproxy status --json` response. Version 1 is provisional until the routing CLI provides that command. rproxy 0.2.0 reports text status and the accessory shows status unavailable with service actions disabled.
+Opening the panel runs `rproxy status --json`. It polls every five seconds while visible. A read never starts the service. One three-second budget covers process launch, reading at most 256 KiB, exit and decoding. Older CLIs without JSON status, invalid responses and timeouts show Unavailable and disable controls.
+
+### Version 1
+
+A minimal stopped response looks like this.
 
 ```json
-{
-  "schema_version": 1,
-  "observed_at_ms": 1800000000000,
-  "service": { "state": "running" },
-  "recent_routes": [
-    { "alias": "genius", "provider": "meridian", "model": "example", "reason": "primary" }
-  ],
-  "quota": { "freshness": "fresh", "observed_at_ms": 1799999990000 }
-}
+{"schema_version":1,"observed_at_ms":1800000000000,"service":{"state":"stopped"}}
 ```
 
-The adapter expects Unix milliseconds and displays recent routes newest first in the order supplied. Routes and quota are optional. A successful response carries the observation. Command errors or unsupported versions make it unavailable. A failed refresh can show the last known routing decisions with their age. The accessory needs a fresh service reading to enable lifecycle controls.
+All times use Unix milliseconds. [The running fixture](fixtures/running.json) includes a previous failure, a successful routing decision and two quota targets. Recovery and terminal failure previews simulate supervisor observations. The app only reports failures provided by the CLI.
+
+- Recent routes show the tier, provider, model and selection reason, newest first. A row records upstream acceptance. An empty history means no decisions yet. Missing history means unavailable.
+- The adapter only displays known providers, reasons, window labels, built-in tiers and recognized public model IDs. Custom names appear as “Custom route” and unfamiliar models as “Private model”. Some legitimate public IDs are masked. CLI diagnostics never reach the panel.
+- Weekly limits distinguish the account (`weekly`) from the model family (`weekly_family`). Meridian `auto` uses the Opus family without a status-time catalog request.
+- Allowance has its own sample time and expiry. A service poll cannot make old quota fresh. “Waiting for safe usage” applies to one target. Other targets can remain usable. Legacy v1 summaries and routes without timestamps are accepted.
+- Service observations up to ten seconds old allow Start when stopped and Stop or Restart when running. After automatic recovery stops, a fresh failed state allows Start only when the CLI reports `service.can_start` as boolean `true`. Older failed responses keep controls disabled. Check `rproxy status` in Terminal for recovery steps.
+- Stale, future, unknown, starting, recovering, unavailable and preview states disable actions. A failed read can retain labeled history.
+- A command exit confirms only the command result. The app reads status again even when hidden and uses that observation for controls.
+
+### Headless controller check
+
+After building the CLI and the UI assets, run from this directory on a disposable Unix runner with Python 3. Supply the absolute path of the candidate executable named `rproxy`. The test uses a temporary profile, a synthetic Meridian on loopback and the normal service socket directory. It exercises Start, Restart and Stop without launching the accessory.
+
+```sh
+RPROXY_TEST_BIN="/absolute/path/to/rproxy" cargo test --locked controller_candidate_cycle -- --ignored
+```

@@ -31,6 +31,9 @@ jobs:
           ref: ${{ inputs.candidate || github.ref }}
           fetch-depth: 0
           persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
       - id: candidate
         env:
           EVENT: ${{ github.event_name }}
@@ -39,10 +42,7 @@ jobs:
         run: |
           set -euo pipefail
           sha=$(git rev-parse 'HEAD^{commit}')
-          version=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "rproxy"))')
-          if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            echo 'Cargo version is not a stable numeric version' >&2; exit 1
-          fi
+          version=$(python3 scripts/package-release.py version)
           tag="v$version"
           if [[ "$EVENT" == push ]]; then
             [[ "$TAG" == "$tag" ]] || { echo 'Tag and Cargo version differ' >&2; exit 1; }
@@ -53,7 +53,7 @@ jobs:
   build:
     name: build (${{ matrix.target }})
     needs: plan
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -79,6 +79,12 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+      - uses: actions/setup-node@v4
+        if: runner.os == 'macOS'
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: crates/rproxy-menu-bar/ui/package-lock.json
       - name: Test release packaging
         run: |
           python3 -m unittest discover -s scripts -p 'test_*.py'
@@ -88,7 +94,7 @@ jobs:
           cargo test --release --locked --target "$TARGET"
           cargo build --release --locked --target "$TARGET"
           binary="target/$TARGET/release/rproxy"
-          for test in meridian_loopback meridian_lifecycle chatgpt_responses settings_routing background_control; do
+          for test in meridian_loopback meridian_lifecycle chatgpt_responses settings_routing background_control status_json status_routes status_usage; do
             python3 "tests/integration/$test.py" "$binary"
           done
       - name: Check Linux compatibility floor
@@ -106,10 +112,24 @@ jobs:
           mkdir extracted
           tar -xzf "dist/rproxy-$VERSION-$TARGET.tar.gz" -C extracted
           [[ "$(extracted/rproxy --version)" == "rproxy $VERSION" ]]
+      - name: Build and verify the menu bar disk image
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          menu=crates/rproxy-menu-bar
+          npm --prefix "$menu/ui" ci --no-audit --no-fund
+          (
+            cd "$menu"
+            ui/node_modules/.bin/tauri build --target "$TARGET" --bundles app -- --locked
+          )
+          app="$menu/target/$TARGET/release/bundle/macos/rproxy Menu Bar.app"
+          bash scripts/package-menu-bar.sh package "$VERSION" "$TARGET" "$app" dist
+          RPROXY_TEST_BIN="$PWD/extracted/rproxy" cargo test --manifest-path "$menu/Cargo.toml" \
+            --release --locked --target "$TARGET" --lib controller_candidate_cycle -- --ignored
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
-          path: dist/*.tar.gz
+          path: dist/*
           if-no-files-found: error
 
   assemble:
@@ -138,9 +158,72 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  brew-candidate:
+    name: Homebrew candidate (${{ matrix.target }})
+    needs: [plan, assemble]
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      TARGET: ${{ matrix.target }}
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-release
+          path: dist
+      - name: Install the cask and its formula dependency from the candidate
+        run: |
+          set -euo pipefail
+          export HOMEBREW_CACHE="$RUNNER_TEMP/brew-cache"
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/rproxy-config"
+          mkdir -p "$XDG_CONFIG_HOME/rproxy" "$RUNNER_TEMP/apps"
+          marker="$XDG_CONFIG_HOME/rproxy/settings.json"
+          printf '{}\n' > "$marker"
+          tap_dir="$(brew --repository)/Library/Taps/lennardzuendorf/homebrew-tap"
+          test ! -e "$tap_dir"
+          mkdir -p "$(dirname "$tap_dir")"
+          rendered="$RUNNER_TEMP/rendered"
+          packaging/homebrew/render dist "$rendered"
+          brew style "$rendered/Formula/rproxy.rb" "$rendered/Casks/rproxy-ui.rb"
+          python3 scripts/update-homebrew.py render "$VERSION" dist/SHA256SUMS "$tap_dir" --local
+          if grep -qx trust <<< "$(brew commands --quiet)"; then
+            brew trust --tap LennardZuendorf/tap
+          fi
+          formula=LennardZuendorf/tap/rproxy
+          cask=LennardZuendorf/tap/rproxy-ui
+          brew install --cask --appdir="$RUNNER_TEMP/apps" "$cask"
+          brew test "$formula"
+          binary="$(brew --prefix "$formula")/bin/rproxy"
+          test "$("$binary" --version)" = "rproxy $VERSION"
+          "$binary" status --json | jq -e '.schema_version == 1 and .service.state == "stopped"'
+          bash scripts/package-menu-bar.sh verify "$VERSION" "$TARGET" "$RUNNER_TEMP/apps/rproxy Menu Bar.app"
+          brew uninstall --cask --appdir="$RUNNER_TEMP/apps" "$cask"
+          test ! -d "$RUNNER_TEMP/apps/rproxy Menu Bar.app"
+          if [[ -d "$(brew --cellar)/rproxy" ]]; then
+            brew uninstall --formula "$formula"
+          fi
+          test ! -e "$binary"
+          test "$(cat "$marker")" = '{}'
+
   publish:
     if: github.event_name == 'push' && github.repository == 'LennardZuendorf/proxy'
-    needs: [plan, assemble]
+    needs: [plan, assemble, brew-candidate]
     timeout-minutes: 15
     runs-on: ubuntu-24.04
     permissions:

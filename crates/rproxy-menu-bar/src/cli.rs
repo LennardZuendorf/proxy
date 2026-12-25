@@ -1,5 +1,5 @@
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -8,12 +8,12 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout_at};
 
-use crate::status::{Snapshot, StatusError, parse_status};
+use crate::status::{MAX_STATUS_BYTES, Snapshot, StatusError, parse_status};
 
-const MAX_STATUS_BYTES: u64 = 256 * 1024;
-const STATUS_TIMEOUT: Duration = Duration::from_secs(3);
+// Leave time for child teardown and publishing the view within three seconds.
+const STATUS_TIMEOUT: Duration = Duration::from_millis(2_800);
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -53,6 +53,7 @@ pub enum ProcessError {
 #[derive(Clone)]
 pub struct Cli {
     executable: PathBuf,
+    search_path: OsString,
 }
 
 impl Cli {
@@ -64,17 +65,27 @@ impl Cli {
     }
 
     pub fn resolve_with_fallbacks(path: Option<&OsStr>, fallbacks: &[&Path]) -> Option<Self> {
-        path.into_iter()
+        let directories: Vec<_> = path
+            .into_iter()
             .flat_map(env::split_paths)
             .chain(fallbacks.iter().map(|directory| directory.to_path_buf()))
             .filter(|directory| directory.is_absolute())
+            .collect();
+        let executable = directories
+            .iter()
             .map(|directory| directory.join("rproxy"))
             .find(|candidate| {
                 fs::metadata(candidate).is_ok_and(|metadata| {
                     metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
                 })
-            })
-            .map(|executable| Self { executable })
+            })?;
+        // Finder can omit Homebrew directories from PATH. The CLI starts
+        // providers such as Meridian by name, so they need the same search path.
+        let search_path = env::join_paths(directories).ok()?;
+        Some(Self {
+            executable,
+            search_path,
+        })
     }
 
     pub fn executable(&self) -> &Path {
@@ -82,8 +93,18 @@ impl Cli {
     }
 
     pub async fn read_status(&self) -> Result<Snapshot, ReadError> {
+        let deadline = Instant::now() + STATUS_TIMEOUT;
+        let result = timeout_at(deadline, self.read_snapshot()).await;
+        if Instant::now() >= deadline {
+            return Err(ReadError::TimedOut);
+        }
+        result.map_err(|_| ReadError::TimedOut)?
+    }
+
+    async fn read_snapshot(&self) -> Result<Snapshot, ReadError> {
         let mut child = tokio::process::Command::new(&self.executable)
             .args(["status", "--json"])
+            .env("PATH", &self.search_path)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -92,29 +113,25 @@ impl Cli {
             .map_err(|_| ReadError::Launch)?;
         let stdout = child.stdout.take().ok_or(ReadError::Read)?;
         let mut output = Vec::new();
-        timeout(STATUS_TIMEOUT, async {
-            stdout
-                .take(MAX_STATUS_BYTES + 1)
-                .read_to_end(&mut output)
-                .await
-                .map_err(|_| ReadError::Read)?;
-            if output.len() as u64 > MAX_STATUS_BYTES {
-                return Err(ReadError::OutputTooLarge);
-            }
-            let exit = child.wait().await.map_err(|_| ReadError::Read)?;
-            if !exit.success() {
-                return Err(ReadError::Exit(exit.code()));
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|_| ReadError::TimedOut)??;
+        stdout
+            .take(MAX_STATUS_BYTES as u64 + 1)
+            .read_to_end(&mut output)
+            .await
+            .map_err(|_| ReadError::Read)?;
+        if output.len() > MAX_STATUS_BYTES {
+            return Err(ReadError::OutputTooLarge);
+        }
+        let exit = child.wait().await.map_err(|_| ReadError::Read)?;
+        if !exit.success() {
+            return Err(ReadError::Exit(exit.code()));
+        }
         parse_status(&output).map_err(ReadError::Status)
     }
 
     pub fn run_action(&self, action: Action) -> Result<(), ProcessError> {
         let mut child = Command::new(&self.executable)
             .arg(action.argument())
+            .env("PATH", &self.search_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

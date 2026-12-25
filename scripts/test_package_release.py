@@ -1,4 +1,3 @@
-import os
 import pathlib
 import subprocess
 import tempfile
@@ -22,8 +21,17 @@ class Packaging(unittest.TestCase):
             dist = path / 'dist'
             for target in TARGETS:
                 subprocess.run(['python3', str(SCRIPT), 'package', '1.2.3', target, str(binary), str(license_file), str(notices), str(dist)], check=True)
+            for target in TARGETS[:2]:
+                (dist / f'rproxy-ui-1.2.3-{target}.dmg').write_bytes(b'image' + b'koly' + bytes(508))
             subprocess.run(['python3', str(SCRIPT), 'checksums', '1.2.3', str(dist)], check=True)
             subprocess.run(['python3', str(SCRIPT), 'verify', '1.2.3', str(dist)], check=True)
+            dmg = dist / 'rproxy-ui-1.2.3-aarch64-apple-darwin.dmg'
+            original = dmg.read_bytes()
+            dmg.write_bytes(b'changed' + original[-512:])
+            self.assertNotEqual(subprocess.run(['python3', str(SCRIPT), 'verify', '1.2.3', str(dist)]).returncode, 0)
+            dmg.unlink()
+            self.assertNotEqual(subprocess.run(['python3', str(SCRIPT), 'verify', '1.2.3', str(dist)]).returncode, 0)
+            dmg.write_bytes(original)
             archive = dist / 'rproxy-1.2.3-aarch64-apple-darwin.tar.gz'
             archive.write_bytes(b'corrupt')
             self.assertNotEqual(subprocess.run(['python3', str(SCRIPT), 'verify', '1.2.3', str(dist)]).returncode, 0)

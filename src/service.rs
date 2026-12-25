@@ -1,6 +1,44 @@
 //! Local control channel. The listening process owns the instance lock through
 //! Meridian shutdown. CLI commands stop it through its socket, never by PID.
 #[cfg(unix)]
+mod status;
+
+#[cfg(unix)]
+pub async fn show_status(json: bool) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
+    let snapshot = match status::observe().await {
+        Ok(snapshot) => snapshot,
+        Err(e) if !json && e.kind() == std::io::ErrorKind::WouldBlock => {
+            crate::say("rproxy is starting or stopping");
+            return Ok(());
+        }
+        Err(_) => {
+            return Err(
+                "Service status unavailable. Check the local service and profile permissions."
+                    .into(),
+            );
+        }
+    };
+    if json {
+        let bytes = snapshot
+            .encode()
+            .map_err(|_| "Could not encode service status.")?;
+        std::io::stdout()
+            .lock()
+            .write_all(&bytes)
+            .map_err(|_| "Could not write service status.")?;
+    } else {
+        crate::say(snapshot.human());
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub async fn show_status(_: bool) -> Result<(), Box<dyn std::error::Error>> {
+    Err("Service status requires macOS or Linux.".into())
+}
+
+#[cfg(unix)]
 mod unix {
     use crate::say;
     use std::{
@@ -31,30 +69,45 @@ mod unix {
     /// a moment to see whether it is free. A server holds it for longer than this.
     const LOOK_WAIT: Duration = Duration::from_millis(500);
 
-    struct Paths {
-        socket: PathBuf,
-        owner: PathBuf,
+    pub(super) struct Paths {
+        pub(super) socket: PathBuf,
+        pub(super) owner: PathBuf,
         operations: PathBuf,
     }
 
     impl Paths {
         fn new() -> io::Result<Self> {
+            Self::discover(true)
+        }
+        pub(super) fn passive() -> io::Result<Self> {
+            Self::discover(false)
+        }
+        fn discover(create: bool) -> io::Result<Self> {
             // Keep the socket path below the macOS sockaddr_un limit, even
             // with a long HOME or XDG_CONFIG_HOME. Scope it to the same user's
             // config and listen address so isolated profiles can coexist.
             let user = unsafe { libc::geteuid() };
             let dir = PathBuf::from(format!("/tmp/rproxy-{user}"));
-            match fs::DirBuilder::new().mode(0o700).create(&dir) {
-                Ok(()) => (),
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => (),
-                Err(e) => return Err(e),
+            if create {
+                match fs::DirBuilder::new().mode(0o700).create(&dir) {
+                    Ok(()) => (),
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => (),
+                    Err(e) => return Err(e),
+                }
             }
-            let metadata = fs::symlink_metadata(&dir)?;
-            if !metadata.is_dir() || metadata.uid() != user || metadata.mode() & 0o077 != 0 {
-                return Err(io::Error::other(format!(
-                    "Expected private directory {}",
-                    dir.display()
-                )));
+            match fs::symlink_metadata(&dir) {
+                Err(e) if !create && e.kind() == ErrorKind::NotFound => (),
+                Err(e) => return Err(e),
+                Ok(metadata)
+                    if metadata.is_dir()
+                        && metadata.uid() == user
+                        && metadata.mode() & 0o077 == 0 => {}
+                Ok(_) => {
+                    return Err(io::Error::other(format!(
+                        "Expected private directory {}",
+                        dir.display()
+                    )));
+                }
             }
             let mut identity = crate::settings::path()?.as_os_str().as_bytes().to_vec();
             identity.push(0);
@@ -134,7 +187,7 @@ mod unix {
             self.ready.store(true, Ordering::Release);
         }
 
-        pub async fn serve(&self) -> io::Result<()> {
+        pub async fn serve(&self, status: &crate::status::StatusStore) -> io::Result<()> {
             loop {
                 let (mut client, _) = self.listener.accept().await?;
                 let Ok(Ok(op)) =
@@ -143,6 +196,20 @@ mod unix {
                     continue;
                 };
                 match op {
+                    b'J' => {
+                        let snapshot = if self.ready.load(Ordering::Acquire) {
+                            status.snapshot()
+                        } else {
+                            crate::status::Snapshot::new(crate::status::State::Starting)
+                        };
+                        if let Ok(bytes) = snapshot.encode() {
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(100),
+                                client.write_all(&bytes),
+                            )
+                            .await;
+                        }
+                    }
                     b'?' => {
                         let state = if self.ready.load(Ordering::Acquire) {
                             b'R'
@@ -260,17 +327,6 @@ mod unix {
 
     fn dispatch(action: &str) -> io::Result<()> {
         let paths = Paths::new()?;
-        if action == "status" {
-            let state = match query(&paths, b'?')? {
-                Some(b'R') => "running",
-                Some(b'B') => "starting",
-                None if try_lock(&lock_file(&paths.owner)?)? => "stopped",
-                None => "starting or stopping",
-                _ => return Err(io::Error::other("Invalid rproxy control reply")),
-            };
-            say(format!("rproxy is {state}"));
-            return Ok(());
-        }
         let operations = lock_file(&paths.operations)?;
         let deadline = Instant::now() + START_WAIT + STOP_WAIT;
         while !try_lock(&operations)? {
@@ -316,6 +372,9 @@ mod unix {
     }
 
     pub async fn command(action: &str) -> Result<(), Box<dyn std::error::Error>> {
+        if action == "status" {
+            return super::show_status(false).await;
+        }
         let action = action.to_owned();
         Ok(tokio::task::spawn_blocking(move || dispatch(&action)).await??)
     }
@@ -333,7 +392,7 @@ impl Control {
         Ok(Self)
     }
     pub fn ready(&self) {}
-    pub async fn serve(&self) -> std::io::Result<()> {
+    pub async fn serve(&self, _: &crate::status::StatusStore) -> std::io::Result<()> {
         std::future::pending().await
     }
 }

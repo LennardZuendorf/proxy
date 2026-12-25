@@ -1,10 +1,24 @@
 {
   "schema_version": 1,
   "observed_at_ms": 1799999998000,
-  "service": { "state": "running" },
+  "service": { "state": "running", "last_failure": { "code": "unexpected_exit", "at_ms": 1799999900000 } },
   "recent_routes": [
-    { "alias": "genius", "provider": "meridian", "model": "example-large", "reason": "Primary route" },
-    { "alias": "quick", "provider": "cedar", "model": "example-fast", "reason": "Quota fallback" }
+    { "alias": "smart", "provider": "meridian", "model": "claude-opus-5-6", "reason": "Retried after a rate limit", "at_ms": 1799999996000 }
   ],
-  "quota": { "freshness": "fresh", "observed_at_ms": 1799999993000 }
+  "quota": {
+    "freshness": "unavailable", "observed_at_ms": null, "expires_at_ms": 1800000113001, "truncated": false,
+    "targets": [
+      {
+        "alias": "smart", "provider": "meridian", "list": "main", "position": 1,
+        "freshness": "fresh", "observed_at_ms": 1799999993000, "waiting_for_usage": false, "blocked": false,
+        "windows": [
+          { "kind": "five_hour", "freshness": "fresh", "observed_at_ms": 1799999993000, "remaining_percent": 72, "resets_at_ms": 1800007200000 }
+        ]
+      },
+      {
+        "alias": "smart", "provider": "ollama-cloud", "list": "saving", "position": 1,
+        "freshness": "unavailable", "observed_at_ms": null, "waiting_for_usage": true, "windows": []
+      }
+    ]
+  }
 }
