@@ -15,8 +15,8 @@ the tag and both packages. The app uses ad-hoc signing and requires macOS 15 or 
 
 1. Update both Cargo manifests and locks, the Tauri config and the UI npm manifest and lock. Check the
    shared version with `python3 scripts/package-release.py version`.
-2. Run the **Release** workflow on the PR branch with its commit SHA as the candidate. A manual run builds
-   and tests all six assets without publishing. Merge when the candidate and the PR's `ci` check pass.
+2. Run the **Release** workflow from the PR branch. A manual run builds and tests all six assets from
+   the dispatch commit without publishing. Merge when the candidate and the PR's `ci` check pass.
 3. Tag the merged `main` commit `vX.Y.Z` and push the tag. The release plan checks the tag and both
    package versions before building.
 
