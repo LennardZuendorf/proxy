@@ -22,27 +22,36 @@ class RenderTest(unittest.TestCase):
         return subprocess.run(['sh', str(ENTRY), 'rel', 'out'], cwd=self.path, text=True, capture_output=True)
 
     def sums(self, version):
-        return ''.join(f'{str(n) * 64}  rproxy-{version}-{t}.tar.gz\n' for n, t in enumerate(TARGETS))
+        archives = [f'rproxy-{version}-{target}.tar.gz' for target in TARGETS]
+        images = [f'rproxy-ui-{version}-{target}.dmg' for target in TARGETS[:2]]
+        return ''.join(f'{str(n) * 64}  {asset}\n' for n, asset in enumerate(archives + images))
 
-    def test_render_writes_only_the_formula_for_all_four_archives(self):
+    def test_render_writes_the_formula_and_cask_with_release_digests(self):
         result = self.render(self.sums('2.0.1'))
         self.assertEqual(result.returncode, 0, result.stderr)
         out = self.path / 'out'
-        self.assertEqual([str(p.relative_to(out)) for p in out.rglob('*') if p.is_file()], ['Formula/rproxy.rb'])
+        self.assertEqual(sorted(str(p.relative_to(out)) for p in out.rglob('*') if p.is_file()), ['Casks/rproxy-ui.rb', 'Formula/rproxy.rb'])
         formula = (out / 'Formula/rproxy.rb').read_text()
         for n, target in enumerate(TARGETS):
             url = f'https://github.com/LennardZuendorf/proxy/releases/download/v2.0.1/rproxy-2.0.1-{target}.tar.gz'
             self.assertIn(f'url "{url}"\n      sha256 "{str(n) * 64}"', formula)
         self.assertIn('pkgshare.install "LICENSE", "THIRD-PARTY-NOTICES.txt"', formula)
+        cask = (out / 'Casks/rproxy-ui.rb').read_text()
+        self.assertIn('https://github.com/LennardZuendorf/proxy/releases/download/v#{version}/rproxy-ui-#{version}-#{arch}.dmg', cask)
+        self.assertIn(f'sha256 arm:   "{"4" * 64}",\n         intel: "{"5" * 64}"', cask)
         if shutil.which('ruby'):
-            subprocess.run(['ruby', '-c', str(out / 'Formula/rproxy.rb')], check=True, capture_output=True)
+            for file in ('Formula/rproxy.rb', 'Casks/rproxy-ui.rb'):
+                subprocess.run(['ruby', '-c', str(out / file)], check=True, capture_output=True)
 
     def test_bad_checksum_files_write_nothing(self):
         line = f'{"a" * 64}  rproxy-1.2.3-{TARGETS[0]}.tar.gz\n'
-        for sums in ['invalid\n', line, line * 4, self.sums('1.2.3-rc1'), self.sums('1.2.3') + self.sums('1.2.4')]:
+        complete = self.sums('1.2.3')
+        missing_image = '\n'.join(complete.splitlines()[:-1]) + '\n'
+        for sums in ['invalid\n', line, line * 4, self.sums('1.2.3-rc1'), complete + self.sums('1.2.4'), missing_image]:
             with self.subTest(sums=sums[:80]):
                 self.assertNotEqual(self.render(sums).returncode, 0)
                 self.assertFalse((self.path / 'out/Formula/rproxy.rb').exists())
+                self.assertFalse((self.path / 'out/Casks/rproxy-ui.rb').exists())
 
 
 if __name__ == '__main__':

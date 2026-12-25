@@ -83,6 +83,23 @@ Look for `PROXY_OK` in the reply. You can now select `rproxy/genius` in OMP
 for regular work. Run `rproxy stop` to stop Proxy. A Meridian process you
 started separately stays running.
 
+## macOS menu bar
+
+```sh
+brew install --cask LennardZuendorf/tap/rproxy-ui
+```
+
+Open **rproxy Menu Bar** from Applications to check service health, recent
+routing decisions and quota. The app can start, stop and restart the local
+service. Homebrew installs `rproxy` as a dependency on fresh installs.
+If you already have `rproxy` 0.4.0 or earlier, run
+`brew upgrade LennardZuendorf/tap/rproxy` before opening the app.
+
+You can also download the Apple Silicon or Intel DMG from the [latest
+release](https://github.com/LennardZuendorf/proxy/releases/latest) and install
+`rproxy` 0.5.0 or later separately. The app uses ad-hoc signing. If macOS blocks
+the first launch, use **System Settings → Privacy & Security → Open Anyway**.
+
 ## Coding agents
 
 | Agent | Setup | Check for `rproxy/genius` |

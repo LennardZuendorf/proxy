@@ -1,6 +1,6 @@
 {
   "productName": "rproxy Menu Bar",
-  "version": "0.1.0",
+  "version": "0.5.0",
   "identifier": "com.rproxy.menubar",
   "build": {
     "beforeBuildCommand": "npm run build",
@@ -17,6 +17,10 @@
   "bundle": {
     "active": true,
     "targets": "app",
+    "macOS": {
+      "minimumSystemVersion": "15.0",
+      "signingIdentity": "-"
+    },
     "icon": ["icons/rproxy.icns", "icons/rproxy.png"]
   }
 }

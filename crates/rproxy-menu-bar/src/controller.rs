@@ -103,12 +103,23 @@ impl Controller {
 
     pub fn view(&self) -> PanelView {
         let state = self.state.lock().unwrap();
-        let status = state.status.view((self.clock)());
+        let now = (self.clock)();
+        let status = state.status.view(now);
         let allowed_actions = self.allowed_actions(&state, &status);
         let fresh_for = status
             .age_ms
             .filter(|&age| age <= MAX_OBSERVATION_AGE_MS && matches!(self.source, Source::Cli(_)))
-            .map(|age| Duration::from_millis(MAX_OBSERVATION_AGE_MS + 1 - age));
+            .map(|age| {
+                let service = MAX_OBSERVATION_AGE_MS + 1 - age;
+                let usage = status
+                    .quota
+                    .as_ref()
+                    .filter(|quota| quota.current)
+                    .and_then(|quota| quota.expires_at_ms)
+                    .and_then(|at| at.checked_sub(now))
+                    .filter(|delay| *delay > 0);
+                Duration::from_millis(usage.map_or(service, |delay| delay.min(service)))
+            });
         PanelView {
             status,
             allowed_actions,
@@ -168,8 +179,9 @@ impl Controller {
         }
         match status.service {
             ServiceState::Stopped => &[Action::Start],
+            ServiceState::Failed if status.can_start => &[Action::Start],
             ServiceState::Running => &[Action::Stop, Action::Restart],
-            ServiceState::Unavailable | ServiceState::Unknown => &[],
+            _ => &[],
         }
     }
 }
@@ -231,15 +243,18 @@ fn feedback(action: Action, result: Result<(), ProcessError>) -> Feedback {
         Action::Restart => "Restart",
     };
     let (kind, message) = match result {
-        Ok(()) => (FeedbackKind::Success, format!("{name} completed.")),
+        Ok(()) => (FeedbackKind::Success, format!("{name} command accepted.")),
         Err(error) => {
             let detail = match error {
-                ProcessError::Launch => "could not launch rproxy".into(),
-                ProcessError::Wait => "could not wait for rproxy".into(),
+                ProcessError::Launch => "Could not launch rproxy".into(),
+                ProcessError::Wait => "Could not wait for rproxy".into(),
                 ProcessError::Exit(Some(code)) => format!("rproxy exited with code {code}"),
                 ProcessError::Exit(None) => "rproxy exited without a status code".into(),
             };
-            (FeedbackKind::Error, format!("{name} failed. {detail}."))
+            (
+                FeedbackKind::Error,
+                format!("{name} failed. {detail}. Check status before retrying."),
+            )
         }
     };
     Feedback { kind, message }
@@ -288,6 +303,182 @@ mod tests {
         parse_status(&serde_json::to_vec(&status).unwrap()).unwrap()
     }
 
+    fn apply(controller: &Controller, input: serde_json::Value) {
+        let snapshot = parse_status(&serde_json::to_vec(&input).unwrap()).ok();
+        controller.begin_refresh().unwrap().finish(snapshot);
+    }
+
+    #[test]
+    fn service_action_matrix() {
+        let (_temporary, controller, _) = test_controller();
+        controller.set_visible(true);
+        assert!(controller.view().allowed_actions.is_empty());
+        for (service, allowed) in [
+            ("stopped", &[Action::Start][..]),
+            ("starting", &[]),
+            ("running", &[Action::Stop, Action::Restart]),
+            ("recovering", &[]),
+            ("running", &[Action::Stop, Action::Restart]),
+            ("recovering", &[]),
+            ("failed", &[]),
+            ("unknown", &[]),
+        ] {
+            apply(
+                &controller,
+                json!({
+                    "schema_version":1,"observed_at_ms":NOW_MS-10_000,
+                    "service":{"state":service,"last_failure":{"code":"unexpected_exit","at_ms":NOW_MS-20_000}}
+                }),
+            );
+            let view = controller.view();
+            assert_eq!(view.allowed_actions, allowed);
+            let value = serde_json::to_value(view).unwrap();
+            assert_eq!(value["service"], service);
+            assert_eq!(value["last_failure"]["code"], "unexpected_exit");
+            assert_eq!(value["last_failure"]["at_ms"], NOW_MS - 20_000);
+        }
+        apply(
+            &controller,
+            json!({"schema_version":1,"observed_at_ms":NOW_MS,"service":{"state":"running"}}),
+        );
+        apply(&controller, json!({"service":"broken"}));
+        let unavailable = controller.view();
+        assert!(unavailable.allowed_actions.is_empty());
+        assert!(unavailable.status.last_known);
+    }
+
+    #[test]
+    fn retry_needs_fresh_explicit_permission_on_failure() {
+        let (_temporary, controller, clock) = test_controller();
+        controller.set_visible(true);
+        for (service, permission) in [
+            ("failed", json!(false)),
+            ("failed", json!("true")),
+            ("failed", json!(null)),
+            ("recovering", json!(true)),
+            ("starting", json!(true)),
+            ("unknown", json!(true)),
+        ] {
+            apply(
+                &controller,
+                json!({"schema_version":1,"observed_at_ms":NOW_MS,
+                       "service":{"state":service,"can_start":permission}}),
+            );
+            assert!(controller.view().allowed_actions.is_empty());
+            assert!(matches!(
+                controller.request_action(Action::Start),
+                Err(ActionError::Unconfirmed)
+            ));
+        }
+        let failed = json!({"schema_version":1,"observed_at_ms":NOW_MS,
+                            "service":{"state":"failed","can_start":true}});
+        apply(&controller, failed.clone());
+        assert_eq!(controller.view().allowed_actions, [Action::Start]);
+        for now in [NOW_MS - 1, NOW_MS + 10_001] {
+            clock.store(now, Ordering::Relaxed);
+            assert!(controller.view().allowed_actions.is_empty());
+            assert!(matches!(
+                controller.request_action(Action::Start),
+                Err(ActionError::Unconfirmed)
+            ));
+        }
+        clock.store(NOW_MS, Ordering::Relaxed);
+        controller.begin_refresh().unwrap().finish(None);
+        assert!(controller.view().allowed_actions.is_empty());
+        apply(&controller, failed);
+        let retry = controller.request_action(Action::Start).unwrap();
+        assert!(controller.view().allowed_actions.is_empty());
+        retry.finish(Ok(()));
+        assert!(controller.view().allowed_actions.is_empty());
+    }
+
+    #[test]
+    fn quota_expires_during_read() {
+        let (_temporary, controller, clock) = test_controller();
+        controller.set_visible(true);
+        apply(
+            &controller,
+            json!({
+                "schema_version":1,"observed_at_ms":NOW_MS,"service":{"state":"running"},
+                "quota":{"freshness":"unavailable","observed_at_ms":null,"expires_at_ms":NOW_MS+50,
+                "targets":[{"alias":"smart","provider":"meridian","list":"main","position":1,
+                "freshness":"unavailable","observed_at_ms":null,"waiting_for_usage":true,"windows":[]}]}
+            }),
+        );
+        let read = controller.begin_refresh().unwrap();
+        let view = controller.view();
+        assert_eq!(view.fresh_for, Some(Duration::from_millis(50)));
+        let quota = &serde_json::to_value(view).unwrap()["quota"];
+        assert_eq!(quota["targets"][0]["waiting_for_usage"], true);
+        assert_eq!(quota["current"], true);
+        clock.store(NOW_MS + 50, Ordering::Relaxed);
+        let expired = controller.view();
+        assert_eq!(expired.fresh_for, Some(Duration::from_millis(9951)));
+        assert_eq!(expired.allowed_actions, [Action::Stop, Action::Restart]);
+        let quota = &serde_json::to_value(expired).unwrap()["quota"];
+        assert_eq!(quota["current"], false);
+        assert!(quota["targets"][0]["waiting_for_usage"].is_null());
+        read.finish(None);
+        assert!(controller.view().allowed_actions.is_empty());
+    }
+
+    #[test]
+    fn failed_action_refresh() {
+        let (_temporary, controller, _) = test_controller();
+        controller.set_visible(true);
+        controller
+            .begin_refresh()
+            .unwrap()
+            .finish(Some(snapshot("stopped", NOW_MS)));
+        let old = controller.begin_refresh().unwrap();
+        let action = controller.request_action(Action::Start).unwrap();
+        controller.set_visible(false);
+        assert!(!action.finish(Err(ProcessError::Exit(Some(7)))));
+        assert!(old.finish(Some(snapshot("running", NOW_MS))));
+        assert!(controller.view().allowed_actions.is_empty());
+        controller
+            .begin_refresh()
+            .unwrap()
+            .finish(Some(snapshot("stopped", NOW_MS)));
+        let view = controller.view();
+        assert_eq!(view.allowed_actions, [Action::Start]);
+        assert_eq!(view.feedback.unwrap().kind, FeedbackKind::Error);
+    }
+
+    #[test]
+    fn panel_is_private() {
+        let (_temporary, controller, _) = test_controller();
+        controller.set_visible(true);
+        apply(
+            &controller,
+            json!({
+                "schema_version":1,"observed_at_ms":NOW_MS,
+                "service":{"state":"running","last_failure":{"code":"canary-header","details":"canary-path"}},
+                "recent_routes":[
+                    {"alias":"project-canary","provider":"canary-profile","model":"gpt-6-canary","reason":"canary-token"},
+                    {"alias":"smart","provider":"meridian","model":"claude-opus-5-6","reason":"Retried after a rate limit","at_ms":NOW_MS}
+                ],
+                "quota":{"freshness":"fresh","observed_at_ms":NOW_MS,"targets":[
+                    {"alias":"canary-tier","provider":"canary-provider","list":"main","position":1,"private_ordinal":2,"freshness":"fresh","observed_at_ms":NOW_MS,
+                     "windows":[{"kind":"canary-account","freshness":"fresh","observed_at_ms":NOW_MS,"remaining_percent":20,"resets_at_ms":NOW_MS+20}]},
+                    {"alias":"smart","provider":"meridian","list":"canary-list","position":2,"freshness":"canary-quota"}
+                ]}
+            }),
+        );
+        let view = serde_json::to_value(controller.view()).unwrap();
+        assert!(!view.to_string().contains("canary"));
+        assert_eq!(view["recent_routes"][0]["alias"], "Custom route");
+        assert_eq!(view["recent_routes"][0]["model"], "Private model");
+        assert_eq!(
+            view["recent_routes"][1]["reason"],
+            "Retried after a rate limit"
+        );
+        assert_eq!(view["recent_routes"][1]["at_ms"], NOW_MS);
+        assert_eq!(view["last_failure"]["code"], "other");
+        assert_eq!(view["quota"]["targets"][0]["private_ordinal"], 2);
+        assert_eq!(view["quota"]["targets"][0]["windows"][0]["kind"], "unknown");
+    }
+
     #[test]
     fn restart_invalidates_reads_at_dispatch_and_exit() {
         let (_temporary, controller, _clock) = test_controller();
@@ -332,6 +523,10 @@ mod tests {
         let after_exit = controller.begin_refresh().unwrap();
         assert!(!after_exit.finish(Some(snapshot("stopped", NOW_MS))));
         assert_eq!(controller.view().allowed_actions, [Action::Start]);
+        assert_eq!(
+            controller.view().feedback.unwrap().message,
+            "Restart command accepted."
+        );
         assert!(controller.begin_refresh().is_none());
     }
 
@@ -407,5 +602,122 @@ mod tests {
             controller.request_action(Action::Restart),
             Err(ActionError::Disabled)
         ));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an explicit absolute RPROXY_TEST_BIN"]
+    async fn controller_candidate_cycle() {
+        use std::{path::PathBuf, process::Command, time::Instant};
+
+        let binary =
+            PathBuf::from(env::var_os("RPROXY_TEST_BIN").expect("missing RPROXY_TEST_BIN"));
+        assert!(binary.is_absolute(), "expected an absolute candidate path");
+        let cli = Cli::resolve_with_fallbacks(Some(binary.parent().unwrap().as_os_str()), &[])
+            .expect("missing executable candidate");
+        assert_eq!(cli.executable(), binary);
+
+        let Some(home) = env::var_os("RPROXY_MENU_FIXTURE").map(PathBuf::from) else {
+            // The helper uses the shared synthetic Meridian server and launches
+            // this same test executable under a fresh, fixture-only profile.
+            let temp = tempfile::tempdir().unwrap();
+            let python = env::split_paths(&env::var_os("PATH").unwrap())
+                .map(|dir| dir.join("python3"))
+                .find(|path| path.is_absolute() && path.is_file())
+                .expect("python3 fixture runner");
+            let result = Command::new(python)
+                .args(["-IB", "tests/candidate.py"])
+                .arg(binary)
+                .arg(env::current_exe().unwrap())
+                .env_clear()
+                .env("HOME", temp.path())
+                .env("TMPDIR", temp.path())
+                .env("PATH", temp.path())
+                .status()
+                .unwrap();
+            assert!(result.success());
+            return;
+        };
+        for var in ["HOME", "XDG_CONFIG_HOME", "PATH", "TMPDIR"] {
+            assert_eq!(env::var_os(var).as_deref(), Some(home.as_os_str()));
+        }
+
+        let controller = Controller::new(Source::Cli(cli), unix_ms);
+        let mut slowest = Duration::ZERO;
+        let mut read = async |expected| {
+            let start = Instant::now();
+            assert!(!controller.begin_refresh().unwrap().run().await);
+            let view = controller.view();
+            let data = serde_json::to_string(&view).unwrap();
+            for marker in [
+                "canary-",
+                "fixture-",
+                "ada@example.test",
+                "grace",
+                home.to_str().unwrap(),
+            ] {
+                assert!(!data.contains(marker));
+            }
+            slowest = slowest.max(start.elapsed());
+            assert!(slowest < Duration::from_secs(3), "status took {slowest:?}");
+            assert_eq!(view.status.service, expected);
+            match expected {
+                ServiceState::Stopped => assert_eq!(view.allowed_actions, [Action::Start]),
+                ServiceState::Running => {
+                    assert_eq!(view.allowed_actions, [Action::Stop, Action::Restart])
+                }
+                _ => unreachable!(),
+            }
+            view
+        };
+        controller.set_visible(true);
+        read(ServiceState::Stopped).await;
+        for (action, expected) in [
+            (Action::Start, ServiceState::Running),
+            (Action::Restart, ServiceState::Running),
+            (Action::Stop, ServiceState::Stopped),
+        ] {
+            controller.set_visible(false);
+            assert!(controller.request_action(action).unwrap().run());
+            assert!(controller.view().allowed_actions.is_empty());
+            let view = read(expected).await;
+            assert_eq!(view.feedback.unwrap().kind, FeedbackKind::Success);
+            assert!(controller.begin_refresh().is_none());
+            controller.set_visible(true);
+            if action == Action::Start {
+                fs::write(home.join("started"), []).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(15);
+                loop {
+                    assert!(Instant::now() < deadline, "missing route or quota");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    if !home.join("sent").exists() {
+                        continue;
+                    }
+                    let status = read(expected).await.status;
+                    let Some(quota) = status.quota.filter(|q| {
+                        q.current && q.freshness == crate::status::QuotaFreshness::Fresh
+                    }) else {
+                        continue;
+                    };
+                    let route = &status.recent_routes[0];
+                    assert_eq!(route.alias, "smart");
+                    assert_eq!(route.provider, "meridian");
+                    assert_eq!(route.model, "claude-opus-5-6");
+                    assert_eq!(route.reason, "Pinned target");
+                    assert!(
+                        quota.targets[0]
+                            .windows
+                            .iter()
+                            .any(|w| w.kind == "five_hour" && w.remaining_percent == Some(75.0))
+                    );
+                    break;
+                }
+            } else {
+                assert!(view.status.recent_routes.is_empty());
+            }
+        }
+        for _ in 0..3 {
+            read(ServiceState::Stopped).await;
+        }
+        eprintln!("Slowest controller status read through serialization: {slowest:?}");
     }
 }

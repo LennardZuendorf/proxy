@@ -1,10 +1,11 @@
 use crate::{
     Proxy,
     hosted::{HostedConnection, HostedError, HostedProvider, ModelCapabilities, Protocol},
-    meridian_usage::{CreditsPolicy, ODD_ID, ProfileUsage},
+    meridian_usage::{CREDITS, CreditsPolicy, ODD_ID, ProfileUsage},
     openrouter::NO_BUDGET,
     quota::{Freshness, Observation, QuotaAccountKey, QuotaCache, QuotaSnapshot, ReadError},
-    settings::{Connection, ConnectionProvider, Settings},
+    settings::{Connection, ConnectionProvider, RouteMode, RouteTarget, Settings},
+    status::usage::{CachedUsage, MAX_TARGETS, QuotaProjection},
 };
 use rig_core::providers::openai::OpenAIConfig;
 use serde_json::Value;
@@ -51,10 +52,18 @@ impl HostedContext {
         monthly_budget: Option<f64>,
         now: SystemTime,
     ) -> (QuotaSnapshot, Option<&'static str>) {
-        let Some(mut snapshot) = cache.snapshot(&self.account, self.generation, now) else {
-            // A retired generation cannot reuse its private OpenRouter key reading.
-            return (unavailable(self.account.clone(), self.generation), None);
-        };
+        self.active_usage(cache, monthly_budget, now)
+            .unwrap_or_else(|| (unavailable(self.account.clone(), self.generation), None))
+    }
+
+    /// Retired generations cannot supply a cached OpenRouter key reading.
+    fn active_usage(
+        &self,
+        cache: &QuotaCache,
+        monthly_budget: Option<f64>,
+        now: SystemTime,
+    ) -> Option<(QuotaSnapshot, Option<&'static str>)> {
+        let mut snapshot = cache.snapshot(&self.account, self.generation, now)?;
         let mut reason = None;
         if self.transport.provider() == HostedProvider::Openrouter {
             snapshot.buckets.clear();
@@ -74,7 +83,7 @@ impl HostedContext {
                 }
             }
         }
-        (snapshot, reason)
+        Some((snapshot, reason))
     }
 
     async fn read_usage(&self) -> Result<Observation, ReadError> {
@@ -261,6 +270,7 @@ pub enum NativeUsage {
     Known {
         profile: String,
         no_credits: bool,
+        observed_at: SystemTime,
         snapshot: QuotaSnapshot,
         /// A request may cost purchased credits.
         spends: bool,
@@ -347,10 +357,7 @@ impl MeridianUsage {
         }
     }
 
-    /// Whether a request may cost credits, by all that is known to be used up. That does
-    /// not need a current read.
-    fn spends(&self, connection: &Connection, model: &str, now: SystemTime) -> bool {
-        let chatgpt = crate::settings::is_gpt(model);
+    fn spending_seats(&self, connection: &Connection, chatgpt: bool) -> Vec<&ProfileUsage> {
         let mut seats = self.candidates(connection, chatgpt);
         // A single usable profile will be pinned. With a pool, omitted seats
         // can still serve the request, even after a successful partial read.
@@ -358,6 +365,13 @@ impl MeridianUsage {
             seats.extend(Self::matching(&self.gone, connection, chatgpt));
         }
         seats.retain(|p| p.chatgpt == chatgpt);
+        seats
+    }
+
+    /// Whether a request may cost credits, by all that is known to be used up. That does
+    /// not need a current read.
+    fn spends(&self, connection: &Connection, model: &str, now: SystemTime) -> bool {
+        let seats = self.spending_seats(connection, crate::settings::is_gpt(model));
         // Meridian picks the seat. A used-up one comes last, unless it goes on at once.
         let last = seats.iter().all(|p| p.used_up(now, Some(model)));
         (seats.iter())
@@ -365,10 +379,83 @@ impl MeridianUsage {
     }
 
     fn of(&self, connection: &Connection, model: &str, now: SystemTime) -> NativeUsage {
+        self.reading(connection, model, now, false)
+    }
+
+    fn status_usage(
+        &self,
+        connection: &Connection,
+        spec: &RouteTarget,
+        mode: RouteMode,
+        paid: bool,
+        now: SystemTime,
+    ) -> Option<CachedUsage> {
+        if self.read_at.is_some_and(|at| at > now) {
+            return None;
+        }
+        let current = self.current(now);
+        use crate::named_routes::{CreditRisk, native_reading};
+        let usage = self.reading(connection, &spec.model, now, true);
+        // The policy can authorize a request even when there are no windows to age.
+        let policy_expiry = match &usage {
+            NativeUsage::Known {
+                no_credits: true,
+                observed_at,
+                ..
+            } if current && !paid && crate::settings::is_gpt(&spec.model) => {
+                Some(*observed_at + USAGE_LIFETIME + Duration::from_nanos(1))
+            }
+            _ => None,
+        };
+        let account = match &usage {
+            // The dispatcher pins the sole known seat before checking credit risk.
+            NativeUsage::Known { profile, .. } => meridian_account(profile),
+            NativeUsage::ProfileRequired { .. } if current && mode != RouteMode::Default => {
+                return None;
+            }
+            _ if crate::settings::is_gpt(&spec.model) => {
+                meridian_account(connection.profile.as_deref().unwrap_or(&spec.connection))
+            }
+            _ => return None,
+        };
+        let (mut snapshot, mut risk) = native_reading(&account, usage, now);
+        // Inference drops the profile when the read expires. Keep only the real
+        // windows for display. Remembered spending restrictions still apply.
+        if !current {
+            snapshot.buckets.retain(|b| b.id != CREDITS);
+            if risk != CreditRisk::Spent {
+                risk = CreditRisk::Unverified;
+            }
+        }
+        let assessment_expiry = if risk == CreditRisk::Spent && !paid {
+            self.spending_seats(connection, crate::settings::is_gpt(&spec.model))
+                .iter()
+                .filter_map(|seat| seat.next_reset(now))
+                .min()
+        } else if !paid && snapshot.buckets.iter().any(|b| b.id == CREDITS) {
+            self.read_at
+                .map(|at| at + USAGE_LIFETIME + Duration::from_nanos(1))
+        } else {
+            None
+        };
+        Some(CachedUsage {
+            snapshot,
+            risk,
+            assessment_expiry: assessment_expiry.into_iter().chain(policy_expiry).min(),
+        })
+    }
+
+    fn reading(
+        &self,
+        connection: &Connection,
+        model: &str,
+        now: SystemTime,
+        show_stale: bool,
+    ) -> NativeUsage {
         let chatgpt = crate::settings::is_gpt(model);
         let spends = self.spends(connection, model, now);
         let unknown = |note| NativeUsage::Unknown { note, spends };
-        if !self.current(now) {
+        if !self.current(now) && !show_stale {
             return unknown(self.problem.unwrap_or(NOT_READ));
         }
         let profile = match self.candidates(connection, chatgpt).as_slice() {
@@ -384,6 +471,7 @@ impl MeridianUsage {
         };
         NativeUsage::Known {
             profile: profile.id.clone(),
+            observed_at: seen.observed_at,
             no_credits: profile.credits == CreditsPolicy::Never
                 && profile.problem.is_none()
                 && now.duration_since(seen.observed_at).unwrap_or_default() <= USAGE_LIFETIME,
@@ -527,6 +615,43 @@ impl ProviderRuntime {
         self.paid_go.lock().unwrap().insert(account);
     }
 
+    fn projection(
+        &self,
+        settings: &Settings,
+        accounts: &HostedAccounts<'_>,
+        cache: &QuotaCache,
+        now: SystemTime,
+    ) -> Option<QuotaProjection> {
+        QuotaProjection::collect(settings, now, |connection, spec, mode, paid| {
+            if mode != RouteMode::Default
+                && let Some(fixture) = self.native_fixture(connection)
+            {
+                return Some(fixture.ok()?.quota(now).into());
+            }
+            match connection.provider {
+                ConnectionProvider::Chatgpt => None,
+                ConnectionProvider::Meridian => self
+                    .meridian
+                    .read()
+                    .unwrap()
+                    .status_usage(connection, spec, mode, paid, now),
+                _ => {
+                    let account = accounts.get(&(spec.connection.as_str(), paid))?;
+                    let context = self.hosted.read().unwrap().get(account).cloned()?;
+                    if !paid
+                        && connection.provider == ConnectionProvider::OpencodeGo
+                        && self.paid_go.lock().unwrap().contains(account)
+                    {
+                        return None;
+                    }
+                    context
+                        .active_usage(cache, connection.monthly_budget_usd, now)
+                        .map(|(snapshot, _)| snapshot.into())
+                }
+            }
+        })
+    }
+
     pub async fn run(&self, proxy: &Proxy) {
         let catalogs = Arc::new(Semaphore::new(8));
         let quota = Arc::new(Semaphore::new(8));
@@ -541,13 +666,23 @@ impl ProviderRuntime {
             tick.tick().await;
             while tasks.try_join_next().is_some() {}
             let Ok(settings) = crate::settings::load() else {
+                proxy.status.publish_quota(None);
                 continue;
             };
             let Desired {
+                accounts,
                 hosted,
                 native,
                 meridian,
             } = desired(&settings);
+
+            // Withdraw once before retiring any identity, outside provider locks.
+            if (!meridian && meridian_task.is_some())
+                || hosted_tasks.keys().any(|key| !hosted.contains_key(key))
+                || native_tasks.keys().any(|key| !native.contains(key))
+            {
+                proxy.status.publish_quota(None);
+            }
 
             if !meridian {
                 if let Some(task) = meridian_task.take() {
@@ -630,18 +765,26 @@ impl ProviderRuntime {
                 ));
                 native_tasks.insert(key, task);
             }
+            drop(entries);
+            let projected = self.projection(&settings, &accounts, &proxy.quota, SystemTime::now());
+            proxy.status.publish_quota(projected);
         }
     }
 }
 
+/// Keep only the identities already verified for each permission level this tick.
+type HostedAccounts<'a> = HashMap<(&'a str, bool), QuotaAccountKey>;
+
 /// What the routes need read.
-struct Desired {
+struct Desired<'a> {
+    accounts: HostedAccounts<'a>,
     hosted: HashMap<QuotaAccountKey, HostedSpec>,
     native: HashSet<NativeKey>,
     meridian: bool,
 }
 
-fn desired(settings: &Settings) -> Desired {
+fn desired(settings: &Settings) -> Desired<'_> {
+    let mut accounts = HashMap::new();
     let mut hosted = HashMap::new();
     let mut native = HashSet::new();
     let mut meridian = false;
@@ -655,13 +798,17 @@ fn desired(settings: &Settings) -> Desired {
             } else if connection.provider == ConnectionProvider::Meridian {
                 meridian = true;
             }
-            if let Ok(spec) = HostedSpec::new(connection, connection.allow_paid && route.allow_paid)
-            {
+            let paid = connection.allow_paid && route.allow_paid;
+            if let Ok(spec) = HostedSpec::new(connection, paid) {
+                if accounts.len() < MAX_TARGETS {
+                    accounts.insert((target.connection.as_str(), paid), spec.account.clone());
+                }
                 hosted.insert(spec.account.clone(), spec);
             }
         }
     }
     Desired {
+        accounts,
         hosted,
         native,
         meridian,
@@ -1083,6 +1230,227 @@ mod tests {
                 spends: false
             }
         ));
+    }
+
+    #[test]
+    fn status_keeps_stale_but_never_ambiguous_profiles() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1800);
+        let runtime = ProviderRuntime::default();
+        let settings = serde_json::from_value(json!({
+            "version": 1,
+            "connections": {"native": {"provider": "meridian"}},
+            "routes": {"smart": {"targets": [{"connection": "native", "model": "claude-opus-5-6"}]}}
+        }))
+        .unwrap();
+        let view = |at| {
+            runtime
+                .projection(&settings, &HashMap::new(), &QuotaCache::default(), at)
+                .unwrap()
+                .view(at)
+                .unwrap()
+        };
+        let profile = |id| {
+            json!({"id": id, "fetchedAt": 1799000, "windows": [
+                {"type": "five_hour", "utilization": 0.1},
+                {"type": "seven_day_opus", "utilization": 0.2},
+                {"type": "seven_day_sonnet", "utilization": 0.3}
+            ]})
+        };
+        let update = |profiles: Vec<Value>| {
+            let body = json!({"profiles": profiles});
+            let readings = crate::meridian_usage::parse(&body, now).unwrap();
+            runtime.meridian.write().unwrap().update(readings, now);
+        };
+        update(vec![profile("alice")]);
+        assert_eq!(view(now).targets[0].windows.len(), 2);
+        let stale = view(now + Duration::from_secs(121));
+        assert_eq!(stale.freshness, "stale");
+        assert_eq!(stale.observed_at_ms, Some(1799000));
+        update(vec![profile("alice"), profile("bob")]);
+        let unknown = view(now);
+        assert!(unknown.targets[0].windows.is_empty());
+        assert_eq!(unknown.freshness, "unavailable");
+        assert_eq!(unknown.targets[0].waiting_for_usage, None);
+    }
+
+    fn gpt_status_fixture(read: SystemTime, seats: Value) -> (ProviderRuntime, Settings) {
+        let cfg = serde_json::from_value(json!({
+            "version": 1,
+            "connections": {"native": {"provider": "meridian", "allow_paid": true}},
+            "routes": {
+                "free": {"targets": [{"connection": "native", "model": "gpt-6"}]},
+                "paid": {"allow_paid": true, "targets": [{"connection": "native", "model": "gpt-6"}]}
+            }
+        }))
+        .unwrap();
+        let runtime = ProviderRuntime::default();
+        let profiles = crate::meridian_usage::parse(&json!({"profiles": seats}), read).unwrap();
+        runtime.meridian.write().unwrap().update(profiles, read);
+        (runtime, cfg)
+    }
+
+    #[test]
+    fn status_partial_gpt_report_preserves_only_verified_limits() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1800);
+        for (policy, window, used, blocked) in [
+            ("never", "five_hour", 0.1, [None, None]),
+            ("never", "seven_day", 1.0, [Some(true), None]),
+            ("immediately", "five_hour", 1.0, [Some(true), None]),
+        ] {
+            let seats = json!([{"id":"a", "type":"chatgpt", "fetchedAt":1799000,
+                "creditsPolicy":policy, "windows":[{"type":window,"utilization":used}]}]);
+            let (runtime, cfg) = gpt_status_fixture(now, seats);
+            let view = runtime
+                .projection(&cfg, &HashMap::new(), &QuotaCache::default(), now)
+                .unwrap()
+                .view(now)
+                .unwrap();
+            assert_eq!(view.freshness, "unavailable", "{policy} {window}");
+            assert_eq!(view.observed_at_ms, None);
+            for (target, block) in view.targets.iter().zip(blocked) {
+                assert_eq!(target.freshness, "unavailable");
+                assert_eq!(target.observed_at_ms, None);
+                assert_eq!(target.blocked, block);
+                assert_eq!(target.waiting_for_usage, Some(false));
+                assert_eq!(target.windows.len(), 1);
+                assert_eq!(target.windows[0].freshness, "fresh");
+                assert_eq!(target.windows[0].observed_at_ms, Some(1799000));
+            }
+        }
+    }
+
+    #[test]
+    fn status_ambiguous_seats_preserve_only_confirmed_spending_blocks() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1800);
+        for (policy, blocked) in [("immediately", Some(true)), ("reserve", None)] {
+            let seats = json!([
+                {"id": "a", "type": "chatgpt", "fetchedAt": 1799000, "creditsPolicy": policy,
+                 "windows": [{"type": "five_hour", "utilization": 1, "resetsAt": 1801000}]},
+                {"id": "b", "type": "chatgpt", "fetchedAt": 1799000,
+                 "windows": [{"type": "five_hour", "utilization": 0.1}]}
+            ]);
+            let (runtime, cfg) = gpt_status_fixture(now, seats);
+            let view = runtime
+                .projection(&cfg, &HashMap::new(), &QuotaCache::default(), now)
+                .unwrap()
+                .view(now)
+                .unwrap();
+            assert_eq!(view.targets[0].blocked, blocked);
+            assert_eq!(view.targets[1].blocked, None);
+            assert_eq!(view.expires_at_ms, blocked.map(|_| 1801000));
+            assert_eq!(view.targets[0].waiting_for_usage, Some(blocked.is_none()));
+            assert_eq!(view.targets[1].waiting_for_usage, Some(false));
+            for target in view.targets {
+                assert!(target.windows.is_empty());
+                assert_eq!(target.freshness, "unavailable");
+            }
+        }
+    }
+
+    #[test]
+    fn status_stale_and_remembered_exhaustion_expire_at_reset() {
+        let read = SystemTime::UNIX_EPOCH + Duration::from_secs(1800);
+        let now = read + Duration::from_secs(121);
+        let reset = now + Duration::from_secs(1);
+        let seats = json!([{"id": "a", "type": "chatgpt", "fetchedAt": 1799000,
+            "creditsPolicy": "reserve",
+            "windows": [{"type": "five_hour", "utilization": 1, "resetsAt": 1922000},
+                        {"type": "seven_day", "utilization": 0.1}]}]);
+        let (runtime, cfg) = gpt_status_fixture(read, seats);
+        for expected in ["stale", "unavailable"] {
+            let projection = runtime
+                .projection(&cfg, &HashMap::new(), &QuotaCache::default(), now)
+                .unwrap();
+            let view = projection.view(now).unwrap();
+            assert_eq!(view.freshness, expected);
+            assert_eq!(view.targets[0].blocked, Some(true));
+            assert_eq!(view.expires_at_ms, Some(1922000));
+            let expired = projection.view(reset).unwrap();
+            assert_eq!(expired.targets[0].blocked, None);
+            assert_eq!(expired.targets[0].waiting_for_usage, None);
+            runtime.meridian.write().unwrap().forget_reading(now);
+        }
+    }
+
+    #[test]
+    fn status_expires_no_credit_policy_without_windows() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1800);
+        let seats = json!([{"id":"a", "type":"chatgpt", "fetchedAt":1681000,
+                            "creditsPolicy":"never", "windows":[]}]);
+        let (runtime, cfg) = gpt_status_fixture(now, seats);
+        let project = |at| {
+            runtime
+                .projection(&cfg, &HashMap::new(), &QuotaCache::default(), at)
+                .unwrap()
+        };
+        let projection = project(now);
+        let boundary = now + Duration::from_secs(1);
+        let view = projection.view(boundary).unwrap();
+        assert_eq!(view.targets[0].waiting_for_usage, Some(false));
+        assert_eq!(view.expires_at_ms, Some(1801001));
+        let later = boundary + Duration::from_millis(1);
+        assert_eq!(
+            projection.view(later).unwrap().targets[0].waiting_for_usage,
+            None
+        );
+        let refreshed = project(later).view(later).unwrap();
+        assert_eq!(refreshed.targets[0].waiting_for_usage, Some(true));
+        assert_eq!(refreshed.targets[1].waiting_for_usage, Some(false));
+    }
+
+    #[test]
+    fn status_stale_plan_spent_does_not_invent_a_block() {
+        let read = SystemTime::UNIX_EPOCH + Duration::from_secs(1800);
+        let seats = json!([{"id": "a", "type": "chatgpt", "fetchedAt": 1799000,
+            "creditsPolicy": "never", "planSpent": true,
+            "windows": [{"type": "five_hour", "utilization": 0.1},
+                        {"type": "seven_day", "utilization": 0.1}]}]);
+        let (runtime, cfg) = gpt_status_fixture(read, seats);
+        let view = |at| {
+            runtime
+                .projection(&cfg, &HashMap::new(), &QuotaCache::default(), at)
+                .unwrap()
+                .view(at)
+                .unwrap()
+        };
+        assert_eq!(view(read).targets[0].blocked, Some(true));
+        let boundary = view(read + Duration::from_secs(120));
+        assert_eq!(boundary.targets[0].blocked, Some(true));
+        assert_eq!(boundary.expires_at_ms, Some(1920001));
+        let stale = view(read + Duration::from_secs(121));
+        assert_eq!(stale.freshness, "stale");
+        assert_eq!(stale.targets[0].windows.len(), 2);
+        assert_eq!(stale.targets[0].blocked, None);
+    }
+
+    #[test]
+    fn retired_key_cannot_supply_a_budget() {
+        let now = SystemTime::now();
+        let account = meridian_account("test");
+        let context = HostedContext {
+            transport: HostedConnection::new(
+                HostedProvider::Openrouter,
+                "fixture-api",
+                Some("http://127.0.0.1:8000"),
+            )
+            .unwrap(),
+            account: account.clone(),
+            generation: 1,
+            catalog: RwLock::default(),
+            key: RwLock::new(Some((
+                now,
+                json!({"data": {"limit": null, "usage_monthly": 5}}),
+            ))),
+        };
+        let cache = QuotaCache::default();
+        let reading = || context.active_usage(&cache, Some(10.), now);
+        assert!(reading().is_none());
+        assert!(cache.invalidate(&account, 1, now));
+        assert_eq!(reading().unwrap().0.buckets[0].remaining_percent, Some(50.));
+        assert!(cache.retire(&account, 1, now));
+        assert!(reading().is_none());
+        assert!(cache.invalidate(&account, 2, now));
+        assert!(reading().is_none());
     }
 
     #[test]

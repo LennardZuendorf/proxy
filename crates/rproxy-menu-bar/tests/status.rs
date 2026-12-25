@@ -24,9 +24,9 @@ fn project(input: Value, now: u64) -> rproxy_menu_bar::status::StatusView {
 fn status_optional_fields_degrade_independently() {
     let mut input = snapshot_with("running", NOW);
     input["recent_routes"] = json!([
-        {"alias":"first","provider":"p","model":"m","reason":"fallback", "extra": 3},
+        {"alias":"smart","provider":"p","model":"m","reason":"fallback", "extra": 3},
         {"alias":"broken","provider":"p","model":"m"},
-        {"alias":"last","provider":"p","model":"m","reason":"primary"}
+        {"alias":"efficient","provider":"p","model":"m","reason":"primary"}
     ]);
     input["quota"] = json!({"freshness": "future-enum", "observed_at_ms": NOW});
     let view = project(input.clone(), NOW);
@@ -36,7 +36,7 @@ fn status_optional_fields_degrade_independently() {
             .iter()
             .map(|route| route.alias.as_str())
             .collect::<Vec<_>>(),
-        ["first", "last"]
+        ["smart", "efficient"]
     );
     assert_eq!(view.quota.unwrap().freshness, QuotaFreshness::Unknown);
 
@@ -54,7 +54,10 @@ fn status_optional_fields_degrade_independently() {
 
 #[test]
 fn status_invalid_required_fields_are_unavailable() {
+    let array = json!([1, NOW, {"state":"failed", "can_start":true}]);
+    assert!(parse_status(&serde_json::to_vec(&array).unwrap()).is_err());
     for (field, invalid) in [
+        ("service", json!(["failed", true])),
         ("schema_version", json!(2)),
         ("observed_at_ms", json!(-1)),
         ("service", json!({"state": 1})),
@@ -110,4 +113,135 @@ fn status_previews_use_the_fixture_clock() {
         assert_eq!(view.quota.is_none(), preview == Preview::Offline);
     }
     assert!(Preview::parse("invalid".as_ref()).is_err());
+}
+
+#[test]
+fn legacy_usage_ages_independently_and_history_can_be_missing() {
+    let mut input = snapshot_with("running", NOW);
+    input["quota"] = json!({"freshness":"fresh","observed_at_ms":NOW-120_000});
+    let view = serde_json::to_value(project(input.clone(), NOW)).unwrap();
+    assert_eq!(view["history_available"], false);
+    assert_eq!(view["quota"]["current"], true);
+    input["recent_routes"] = json!([]);
+    let view = serde_json::to_value(project(input.clone(), NOW + 1)).unwrap();
+    assert_eq!(view["history_available"], true);
+    assert_eq!(view["quota"]["current"], false);
+    input["quota"]["observed_at_ms"] = json!(NOW + 10);
+    assert!(!project(input, NOW).quota.unwrap().current);
+}
+
+#[test]
+fn parser_enforces_the_frame_cap() {
+    let mut value = serde_json::to_vec(&snapshot_with("running", NOW)).unwrap();
+    value.resize(256 * 1024, b' ');
+    assert!(parse_status(&value).is_ok());
+    value.push(b'\n');
+    assert!(parse_status(&value).is_err());
+}
+
+#[test]
+fn simulated_recovery_retains_failure_and_covers_terminal_state() {
+    let mut state = StatusState::default();
+    for (name, service, failure) in [
+        ("starting", ServiceState::Starting, None),
+        ("running", ServiceState::Running, Some("unexpected_exit")),
+        (
+            "recovering",
+            ServiceState::Recovering,
+            Some("unexpected_exit"),
+        ),
+        ("running", ServiceState::Running, Some("unexpected_exit")),
+        (
+            "recovering",
+            ServiceState::Recovering,
+            Some("unexpected_exit"),
+        ),
+        ("failed", ServiceState::Failed, Some("restart_limit")),
+    ] {
+        let preview = Preview::parse(name.as_ref()).unwrap();
+        state.update(preview.snapshot());
+        let view = state.view(preview.now_ms());
+        assert_eq!(view.service, service);
+        assert_eq!(view.freshness, Freshness::Fresh);
+        let value = serde_json::to_value(view).unwrap();
+        assert_eq!(value["last_failure"]["code"].as_str(), failure);
+    }
+}
+
+#[test]
+fn last_known_usage_drops_current_block_and_waiting_flags() {
+    let mut state = StatusState::default();
+    state.update(Preview::Running.snapshot());
+    let current = state.view(NOW);
+    let quota = current.quota.unwrap();
+    assert!(quota.current);
+    assert_eq!(quota.targets[1].waiting_for_usage, Some(true));
+    assert_eq!(quota.targets[0].blocked, Some(false));
+    state.update(None);
+    let failed = state.view(NOW);
+    assert_eq!(failed.service, ServiceState::Unavailable);
+    assert!(failed.last_known && failed.history_available);
+    let previous = failed.quota.unwrap();
+    assert!(!previous.current);
+    assert_eq!(previous.targets[1].waiting_for_usage, None);
+    assert_eq!(previous.targets[0].blocked, None);
+}
+
+#[test]
+fn mixed_quota_expires_at_the_first_fresh_sample_or_reset() {
+    let mut input = snapshot_with("running", NOW);
+    input["quota"] = json!({
+        "freshness": "unavailable", "observed_at_ms": null,
+        "targets": [
+            {"alias":"smart", "provider":"meridian", "list":"main", "position":1,
+             "freshness":"stale", "observed_at_ms":NOW-200_000, "waiting_for_usage":true,
+             "windows":[
+                 {"kind":"weekly","freshness":"stale","observed_at_ms":NOW-200_000,"resets_at_ms":NOW-1},
+                 {"kind":"five_hour","freshness":"fresh","observed_at_ms":NOW,"resets_at_ms":NOW+50}
+             ]},
+            {"alias":"smart", "provider":"chatgpt", "list":"main", "position":2,
+             "freshness":"fresh", "observed_at_ms":NOW-119_900, "blocked":true}
+        ]
+    });
+    let quota = project(input.clone(), NOW + 49).quota.unwrap();
+    assert!(quota.current);
+    assert_eq!(quota.expires_at_ms, Some(NOW + 50));
+    assert_eq!(quota.targets[0].waiting_for_usage, Some(true));
+    let quota = project(input.clone(), NOW + 50).quota.unwrap();
+    assert!(!quota.current);
+    assert_eq!(quota.targets[0].waiting_for_usage, None);
+    assert_eq!(quota.targets[1].blocked, None);
+
+    input["quota"]["targets"][0]["windows"][1]["resets_at_ms"] = Value::Null;
+    let quota = project(input.clone(), NOW + 100).quota.unwrap();
+    assert!(quota.current);
+    assert_eq!(quota.expires_at_ms, Some(NOW + 101));
+    assert!(!project(input.clone(), NOW + 101).quota.unwrap().current);
+    input["quota"]["expires_at_ms"] = json!(NOW + 20);
+    assert!(!project(input, NOW + 20).quota.unwrap().current);
+}
+
+#[test]
+fn fresh_details_need_a_valid_observation_even_without_a_summary_time() {
+    for timestamp in [Value::Null, json!(NOW + 1), json!(NOW - 120_001)] {
+        for window in [false, true] {
+            let mut input = snapshot_with("running", NOW);
+            input["quota"] = json!({
+                "freshness":"unavailable", "expires_at_ms":NOW+5000,
+                "targets":[{"alias":"smart","provider":"meridian","list":"main","position":1,
+                    "freshness":"fresh","observed_at_ms":NOW,"blocked":true,
+                    "windows":[{"kind":"weekly","freshness":"fresh","observed_at_ms":NOW}]}]
+            });
+            let target = &mut input["quota"]["targets"][0];
+            let reading = if window {
+                &mut target["windows"][0]
+            } else {
+                target
+            };
+            reading["observed_at_ms"] = timestamp.clone();
+            let quota = project(input, NOW).quota.unwrap();
+            assert!(!quota.current);
+            assert_eq!(quota.targets[0].blocked, None);
+        }
+    }
 }

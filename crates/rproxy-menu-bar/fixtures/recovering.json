@@ -1,0 +1,5 @@
+{
+  "schema_version": 1,
+  "observed_at_ms": 1799999998000,
+  "service": { "state": "recovering", "last_failure": { "code": "unexpected_exit", "at_ms": 1799999900000 } }
+}

@@ -46,6 +46,11 @@ if [ "${MENU:-true}" = true ]; then
   fi
   note "menu bar: cargo test"
   cargo test --manifest-path crates/rproxy-menu-bar/Cargo.toml --locked || bad "menu bar tests failed"
+  if [ -x "$BIN" ]; then
+    note "headless menu bar controller"
+    RPROXY_TEST_BIN="$BIN" cargo test --manifest-path crates/rproxy-menu-bar/Cargo.toml --locked \
+      --lib controller_candidate_cycle -- --ignored || bad "menu bar controller failed"
+  fi
 fi
 
 if [ "$fail" != 0 ]; then

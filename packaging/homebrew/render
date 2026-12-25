@@ -1,6 +1,6 @@
 #!/bin/sh
-# Render the rproxy Homebrew formula for the tap: render <release-dir> <out-dir>
-# Writes only <out-dir>/Formula/rproxy.rb. No network, no token.
+# Render the rproxy Homebrew formula and cask: render <release-dir> <out-dir>
+# Writes only the two Proxy packages. No network, no token.
 set -eu
 unset CDPATH
 

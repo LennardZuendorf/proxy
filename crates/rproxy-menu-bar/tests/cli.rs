@@ -89,6 +89,31 @@ esac
 }
 
 #[tokio::test]
+async fn cli_passes_fallback_directories_to_children() {
+    let first = Fake::new();
+    let fallback = Fake::new();
+    fallback.install("exit 0");
+    fs::rename(
+        fallback.dir.path().join("rproxy"),
+        fallback.dir.path().join("fixture-provider"),
+    )
+    .unwrap();
+    first.install(
+        r#"
+fixture-provider || exit 4
+if test "$1" = status; then
+    echo '{"schema_version":1,"observed_at_ms":1800000000000,"service":{"state":"running"}}'
+fi
+"#,
+    );
+    let cli =
+        Cli::resolve_with_fallbacks(Some(first.dir.path().as_os_str()), &[fallback.dir.path()])
+            .unwrap();
+    assert!(cli.read_status().await.is_ok());
+    assert_eq!(cli.run_action(Action::Start), Ok(()));
+}
+
+#[tokio::test]
 async fn cli_bounds_runtime_and_output_and_sanitizes_failures() {
     let fake = Fake::new();
     fake.install(r#"echo 'private output' >&2; exit 9"#);
@@ -111,13 +136,13 @@ async fn cli_bounds_runtime_and_output_and_sanitizes_failures() {
     fake.install("exec /bin/sleep 15");
     let started = Instant::now();
     assert_eq!(cli.read_status().await.unwrap_err(), ReadError::TimedOut);
-    assert!(started.elapsed() < Duration::from_secs(8));
+    assert!(started.elapsed() < Duration::from_secs(3));
 
     // The status child's exit does not guarantee its stdout has reached EOF.
     fake.install("/bin/sleep 5 &");
     let started = Instant::now();
     assert_eq!(cli.read_status().await.unwrap_err(), ReadError::TimedOut);
-    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(started.elapsed() < Duration::from_secs(3));
 }
 
 #[test]
