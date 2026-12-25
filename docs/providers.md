@@ -4,7 +4,7 @@
 
 Choose which account should serve your requests. **Release** means Homebrew
 v0.3.0. Follow release instructions on **main**, where [plugins](agents.md#protocols-and-sessions)
-also discover named routes. **Preview** means the [Solid base preview](../README.md#build-from-source)
+also discover named routes. **Preview** means the [Solid base preview](versions.md#build-from-source)
 with version 1 settings. Each recipe stands alone. Replace uppercase model
 IDs with exact IDs your account supports. After mapping a model, run
 `rproxy start` if stopped, then [connect an agent](agents.md).
@@ -111,25 +111,6 @@ Get an API key from the provider and set the matching variable in the table
 above. Use a model ID from that provider’s catalog. `rproxy models` only
 lists Meridian models and built-in ChatGPT candidates.
 
-**Preview.** Use `--included-only-confirmed` **only after verifying that
-your account cannot bill beyond its allowance**. The flag records your
-confirmation. It does not change the provider’s billing settings. Choose
-the pair of commands for your provider.
-
-```sh
-rproxy connection add cloud ollama-cloud --included-only-confirmed
-rproxy route set cloud-code --target cloud/OLLAMA_MODEL_ID
-```
-
-```sh
-rproxy connection add go opencode-go --included-only-confirmed
-rproxy route set go-code --target go/GO_MODEL_ID
-```
-
-This path needs fresh allowance. If the account can charge, omit the
-confirmation flag and decide whether to [allow paid use](#spending-controls).
-Check `rproxy quota verify cloud --json` or `rproxy quota verify go --json`.
-
 **Release and main.** The server does not refresh live allowance for routing. Use
 `rproxy quota verify ollama-cloud --json` or `rproxy quota verify opencode-go --json`
 for a manual check.
@@ -157,6 +138,25 @@ Use [static Connect](agents.md#static-connect) for release named routes in
 OMP or OpenCode. OpenCode Go needs a coding session ID on every request.
 Static registration alone cannot guarantee the agent sends one. Prefer
 the main or preview plugins for Go.
+
+**Preview.** Use `--included-only-confirmed` **only after verifying that
+your account cannot bill beyond its allowance**. The flag records your
+confirmation. It does not change the provider’s billing settings. Choose
+the pair of commands for your provider.
+
+```sh
+rproxy connection add cloud ollama-cloud --included-only-confirmed
+rproxy route set cloud-code --target cloud/OLLAMA_MODEL_ID
+```
+
+```sh
+rproxy connection add go opencode-go --included-only-confirmed
+rproxy route set go-code --target go/GO_MODEL_ID
+```
+
+This path needs fresh allowance. If the account can charge, omit the
+confirmation flag and decide whether to [allow paid use](#spending-controls).
+Check `rproxy quota verify cloud --json` or `rproxy quota verify go --json`.
 
 In the preview, use self-contained text and function tools with Responses.
 Send each function call with its result. Ollama Messages rejects forced
@@ -187,6 +187,17 @@ calls can overshoot. Use provider-side limits for enforcement. With neither
 a budget nor a key limit, remaining usage is unknown.
 
 ## Spending controls
+
+On **Homebrew v0.3.0 and main**, check your Claude or ChatGPT account
+for usage, credit and overage settings. Proxy cannot see the remaining
+allowance on these accounts. A primary and its fallback may use different
+accounts. Check both before sending a prompt.
+
+For [Ollama Cloud and OpenCode Go](#ollama-cloud-and-opencode-go), setting
+`allow_paid` to `true` on both the connection and the route permits charges.
+A manual quota check does not set a spending limit.
+
+### Preview spending controls
 
 - **The preview checks two permissions when it detects paid use.** Both the
   connection and the route need `--allow-paid`. For an existing cloud

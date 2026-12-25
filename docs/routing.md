@@ -2,12 +2,12 @@
 
 [Proxy](../README.md) · [Agents](agents.md) · [Providers](providers.md) · [Upgrade](upgrade.md)
 
-A **route** has a name and a list of **targets**. Each target pairs a
-connection with a model ID. For example, `office/sonnet` means “use model
-`sonnet` on my `office` connection”. You choose the name in your agent. Proxy
-does not read the prompt to decide how difficult the task is.
+## Aliases
 
-## Homebrew v0.3.0 and main
+Homebrew v0.3.0 and main use aliases for Claude via Meridian and the
+built-in ChatGPT login. The four default names are `ultra`, `genius`,
+`responsive` and `efficient`. You choose the name in your agent. Proxy
+does not inspect the prompt to decide how difficult the task is.
 
 Map an alias to one primary and optionally one fallback. Substitute model
 IDs from `rproxy models`. Preview before changing an existing mapping.
@@ -18,12 +18,22 @@ rproxy alias set genius --primary meridian/opus --fallback meridian/sonnet
 rproxy aliases
 ```
 
-An alias starts from the primary each time. A capacity or temporary service
-failure can try the fallback once before a successful stream starts. Adding
-built-in ChatGPT changes the alias to Responses. Reload the agent and use
-a new conversation with self-contained history.
+Each request starts with the primary. For a capacity or temporary service
+error, Proxy can try the fallback once before the reply starts. If a
+stream breaks after that, your agent receives the interruption.
 
-On both builds, [named routes](providers.md#ollama-cloud-and-opencode-go) are a
+Adding ChatGPT changes the alias to Responses. Reload OMP or OpenCode
+and start a new conversation. For fallback across providers, the agent
+must include the full history. Stored references or encrypted reasoning
+can prevent a retry. Claude Code needs Claude via Meridian for both models.
+
+## Named routes
+
+A **route** has a name and a list of **targets**. Each target pairs a
+connection with a model ID. For example, `office/sonnet` means model
+`sonnet` on the `office` connection.
+
+On Homebrew v0.3.0 and main, [named routes](providers.md#ollama-cloud-and-opencode-go) are a
 separate JSON feature with `preferred` targets and modes `default`,
 `intelligent`, `saving` and `pinned`. Those modes do not control aliases.
 Use `rproxy route explain cloud-code --json` with the server running for
@@ -31,9 +41,10 @@ a named route. Live included-only routing is unavailable on either build.
 
 ## Solid base preview
 
-The rest of this guide uses the **[preview build](../README.md#build-from-source)
+The rest of this guide uses the **[preview build](versions.md#build-from-source)
 with version 1 settings**. [Migrate an existing file](upgrade.md) before
-editing. A new configuration starts with four empty routes. Custom names
+editing. See the [two-tier example](versions.md#preview-example) for a Claude and ChatGPT setup.
+A new configuration starts with four empty routes. Custom names
 need at least one target.
 
 | Tier | Example use | Meridian suggestion if available |
