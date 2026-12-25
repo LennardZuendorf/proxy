@@ -149,6 +149,13 @@ def main(binary):
             peer('trickle', ['slow'])
             peer('partial', [b'', b'{"schema_version":1'])
             peer('oversized', [b'', b'a' * (256 * 1024 + 1)])
+            observed = int(time.time() * 1000)
+            for case, fixture in (
+                ('positional snapshot', [1, observed, {'state': 'running'}, None, None]),
+                ('positional service', {'schema_version': 1, 'observed_at_ms': observed,
+                                        'service': ['running', None, None, None]}),
+            ):
+                peer(case, [b'', json.dumps(fixture).encode()])
             peer('legacy', [b'', b'', b'R'], 'running')
             peer('legacy boot', [b'', b'', b'B'], 'starting')
             peer('legacy garbage', [b'', b'', b'Rgarbage'])

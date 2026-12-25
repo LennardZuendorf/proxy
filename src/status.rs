@@ -154,7 +154,15 @@ impl Snapshot {
         if bytes.len() > MAX_BYTES {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let mut s: Self = serde_json::from_slice(bytes)?;
+        // Only a named service object may provide an actionable observation.
+        let document: serde_json::Value = serde_json::from_slice(bytes)?;
+        if !document
+            .get("service")
+            .is_some_and(serde_json::Value::is_object)
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut s: Self = serde_json::from_value(document)?;
         if s.schema_version != 1 {
             return Err(io::ErrorKind::InvalidData.into());
         }
