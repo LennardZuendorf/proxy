@@ -46,6 +46,17 @@ jobs:
       - name: Build
         run: cargo build --locked
 
+      - name: Build menu bar assets
+        if: runner.os == 'macOS'
+        run: |
+          npm --prefix crates/rproxy-menu-bar/ui ci --ignore-scripts --no-audit --no-fund
+          npm --prefix crates/rproxy-menu-bar/ui run build
+
+      - name: Check menu bar and CLI together without launching the GUI
+        run: |
+          cargo test --locked --manifest-path crates/rproxy-menu-bar/Cargo.toml
+          RPROXY_TEST_BIN="$PWD/target/debug/rproxy" cargo test --locked --manifest-path crates/rproxy-menu-bar/Cargo.toml --lib controller_candidate_cycle -- --ignored
+
       - name: Packaging tests
         run: python3 scripts/test_update_homebrew.py
 
@@ -65,6 +76,9 @@ jobs:
           python3 tests/provider_catalog_cache.py target/debug/rproxy
           python3 tests/session_binding_contract.py target/debug/rproxy
           python3 tests/background_control.py target/debug/rproxy
+          python3 tests/status_json.py target/debug/rproxy
+          python3 tests/status_routes.py target/debug/rproxy
+          python3 tests/status_usage.py target/debug/rproxy
           python3 tests/aliases_cli.py target/debug/rproxy
           python3 tests/provider_setup.py target/debug/rproxy --network
 
