@@ -103,7 +103,7 @@ class Setup:
         assert [self.model(n) for n in ('genius', 'smart', 'ultra')] == [TOP, MID, TOP]
 
     def confirm(self, answer, before=lambda proc: None):
-        """Run in a terminal, act once the preview waits, then answer."""
+        """Run in a terminal, act once the preview waits, then answer unless `answer` is None."""
         master, slave = pty.openpty()
         try:
             proc = subprocess.Popen([self.binary, 'settings', 'migrate'], env=self.env,
@@ -114,7 +114,8 @@ class Setup:
                 while b'[y/N]' not in shown:
                     shown += os.read(master, 4096)
                 before(proc)
-                os.write(master, answer.encode() + b'\n')
+                if answer is not None:
+                    os.write(master, answer.encode() + b'\n')
                 stderr = proc.communicate(timeout=60)[1]
             finally:
                 if proc.poll() is None:
@@ -216,7 +217,7 @@ def running_server(s):
         s.path.write_bytes(s.original)
 
         # Until the server stops, an interrupt ends the command and nothing else.
-        code, _, _ = s.confirm('', lambda proc: proc.send_signal(signal.SIGINT))
+        code, _, _ = s.confirm(None, lambda proc: proc.send_signal(signal.SIGINT))
         assert code == -signal.SIGINT, code
         s.untouched()
         assert proc.poll() is None

@@ -239,12 +239,13 @@ def expect(request, want, route, *args, **kwargs):
 def ready(request):
     for _ in range(400):
         pending = [(name, row) for name in SETTINGS['routes'] for row in explain(request, name)
-                   if row['reason'].startswith('catalog') or row['reason'] == 'unknown_quota'
-                   and row['connection'] in ('cloud', 'go')]
+                   if row['reason'].startswith('catalog')
+                   # Without consent to pay, these get nothing before their usage is read.
+                   or row['connection'] in ('cloud', 'go') and row['reason'] != 'preferred']
         if not pending:
             return
         time.sleep(.025)
-    raise AssertionError(('catalogs did not load', pending))
+    raise AssertionError(('catalogs or usage did not load', pending))
 
 
 def streams(request):
