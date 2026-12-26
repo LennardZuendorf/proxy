@@ -24,7 +24,7 @@ flowchart TB
     fallback("Fallback targets")
     agent <-->|"prompt and tier / streamed reply"| rproxy
     rproxy <-->|"request / reply"| provider
-    rproxy -.->|"before output"| fallback
+    rproxy -.->|"unbound or first turn"| fallback
     classDef key fill:#E4E4E7,color:#18181B,stroke:#A1A1AA,stroke-width:2px
     class rproxy key
 ```
