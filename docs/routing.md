@@ -12,7 +12,8 @@ does not inspect the prompt to decide how difficult the task is.
 A fresh configuration starts with four empty routes. Custom names
 need at least one target. See [example settings](versions.md#example-settings)
 for a Claude and ChatGPT setup. If your file is in the 0.3.0 format,
-[migrate it](upgrade.md) before using the route commands to edit it.
+[migrate it](upgrade.md) first: every command that edits routes, including
+`rproxy alias set` and its `--dry-run`, refuses such a file.
 
 | Tier | Example use | Meridian suggestion if available |
 | --- | --- | --- |

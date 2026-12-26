@@ -169,7 +169,7 @@ rproxy route explain smart
 | `default` | The first usable target, in your order |
 | `intelligent` | Targets with healthy allowance first |
 | `spread` | Takes turns between targets, by weight |
-| `saving` | The first healthy target on a separate list; refuses if there is none |
+| `saving` | The first healthy target on the saving list, or on the main list without one; refuses if none is healthy |
 | `pinned` | One target, no fallback |
 
 Modes other than `default` need an agent that sends a session identity. The
