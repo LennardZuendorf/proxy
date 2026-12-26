@@ -15,3 +15,5 @@ This directory is the project's spec root: the persistent record of what the pro
 - Standing rulings live in `decisions/` and are linked from the [tech hub](tech.md).
 
 Check the tree with `vibe-spec validate`.
+
+Back to the [rproxy README](../../README.md).
