@@ -16,16 +16,17 @@ it to Opus in Proxy and both agents use Opus on the next request. The local `rpr
 server forwards each request and streams the reply back.
 
 ```mermaid
+%%{init: {"theme":"base","flowchart":{"curve":"basis","subGraphTitleMargin":{"top":6,"bottom":14},"nodeSpacing":40,"rankSpacing":40,"padding":14},"themeVariables":{"fontSize":"14px","primaryColor":"#18181B","primaryTextColor":"#FAFAFA","primaryBorderColor":"#71717A","lineColor":"#71717A","textColor":"#FAFAFA","edgeLabelBackground":"#27272A","clusterBkg":"transparent","clusterBorder":"#71717A","titleColor":"#71717A"}}}%%
 flowchart TB
-    agent["Coding agent<br/>runs tools with your permission"]
-    proxy["Local rproxy<br/>picks a target"]
-    provider["Model provider<br/>receives the request"]
-    fallback["Fallback targets<br/>(optional)"]
-    agent -->|"prompt + tier"| proxy
-    proxy -->|"request + model ID"| provider
-    provider -->|"streamed reply"| proxy
-    proxy -->|"streamed reply"| agent
-    proxy -.->|"before a reply starts"| fallback
+    agent("Coding agent<br/>runs tools with your permission")
+    rproxy("Local rproxy<br/>picks a target")
+    provider("Model provider")
+    fallback("Fallback targets")
+    agent <-->|"prompt and tier / streamed reply"| rproxy
+    rproxy <-->|"request and model ID / reply"| provider
+    rproxy -.->|"before a reply starts"| fallback
+    classDef key fill:#FAFAFA,color:#09090B,stroke:#71717A,stroke-width:2px
+    class rproxy key
 ```
 
 Your agent keeps control of tools and permissions. **Prompts, conversation history and
