@@ -1,10 +1,22 @@
 # rproxy Menu Bar
 
-A macOS accessory for rproxy. Click the rproxy glyph in the menu bar to see service health, the latest routing decisions and remaining allowance by target. Use Start, Stop and Restart to control the service. Quit rproxy Menu Bar closes the accessory. A lifecycle command already started can finish after the app exits.
+A macOS accessory for rproxy that shows service health, routing decisions and remaining allowance in the menu bar. Read this if you use the app or work on this crate.
+
+## Use
+
+Click the rproxy glyph in the menu bar to see service health, the latest routing decisions and remaining allowance by target. Use Start, Stop and Restart to control the service. Quit rproxy Menu Bar closes the accessory. A lifecycle command already started can finish after the app exits.
+
+### CLI integration
+
+The accessory resolves `rproxy` from absolute directories on its PATH, then `/opt/homebrew/bin` and `/usr/local/bin`. Status and lifecycle calls use the same executable and pass those directories to the CLI so it can also find dependencies such as Meridian. Finder and Terminal can provide different PATH, XDG_CONFIG_HOME, HOME and PROXY_ADDR values. Launch the bundle executable from the shell that selects the intended rproxy instance when you use a custom profile.
+
+Opening the panel runs `rproxy status --json`. It polls every five seconds while visible. A read never starts the service. One three-second budget covers process launch, reading at most 256 KiB, exit and decoding. Older CLIs without JSON status, invalid responses and timeouts show Unavailable and disable controls.
+
+## Develop
 
 The accessory uses a native AppKit status item and a Tauri WebView that bundles React and shadcn/ui. Build the app from a full checkout. The adapter shares the CLI’s display labels and quota format without linking the server.
 
-## Build locally
+### Build locally
 
 Use macOS 15 or later, the repository’s Rust toolchain and Node.js. The UI lockfile pins the Tauri CLI. Run from this directory.
 
@@ -21,7 +33,7 @@ The app is under `target/release/bundle/macos/rproxy Menu Bar.app`. Run the crat
 cargo test --locked
 ```
 
-## Preview with fixtures
+### Preview with fixtures
 
 Run the executable inside the bundle with one of `running`, `starting`, `recovering`, `failed`, `stale` or `offline`. Click the rproxy glyph to open the panel.
 
@@ -32,11 +44,15 @@ RPROXY_MENU_BAR_PREVIEW=running \
 
 Previews use a fixed clock for status age. The preview controller disables service actions and bypasses CLI lookup.
 
-## CLI integration
+### Headless controller check
 
-The accessory resolves `rproxy` from absolute directories on its PATH, then `/opt/homebrew/bin` and `/usr/local/bin`. Status and lifecycle calls use the same executable and pass those directories to the CLI so it can also find dependencies such as Meridian. Finder and Terminal can provide different PATH, XDG_CONFIG_HOME, HOME and PROXY_ADDR values. Launch the bundle executable from the shell that selects the intended rproxy instance when you use a custom profile.
+After building the CLI and the UI assets, run from this directory on a disposable Unix runner with Python 3. Supply the absolute path of the candidate executable named `rproxy`. The test uses a temporary profile, a synthetic Meridian on loopback and the normal service socket directory. It exercises Start, Restart and Stop without launching the accessory.
 
-Opening the panel runs `rproxy status --json`. It polls every five seconds while visible. A read never starts the service. One three-second budget covers process launch, reading at most 256 KiB, exit and decoding. Older CLIs without JSON status, invalid responses and timeouts show Unavailable and disable controls.
+```sh
+RPROXY_TEST_BIN="/absolute/path/to/rproxy" cargo test --locked controller_candidate_cycle -- --ignored
+```
+
+## Notes
 
 ### Version 1
 
@@ -56,10 +72,4 @@ All times use Unix milliseconds. [The running fixture](fixtures/running.json) in
 - Stale, future, unknown, starting, recovering, unavailable and preview states disable actions. A failed read can retain labeled history.
 - A command exit confirms only the command result. The app reads status again even when hidden and uses that observation for controls.
 
-### Headless controller check
-
-After building the CLI and the UI assets, run from this directory on a disposable Unix runner with Python 3. Supply the absolute path of the candidate executable named `rproxy`. The test uses a temporary profile, a synthetic Meridian on loopback and the normal service socket directory. It exercises Start, Restart and Stop without launching the accessory.
-
-```sh
-RPROXY_TEST_BIN="/absolute/path/to/rproxy" cargo test --locked controller_candidate_cycle -- --ignored
-```
+Back to the [rproxy README](../../README.md).
