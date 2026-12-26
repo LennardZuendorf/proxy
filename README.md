@@ -16,16 +16,16 @@ it to Opus in Proxy and both agents use Opus on the next request. The local `rpr
 server forwards each request and streams the reply back.
 
 ```mermaid
-%%{init: {"theme":"base","flowchart":{"curve":"basis","subGraphTitleMargin":{"top":6,"bottom":14},"nodeSpacing":40,"rankSpacing":40,"padding":14},"themeVariables":{"fontSize":"14px","primaryColor":"#18181B","primaryTextColor":"#FAFAFA","primaryBorderColor":"#71717A","lineColor":"#71717A","textColor":"#FAFAFA","edgeLabelBackground":"#27272A","clusterBkg":"transparent","clusterBorder":"#71717A","titleColor":"#71717A"}}}%%
+%%{init: {"theme":"base","flowchart":{"curve":"basis","subGraphTitleMargin":{"top":6,"bottom":14},"nodeSpacing":40,"rankSpacing":40,"padding":14},"themeVariables":{"fontSize":"14px","primaryColor":"#52525B","primaryTextColor":"#FAFAFA","primaryBorderColor":"#71717A","lineColor":"#71717A","textColor":"#FAFAFA","edgeLabelBackground":"transparent","clusterBkg":"transparent","clusterBorder":"#71717A","titleColor":"#71717A"},"themeCSS":".node rect{rx:14px;ry:14px}.cluster rect{rx:18px;ry:18px}.edgeLabel,.edgeLabel p,.edgeLabel span{color:#8B8B93;background:transparent}.edgeLabel rect,.labelBkg{background:transparent;fill:transparent}.edgeLabel foreignObject{transform-box:fill-box;translate:calc(50% + 8px) 0}"}}%%
 flowchart TB
     agent("Coding agent<br/>runs tools with your permission")
     rproxy("Local rproxy<br/>picks a target")
     provider("Model provider")
     fallback("Fallback targets")
     agent <-->|"prompt and tier / streamed reply"| rproxy
-    rproxy <-->|"request and model ID / reply"| provider
-    rproxy -.->|"before a reply starts"| fallback
-    classDef key fill:#FAFAFA,color:#09090B,stroke:#71717A,stroke-width:2px
+    rproxy <-->|"request / reply"| provider
+    rproxy -.->|"before output"| fallback
+    classDef key fill:#E4E4E7,color:#18181B,stroke:#A1A1AA,stroke-width:2px
     class rproxy key
 ```
 
