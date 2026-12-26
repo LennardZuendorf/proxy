@@ -15,9 +15,18 @@ answers. Point `genius` at Claude Sonnet and select it in Oh My Pi and OpenCode.
 it to Opus in Proxy and both agents use Opus on the next request. The local `rproxy`
 server forwards each request and streams the reply back.
 
-<p align="center">
-  <img src="docs/routing.svg" width="520" alt="The agent runs tools locally and sends a prompt and tier to rproxy. Proxy picks a target and can fall back to another before the reply starts. The provider streams its answer back through Proxy.">
-</p>
+```mermaid
+flowchart TB
+    agent["Coding agent<br/>runs tools with your permission"]
+    proxy["Local rproxy<br/>picks a target"]
+    provider["Model provider<br/>receives the request"]
+    fallback["Fallback targets<br/>(optional)"]
+    agent -->|"prompt + tier"| proxy
+    proxy -->|"request + model ID"| provider
+    provider -->|"streamed reply"| proxy
+    proxy -->|"streamed reply"| agent
+    proxy -.->|"before a reply starts"| fallback
+```
 
 Your agent keeps control of tools and permissions. **Prompts, conversation history and
 tool results reach the provider that answers**, including a fallback.
