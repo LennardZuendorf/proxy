@@ -1,6 +1,6 @@
 ---
 type: hub
-updated: 2026-12-23
+updated: 2026-12-26
 ---
 
 # Spec

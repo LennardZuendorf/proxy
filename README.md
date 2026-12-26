@@ -1,21 +1,14 @@
-<div align="center">
-
-<picture>
-  <source media="(prefers-color-scheme: light)" srcset="assets/brand/icon-light.svg">
-  <img src="assets/brand/icon.svg" width="72" height="72" alt="">
-</picture>
-
 # Proxy
+
+<img src="assets/brand/icon.svg" alt="" width="96" align="right">
 
 **Use the model subscriptions you already pay for across your coding agents.**
 
-[![release](https://img.shields.io/github/v/release/LennardZuendorf/proxy?sort=semver&label=release&labelColor=2A2A30&color=FF9ED6)](https://github.com/LennardZuendorf/proxy/releases/latest)
+[![release](https://img.shields.io/github/v/release/LennardZuendorf/proxy?sort=semver&label=release&labelColor=2A2A30&color=FF7AC6)](https://github.com/LennardZuendorf/proxy/releases/latest)
 [![ci](https://img.shields.io/github/actions/workflow/status/LennardZuendorf/proxy/ci.yml?branch=main&label=ci&labelColor=2A2A30)](https://github.com/LennardZuendorf/proxy/actions/workflows/ci.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-5C5C66?labelColor=2A2A30)](LICENSE)
 
 [Install](#install) · [Quick start](#quick-start) · [Agents](#coding-agents) · [Providers](#model-providers) · [Routing](#tiers-and-routes)
-
-</div>
 
 Proxy gives every coding agent the same few model names and decides which provider
 answers. Point `genius` at Claude Sonnet and select it in Oh My Pi and OpenCode. Switch
