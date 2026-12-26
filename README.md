@@ -23,7 +23,7 @@ it to Opus in Proxy and both agents use Opus on the next request. The local `rpr
 server forwards each request and streams the reply back.
 
 <p align="center">
-  <img src="docs/routing.svg" width="520" alt="The agent runs tools locally and sends a prompt and tier to rproxy. Proxy tries the primary model and can try a fallback before the reply starts. The provider streams its answer back through Proxy.">
+  <img src="docs/routing.svg" width="520" alt="The agent runs tools locally and sends a prompt and tier to rproxy. Proxy picks a target and can fall back to another before the reply starts. The provider streams its answer back through Proxy.">
 </p>
 
 Your agent keeps control of tools and permissions. **Prompts, conversation history and

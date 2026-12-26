@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="520" height="336" viewBox="0 0 520 336" role="img" aria-labelledby="title desc">
   <title id="title">How Proxy routes a request</title>
-  <desc id="desc">The coding agent runs tools locally and sends a tier name with the prompt to rproxy. Proxy tries the primary model. It can try an optional fallback once before a reply starts. The provider receives the request and streams its reply back through rproxy to the agent.</desc>
+  <desc id="desc">The coding agent runs tools locally and sends a tier name with the prompt to rproxy. Proxy picks a target from the route. Before a reply starts it can try the route’s other targets. The provider receives the request and streams its reply back through rproxy to the agent.</desc>
   <defs>
     <marker id="down" markerWidth="8" markerHeight="8" refX="5" refY="3" orient="auto">
       <path d="M0 0 6 3 0 6Z" fill="#ff7ac6"/>
@@ -19,7 +19,7 @@
     <text x="170" y="43" font-size="20" font-weight="700">Coding agent</text>
     <text x="170" y="65">Runs tools with your permission</text>
     <text x="170" y="162" font-size="20" font-weight="700" fill="#101014">Local rproxy</text>
-    <text x="170" y="186" fill="#101014">Tries the primary model</text>
+    <text x="170" y="186" fill="#101014">Picks a target</text>
     <text x="170" y="283" font-size="20" font-weight="700">Model provider</text>
     <text x="170" y="305">Receives the request</text>
     <g fill="none" stroke="#ff7ac6" stroke-width="2.5" marker-end="url(#down)">
@@ -39,6 +39,6 @@
     <rect x="350" y="216" width="152" height="87" rx="10" fill="#222229" stroke="#ff7ac6" stroke-dasharray="5 4"/>
     <text x="426" y="242" fill="#ff9ed6" font-weight="600">Optional</text>
     <text x="426" y="265">Fallback</text>
-    <text x="426" y="286">model</text>
+    <text x="426" y="286">targets</text>
   </g>
 </svg>

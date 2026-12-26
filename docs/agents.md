@@ -4,14 +4,9 @@
 
 First [map a model](providers.md) and run `rproxy start`. Examples use
 `genius` on Claude through Meridian unless noted. Substitute your mapped
-name. On Homebrew v0.3.0, use the [OMP](#oh-my-pi) or [OpenCode](#opencode)
-plugin for aliases. Use [Connect](#static-connect) for [Claude Code](#claude-code)
-or for named routes in OMP and OpenCode.
-
-Building from source? [Check your build](versions.md#identify-your-build)
-before following the instructions for [Pi](#pi) or [Codex CLI](#codex-cli).
-**Earlier main** refers to `cd90d19`. **Preview** refers to builds with
-version 1 settings.
+name. The [OMP](#oh-my-pi), [OpenCode](#opencode) and [Pi](#pi) plugins list
+your mapped names. [Claude Code](#claude-code) uses [Connect](#static-connect).
+[Codex CLI](#codex-cli) uses a generated profile.
 
 **Choose one registration per agent.** Plugins read the model list when
 the agent loads. Connect writes a fixed list into the agent’s configuration.
@@ -61,7 +56,7 @@ settings. OpenCode merges them. Resolve the specific overlapping
 
 ## Pi
 
-**Earlier main and preview.** Upstream Pi has its own plugin. Use `pi` even if OMP is
+Upstream Pi has its own plugin. Use `pi` even if OMP is
 also installed. The plugin advertises text input.
 
 ```sh
@@ -72,8 +67,7 @@ pi --list-models rproxy
 
 Check for `genius`, then try `pi --model rproxy/genius -p 'Reply with PROXY_OK'`
 (**may cost money**). Expect `PROXY_OK`. A matching session ID lets Proxy remember the
-choice for that route in the preview. On earlier main, Pi sends a coding ID
-without requesting a session binding.
+choice for that route.
 
 ## Claude Code
 
@@ -85,32 +79,28 @@ auth token. Back up your settings before accepting.
 
 Restart Claude Code and check that `/model` offers `rproxy/genius`. Use the
 bare ID on the command line. `claude --model genius --print 'Reply with PROXY_OK'`
-**may cost money**. Claude Code 2.1.355 can warn that it assumes a context
+**may cost money**. Claude Code can warn that it assumes a context
 window for an unfamiliar alias. Check the real model limit before relying
 on that estimate. The warning alone does not mean the request failed.
 
-Homebrew v0.3.0 and earlier main list aliases that use Meridian for every target.
-Choose Claude models. The preview lists Messages routes. A ChatGPT target
-anywhere on a preview route, even in its saving list, makes the route
-Responses-only for discovery. Use a separate Claude route. Claude Code to ChatGPT translation is planned.
+Connect lists the routes whose targets all speak Messages. A ChatGPT target
+anywhere on a route, even in its saving list, makes the route
+Responses-only, so Claude Code cannot use it. Use a separate Claude route.
 
 ## Codex CLI
 
 The profile selects a single model.
 
-**Earlier main.** Map a [built-in ChatGPT alias](providers.md#built-in-chatgpt-login)
-with no fallback. A named route with the same ID hides that alias.
-
-**Preview.** Create a [ChatGPT route](providers.md#chatgpt-via-meridian)
-with exactly one target and no saving list. A built-in ChatGPT connection
-also works. Codex replays encrypted reasoning that another provider cannot read.
+Create a [ChatGPT route](providers.md#chatgpt-via-meridian) with exactly one
+target and no saving list. A [built-in ChatGPT](providers.md#built-in-chatgpt-login)
+target also works. Codex replays encrypted reasoning that another provider cannot read.
 
 ```sh
 rproxy install codex --dry-run
 rproxy install codex
 ```
 
-Check the alias or route and loopback URL in the dry run. The installer keeps the
+Check the route and loopback URL in the dry run. The installer keeps the
 previous qualifying route, then prefers `genius`, then the first eligible
 route. It writes `rproxy.config.toml` in `$CODEX_HOME` (default `~/.codex`).
 The profile uses Responses over HTTP and disables WebSockets, web search
@@ -141,23 +131,20 @@ and `chatgpt` as in [built-in login](providers.md#built-in-chatgpt-login).
 
 ## Protocols and sessions
 
-- **Release.** OMP and OpenCode plugins list mapped aliases. A named route
-  hides an alias with the same ID. Use Connect for named routes in these
-  agents. Meridian-only aliases use Messages. Adding built-in ChatGPT
-  switches the alias to Responses. Reload the agent after changing protocol.
-- **Earlier main and preview.** `rproxy aliases --catalog` shows the IDs and protocols
-  used by plugins. On earlier main, OMP and OpenCode bind primary sessions on
-  named routes. Keep the model and protocol fixed for a bound session.
-  Start a new session if a resumed request has lost its binding.
-- **Preview.** All main and saving targets must support Messages
+- **Discovery.** `rproxy aliases --catalog` shows the IDs and protocols
+  used by plugins. A route that includes a ChatGPT model uses Responses.
+  Reload the agent and start a new session after a protocol change.
+- **Messages.** All main and saving targets must support Messages
   for a route to advertise it. Model capabilities can still rule out an
   image, tool call or reasoning option.
-- **Preview sessions.** The OMP and OpenCode plugins distinguish new
+- **Sessions.** The OMP and OpenCode plugins distinguish new
   primary sessions from continuations. Forks get separate identities.
   Static entries do not add those plugin signals. Pi can supply a matching
   coding session ID. Claude Code can send its session header. Codex supplies
   no routing identity. Without identity, [target order applies](routing.md#sessions-and-fallback)
-  even in saving mode. OpenCode Go separately requires a coding session ID.
+  even in saving mode. Keep the model and protocol fixed for a bound session,
+  and start a new one if a resumed request has lost its binding.
+  OpenCode Go separately requires a coding session ID.
 
 ## Troubleshooting
 
@@ -165,7 +152,7 @@ and `chatgpt` as in [built-in login](providers.md#built-in-chatgpt-login).
 | --- | --- |
 | Connection refused | Run `rproxy status`, then `rproxy start` if stopped. Keep `PROXY_ADDR` consistent across the agent, installer and server. |
 | No models | Run `rproxy aliases`. Map an empty tier. Reload the plugin or repeat Connect. |
-| Only some routes appear | Check the protocol, name collisions and [plugin version](versions.md#coding-agents). |
+| Only some routes appear | Check the route protocol with `rproxy aliases --catalog`, then [refresh the plugin](upgrade.md#refresh-your-agents). |
 | Plugin cannot run Proxy | Check `command -v rproxy`. Reinstall the plugin from the desired binary. It records an absolute path. |
 | Missing provider or permission error | Check [authentication and model IDs](providers.md). A catalog entry alone does not establish access. |
 | 400, 409, 429 or 503 | Check [routing errors](routing.md#troubleshooting) before retrying. |
@@ -187,16 +174,10 @@ Reload the agent and run its model listing command above.
 
 ## Verification coverage
 
-- **Live.** The [recorded OMP 19.4.11 check](spec/tech/provider-routing.md)
+- **Live.** The [recorded OMP check](spec/tech/provider-routing.md)
   exercised Meridian Messages, a file read and conversation continuity.
-  It does not verify the preview’s allowance or spending decisions.
-- **Local fixtures.** OMP 19.8.9, OpenCode 2.6.7 and Claude Code 2.1.355
-  returned `PROXY_OK` through a simulated Meridian endpoint on both the
-  published macOS arm64 v0.3.0 binary and preview `19d7406`. Pi 1.10.0
-  passed the same check on the preview. The [upgrade](upgrade.md) and rollback
-  restored OMP and OpenCode model discovery in temporary homes.
-- **Preview test versions.** Gateway tests target OMP 19.6.1, OpenCode
-  2.5.1 and Pi 1.10.0. The Codex CLI 0.178.0-alpha.5 fixture covers a
-  streamed reply, a shell tool and encrypted reasoning replay. The macOS
-  Claude Code smoke test uses a local Messages endpoint and a Read tool.
+  It does not cover allowance or spending decisions.
+- **Simulated providers.** The [end-to-end suite](verification.md) drives the built
+  binary with OMP 19.6.1, OpenCode 2.5.1, Pi 1.10.0 and Claude Code 2.1.358.
+  A separate macOS test sends a turn through Codex CLI 0.178.0-alpha.5.
   These tests use simulated accounts. Check other host versions separately.
