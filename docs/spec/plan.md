@@ -1,6 +1,6 @@
 ---
 type: hub
-updated: 2026-12-25
+updated: 2026-12-27
 ---
 
 # Plan
@@ -22,7 +22,7 @@ Four milestones, in order. Tasks and their status live in the GitHub issues unde
 |---|---|---|
 | [Tier names](decisions/tier-names.md) | Ships Ultra, Genius, Responsive, Efficient | 1 |
 | [One routing engine](decisions/one-routing-engine.md) | Aliases and named routes are separate paths | 1 |
-| [Self-starting server](decisions/self-starting-server.md) | Manual start only, no `status --json` | 1 |
+| [Self-starting server](decisions/self-starting-server.md) | Self-starts and is supervised; provider keys still come from the caller's environment ([open points](questions/tension-self-start.md)) | 1 |
 | [Meridian gateway](decisions/meridian-subscription-gateway.md) | Subscription quota is fixture-only and ChatGPT uses its own login | Live quota in 1. Login retirement follows live acceptance |
 | [Session switching](decisions/session-switching.md): requests | Routes with any ChatGPT target, or with mixed providers, reject reasoning history up front. Named routes do not fall back on a first-request outage, while aliases can fall back on any request | 1 |
 | [Session switching](decisions/session-switching.md): sessions | Sessions in `default` mode are not bound, a bound session never moves on exhaustion, a failed first turn keeps its provisional target, and Claude Code sessions are not bound | First-turn recovery and implicit binding in quota-aware modes in 1. Binding in every mode and exhaustion moves in 2 |
