@@ -43,6 +43,9 @@ class Fixture(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        # A test creates this file to keep a reply in flight.
+        while (Path(os.environ["TEST_STATE"]) / "hold").exists():
+            time.sleep(.02)
         self.reply({"model": body["model"], "pid": os.getpid()})
 
 

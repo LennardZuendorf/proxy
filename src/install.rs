@@ -92,6 +92,7 @@ fn check_owned_tree(root: &Path, path: &Path) -> Result<()> {
         "omp/package.json",
         "omp/index.ts",
         "omp/feed.ts",
+        "omp/ensure.ts",
         "omp/session.ts",
         "omp/rproxy-install.json",
         "omp/skills",

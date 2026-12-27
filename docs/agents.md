@@ -159,7 +159,7 @@ and `chatgpt` as in [built-in login](providers.md#built-in-chatgpt-login).
 
 | Symptom | Check |
 | --- | --- |
-| Connection refused | Run `rproxy status`, then `rproxy start` if stopped. An explicit `rproxy stop` keeps agents from starting it until then. Keep `PROXY_ADDR` consistent across the agent, installer and server. |
+| Connection refused | Run `rproxy status`, then `rproxy start` if stopped. An explicit `rproxy stop` keeps agents from starting it until then. A server that crashes is restarted up to five times in ten minutes; after that, `rproxy status` shows it as failed until you run `rproxy start`. Keep `PROXY_ADDR` consistent across the agent, installer and server. |
 | No models | Run `rproxy aliases`. Map an empty tier. Reload the plugin or repeat Connect. |
 | Only some routes appear | Check the route protocol with `rproxy aliases --catalog`, then [refresh the plugin](upgrade.md#refresh-your-agents). |
 | Plugin cannot run Proxy | Check `command -v rproxy`. Reinstall the plugin from the desired binary. It records an absolute path. |

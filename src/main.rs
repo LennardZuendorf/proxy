@@ -257,6 +257,7 @@ async fn run(
         .route("/internal/routes/sessions", get(named_routes::sessions))
         .route("/internal/quota", get(named_routes::quota))
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
+        .layer(axum::middleware::from_fn(service::count_active))
         .with_state(proxy.clone());
     eprintln!(
         "Listening on http://{} for {} routes",
@@ -309,10 +310,33 @@ async fn run(
     }
 }
 
+/// Resolves when a supervised server's input closes, which happens when the
+/// supervisor ends. Never resolves for a server without one.
+async fn supervisor_gone(supervised: bool) {
+    let (gone, closed) = oneshot::channel::<()>();
+    if supervised {
+        // Not a Tokio blocking task, which the runtime would wait for on exit.
+        std::thread::spawn(move || {
+            let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+            let _ = gone.send(());
+        });
+        let _ = closed.await;
+    } else {
+        std::future::pending().await
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let mut args = env::args_os().skip(1);
-    if let Some(command) = args.next() {
+    // How `rproxy start` runs the background server: a supervisor, and under it a worker.
+    let command = args.next();
+    let worker = cfg!(unix) && command.as_ref().is_some_and(|name| name == "__worker");
+    if let Some(command) = command.filter(|_| !worker) {
+        #[cfg(unix)]
+        if command == "__supervise" {
+            return Ok(service::supervise().await?);
+        }
         if command == "--help" || command == "-h" {
             say(status::help());
             return Ok(());
@@ -420,13 +444,23 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let _ = tokio::signal::ctrl_c().await;
     };
 
+    #[cfg(unix)]
+    let control = if worker {
+        meridian::join_server_group();
+        service::Control::bind_worker()?
+    } else {
+        service::Control::bind()?
+    };
+    #[cfg(not(unix))]
     let control = service::Control::bind()?;
+    let orphaned = supervisor_gone(worker);
     let status = status::StatusStore::default();
     let mut owned = None;
     let (ensure_meridian, requests) = mpsc::channel(16);
     let result = tokio::select! {
         biased;
         _ = shutdown => Ok(()),
+        _ = orphaned => Ok(()),
         result = control.serve(&status, &ensure_meridian) => result.map_err(Into::into),
         result = run(&mut owned, &control, status.clone(), ensure_meridian.clone(), requests) => result,
     };

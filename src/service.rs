@@ -2,6 +2,10 @@
 //! Meridian shutdown. CLI commands stop it through its socket, never by PID.
 #[cfg(unix)]
 mod status;
+#[cfg(unix)]
+mod supervisor;
+#[cfg(unix)]
+pub use supervisor::run as supervise;
 
 #[cfg(unix)]
 pub async fn show_status(json: bool) -> Result<(), Box<dyn std::error::Error>> {
@@ -41,6 +45,12 @@ pub async fn show_status(_: bool) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(unix)]
 mod unix {
     use crate::say;
+    use axum::{
+        body::{Body, HttpBody},
+        extract::Request,
+        middleware::Next,
+        response::Response,
+    };
     use std::{
         env,
         fs::{self, File, OpenOptions},
@@ -52,8 +62,10 @@ mod unix {
             process::CommandExt,
         },
         path::{Path, PathBuf},
+        pin::Pin,
         process::{Child, Command, Stdio},
-        sync::atomic::{AtomicBool, Ordering},
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+        task::{Context, Poll},
         thread,
         time::{Duration, Instant},
     };
@@ -68,6 +80,10 @@ mod unix {
     /// How long a new server waits for the owner lock. `status` and others take it for
     /// a moment to see whether it is free. A server holds it for longer than this.
     const LOOK_WAIT: Duration = Duration::from_millis(500);
+    /// A server whose supervisor was killed takes this long to end its Meridian.
+    const ORPHAN_WAIT: Duration = Duration::from_secs(8);
+    /// Requests whose reply has not ended.
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
     pub(super) struct Paths {
         pub(super) socket: PathBuf,
@@ -75,6 +91,15 @@ mod unix {
         operations: PathBuf,
         /// Written by `stop`. It outlives the socket directory, which a system may clean.
         stopped: PathBuf,
+    }
+
+    impl Paths {
+        /// The socket and lock of the server process that a supervisor runs.
+        pub(super) fn for_worker(mut self) -> Self {
+            self.socket.set_extension("worker");
+            self.owner.set_extension("worker-owner");
+            self
+        }
     }
 
     impl Paths {
@@ -195,7 +220,7 @@ mod unix {
     }
 
     pub struct Control {
-        listener: UnixListener,
+        pub(super) listener: UnixListener,
         ready: AtomicBool,
         paths: Paths,
         _owner: File,
@@ -203,9 +228,16 @@ mod unix {
 
     impl Control {
         pub fn bind() -> io::Result<Self> {
-            let paths = Paths::new()?;
+            Self::bind_at(Paths::new()?, LOOK_WAIT)
+        }
+
+        pub fn bind_worker() -> io::Result<Self> {
+            Self::bind_at(Paths::new()?.for_worker(), ORPHAN_WAIT)
+        }
+
+        fn bind_at(paths: Paths, wait: Duration) -> io::Result<Self> {
             let owner = lock_file(&paths.owner)?;
-            let deadline = Instant::now() + LOOK_WAIT;
+            let deadline = Instant::now() + wait;
             while !try_lock(&owner)? {
                 if Instant::now() >= deadline {
                     return Err(io::Error::new(
@@ -287,6 +319,14 @@ mod unix {
                         let _ = client.write_u8(b'Q').await;
                         return Ok(());
                     }
+                    // A newer release asks an idle server to make way.
+                    b'U' => {
+                        let idle = ACTIVE.load(Ordering::Acquire) == 0;
+                        let _ = client.write_u8(if idle { b'Y' } else { b'N' }).await;
+                        if idle {
+                            return Ok(());
+                        }
+                    }
                     _ => (),
                 }
             }
@@ -312,17 +352,114 @@ mod unix {
         socket.set_write_timeout(Some(Duration::from_secs(2)))?;
         socket.write_all(&[op])?;
         let mut reply = [0];
-        socket.read_exact(&mut reply)?;
-        Ok(Some(reply[0]))
+        match socket.read_exact(&mut reply) {
+            Ok(()) => Ok(Some(reply[0])),
+            // A server that is leaving closes without an answer.
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
-    fn start(paths: &Paths, announce: bool) -> io::Result<()> {
+    /// Counts a request until its reply has been sent or dropped.
+    struct Active;
+
+    impl Drop for Active {
+        fn drop(&mut self) {
+            ACTIVE.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    struct Counted {
+        body: Body,
+        _active: Active,
+    }
+
+    impl HttpBody for Counted {
+        type Data = <Body as HttpBody>::Data;
+        type Error = <Body as HttpBody>::Error;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+        ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            Pin::new(&mut self.body).poll_frame(context)
+        }
+
+        fn is_end_stream(&self) -> bool {
+            self.body.is_end_stream()
+        }
+
+        fn size_hint(&self) -> http_body::SizeHint {
+            self.body.size_hint()
+        }
+    }
+
+    /// Middleware that keeps an upgrade from cutting a reply.
+    pub async fn count_active(request: Request, next: Next) -> Response {
+        ACTIVE.fetch_add(1, Ordering::AcqRel);
+        let active = Active;
+        next.run(request).await.map(|body| {
+            Body::new(Counted {
+                body,
+                _active: active,
+            })
+        })
+    }
+
+    /// Whether the supervisor that answers is of an earlier release than this command.
+    fn outdated(paths: &Paths) -> io::Result<bool> {
+        let mut socket = match BlockingStream::connect(&paths.socket) {
+            Ok(socket) => socket,
+            Err(_) => return Ok(false),
+        };
+        socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+        socket.set_write_timeout(Some(Duration::from_secs(2)))?;
+        socket.write_all(b"S")?;
+        let mut report = Vec::new();
+        socket.take(4096).read_to_end(&mut report)?;
+        // A server without a supervisor closes without an answer.
+        let Ok(report) = serde_json::from_slice::<serde_json::Value>(&report) else {
+            return Ok(false);
+        };
+        let number = |text: &str| text.parse::<u64>().unwrap_or(0);
+        let mine: Vec<_> = env!("CARGO_PKG_VERSION")
+            .split(['.', '-'])
+            .take(3)
+            .map(number)
+            .collect();
+        let theirs = report["version"]
+            .as_array()
+            .map(|parts| parts.iter().filter_map(serde_json::Value::as_u64).collect());
+        Ok(theirs.is_some_and(|theirs: Vec<u64>| theirs < mine))
+    }
+
+    /// Stop an idle server of an earlier release, so that `start` replaces it.
+    fn retire_outdated(paths: &Paths) -> io::Result<()> {
+        if !outdated(paths)? || query(paths, b'U')? != Some(b'Y') {
+            return Ok(());
+        }
+        let owner = lock_file(&paths.owner)?;
+        let deadline = Instant::now() + STOP_WAIT;
+        while !try_lock(&owner)? {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    ErrorKind::TimedOut,
+                    "Timed out waiting for the older rproxy to stop",
+                ));
+            }
+            thread::sleep(POLL);
+        }
+        Ok(())
+    }
+
+    fn start(paths: &Paths, explicit: bool) -> io::Result<()> {
         let mut child: Option<Child> = None;
+        let mut retried = false;
         let deadline = Instant::now() + START_WAIT;
         loop {
             let state = query(paths, b'?')?;
             if state == Some(b'R') {
-                if announce {
+                if explicit {
                     say("rproxy is running");
                 }
                 // CLI exits after reaping is handed to init. In the persistent
@@ -334,6 +471,18 @@ mod unix {
                 }
                 return Ok(());
             }
+            if state == Some(b'F') {
+                if !explicit {
+                    return Err(io::Error::other(
+                        "rproxy stopped restarting after repeated crashes. Run rproxy start to retry.",
+                    ));
+                }
+                if !retried {
+                    // The supervisor answers this one by closing the connection.
+                    let _ = query(paths, b'R');
+                    retried = true;
+                }
+            }
             if let Some(launched) = &mut child {
                 if let Some(status) = launched.try_wait()? {
                     return Err(io::Error::other(format!(
@@ -343,6 +492,7 @@ mod unix {
             } else if state.is_none() && try_lock(&lock_file(&paths.owner)?)? {
                 let mut command = Command::new(env::current_exe()?);
                 command
+                    .arg("__supervise")
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
@@ -395,7 +545,7 @@ mod unix {
     fn dispatch(action: &str) -> io::Result<()> {
         let paths = Paths::new()?;
         // Clients call `ensure` often. A ready server must not make them wait for a lock.
-        if action == "ensure" && query(&paths, b'?')? == Some(b'R') {
+        if action == "ensure" && query(&paths, b'?')? == Some(b'R') && !outdated(&paths)? {
             return Ok(());
         }
         let operations = lock_file(&paths.operations)?;
@@ -413,7 +563,10 @@ mod unix {
             "ensure" if stopped_on_purpose(&paths) => Err(io::Error::other(
                 "rproxy was stopped. Run rproxy start to use it again.",
             )),
-            "ensure" => start(&paths, false),
+            "ensure" => {
+                retire_outdated(&paths)?;
+                start(&paths, false)
+            }
             "start" => {
                 forget_stop(&paths)?;
                 start(&paths, true)
@@ -479,7 +632,15 @@ mod unix {
 }
 
 #[cfg(unix)]
-pub use unix::{Control, command, ensure_meridian, hold_signals, running};
+pub use unix::{Control, command, count_active, ensure_meridian, hold_signals, running};
+
+#[cfg(not(unix))]
+pub async fn count_active(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    next.run(request).await
+}
 
 #[cfg(not(unix))]
 pub async fn ensure_meridian() -> bool {

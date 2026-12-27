@@ -5,6 +5,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, SystemTime},
 };
 
@@ -23,6 +24,14 @@ use crate::{
     HttpClient,
     meridian_usage::{self, ProfileUsage},
 };
+
+/// Set in a supervised server: its Meridian stays in the server's process group,
+/// which the supervisor ends after a crash.
+static IN_SERVER_GROUP: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn join_server_group() {
+    IN_SERVER_GROUP.store(true, Ordering::Relaxed);
+}
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -281,7 +290,10 @@ pub async fn prepare(
         .stdin(Stdio::null())
         .kill_on_drop(true);
     #[cfg(unix)]
-    command.process_group(0);
+    if !IN_SERVER_GROUP.load(Ordering::Relaxed) {
+        // A terminal's Ctrl-C then reaches only the server, which stops Meridian itself.
+        command.process_group(0);
+    }
     let child = command.spawn().map_err(|error| {
         let hint = format!("Could not launch meridian from PATH: {error}. Install @rynfar/meridian or start Meridian on {addr}.");
         io::Error::new(error.kind(), hint)

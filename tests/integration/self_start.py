@@ -1,4 +1,5 @@
 """Run python3 tests/integration/self_start.py target/debug/rproxy on Unix."""
+import fcntl
 import http.client
 import json
 import os
@@ -7,9 +8,12 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from contextlib import closing, contextmanager
 from pathlib import Path
 
+from background_control import owner_lock
 from meridian_lifecycle import MODEL, alive, install_fixture, pids, routed, running, unused_ports, wait_for
 
 
@@ -205,7 +209,149 @@ def missing_meridian_keeps_other_routes(binary):
             assert conn.getresponse().status == 200
 
 
+def parent(pid):
+    return int(subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], text=True, capture_output=True, check=True).stdout)
+
+
+def eventually(predicate, description, seconds=30):
+    deadline = time.monotonic() + seconds
+    while not (value := predicate()):
+        assert time.monotonic() < deadline, f"timed out waiting for {description}"
+        time.sleep(.05)
+    return value
+
+
+def worker_of(port):
+    """The server process, found as the parent of the Meridian that answers."""
+    meridian = eventually(lambda: routed(port), "a routed request")
+    return meridian, parent(meridian)
+
+
+def service(cmd):
+    return json.loads(ok(cmd("status", "--json")).stdout)["service"]
+
+
+def ask(env, op):
+    """One request on the control socket, by the rule in src/service.rs."""
+    path = str(owner_lock(env)).removesuffix(".owner") + ".sock"
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(10)
+        client.connect(path)
+        client.sendall(op)
+        return client.recv(1)
+
+
+def killed_server_returns(binary):
+    with profile(binary) as (state, env, cmd, port):
+        ok(cmd("ensure"))
+        meridian, worker = worker_of(port)
+        os.kill(worker, signal.SIGKILL)
+        eventually(lambda: routed(port) not in (None, meridian), "the server to return")
+        eventually(lambda: not alive(meridian), "the orphaned Meridian to end")
+        assert service(cmd)["last_failure"]["code"] == "unexpected_exit", service(cmd)
+
+
+def repeated_crashes_stop_at_the_cap(binary):
+    with profile(binary) as (state, env, cmd, port):
+        ok(cmd("ensure"))
+        for _ in range(6):
+            meridian, worker = worker_of(port)
+            os.kill(worker, signal.SIGKILL)
+            eventually(lambda: not alive(meridian), "the crash")
+        failed = eventually(lambda: service(cmd)["state"] == "failed" and service(cmd), "the cap", 10)
+        assert failed["last_failure"]["code"] == "restart_limit" and failed["can_start"] is True, failed
+        refused = cmd("ensure")
+        assert refused.returncode != 0 and "rproxy start" in refused.stderr, refused
+        ok(cmd("start"))
+        assert routed(port)
+
+
+def killed_supervisor_leaves_nothing_behind(binary):
+    with profile(binary) as (state, env, cmd, port):
+        ok(cmd("ensure"))
+        meridian, worker = worker_of(port)
+        os.kill(parent(worker), signal.SIGKILL)
+        eventually(lambda: not alive(meridian), "Meridian to end with its server")
+        ok(cmd("ensure"))
+        assert routed(port) not in (None, meridian)
+
+
+def upgrade_waits_for_an_active_stream(binary):
+    with profile(binary) as (state, env, cmd, port):
+        ok(cmd("ensure"))
+        assert routed(port)
+        (state / "hold").touch()
+        with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=20)) as conn:
+            conn.request("POST", "/v1/messages", json.dumps({"model": "genius", "max_tokens": 16,
+                         "messages": [{"role": "user", "content": "ping"}]}), {"Content-Type": "application/json"})
+            time.sleep(.5)
+            assert ask(env, b"U") == b"N", "a busy server agreed to be replaced"
+            (state / "hold").unlink()
+            assert conn.getresponse().read()
+        eventually(lambda: ask(env, b"U") == b"Y", "an idle server to step aside", 5)
+        eventually(lambda: "stopped" in cmd("status").stdout, "the old server to leave")
+
+
+@contextmanager
+def older_server(env, busy):
+    """Stands in for a server of an earlier release."""
+    lock = owner_lock(env)
+    lock.parent.mkdir(mode=0o700, exist_ok=True)
+    path = Path(str(lock).removesuffix(".owner") + ".sock")
+    with lock.open("w") as held, socket.socket(socket.AF_UNIX) as server:
+        os.chmod(lock, 0o600)
+        fcntl.flock(held, fcntl.LOCK_EX)
+        server.bind(str(path))
+        server.listen()
+        seen = []
+
+        def serve():
+            report = json.dumps({"state": "running", "protocol": 1, "generation": 1, "version": [0, 0, 1],
+                                 "supervised": True}).encode()
+            while True:
+                try:
+                    with server.accept()[0] as client:
+                        op = client.recv(1)
+                        seen.append(op)
+                        client.sendall({b"?": b"R", b"S": report, b"U": b"N" if busy else b"Y"}.get(op, b""))
+                except OSError:
+                    return
+                if op == b"U" and not busy:
+                    path.unlink()
+                    fcntl.flock(held, fcntl.LOCK_UN)
+                    return
+
+        thread = threading.Thread(target=serve)
+        thread.start()
+        try:
+            yield seen
+        finally:
+            server.shutdown(socket.SHUT_RDWR)
+            thread.join()
+
+
+def newer_binary_replaces_an_idle_server(binary):
+    with profile(binary) as (state, env, cmd, port):
+        with older_server(env, busy=False) as seen:
+            ok(cmd("ensure"))
+            assert b"U" in seen, seen
+            assert routed(port)
+
+
+def newer_binary_leaves_a_busy_server(binary):
+    with profile(binary) as (state, env, cmd, port):
+        with older_server(env, busy=True) as seen:
+            ok(cmd("ensure"))
+            assert b"U" in seen and not pids(state), seen
+
+
 CASES = [
+    killed_server_returns,
+    repeated_crashes_stop_at_the_cap,
+    killed_supervisor_leaves_nothing_behind,
+    upgrade_waits_for_an_active_stream,
+    newer_binary_replaces_an_idle_server,
+    newer_binary_leaves_a_busy_server,
     setup_starts_meridian,
     external_meridian_death_costs_no_request,
     meridian_found_without_path,

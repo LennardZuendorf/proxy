@@ -28,6 +28,7 @@ tempfile = "3"
 toml = { version = "1.1", default-features = false, features = ["std", "parse", "serde"] }
 rig-core = { version = "=0.47.2", default-features = false, features = ["reqwest", "rustls"] }
 rig-reqwest = { version = "=0.47.2", default-features = false, features = ["rustls"] }
+http-body = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
