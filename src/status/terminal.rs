@@ -108,6 +108,7 @@ impl Terminal {
                 "Show service, routes and quota. Use --json for the menu bar.",
             ),
             ("start", "Start the background server."),
+            ("ensure", "Start the server unless you stopped it."),
             ("stop", "Stop the server."),
             ("restart", "Stop and start the server."),
             ("route", "List, edit or explain routes and targets."),

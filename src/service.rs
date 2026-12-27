@@ -73,6 +73,8 @@ mod unix {
         pub(super) socket: PathBuf,
         pub(super) owner: PathBuf,
         operations: PathBuf,
+        /// Written by `stop`. It outlives the socket directory, which a system may clean.
+        stopped: PathBuf,
     }
 
     impl Paths {
@@ -109,7 +111,8 @@ mod unix {
                     )));
                 }
             }
-            let mut identity = crate::settings::path()?.as_os_str().as_bytes().to_vec();
+            let settings = crate::settings::path()?;
+            let mut identity = settings.as_os_str().as_bytes().to_vec();
             identity.push(0);
             let listen = env::var("PROXY_ADDR").unwrap_or_else(|_| "127.0.0.1:8788".into());
             identity.extend_from_slice(listen.as_bytes());
@@ -121,7 +124,55 @@ mod unix {
                 socket: base.with_extension("sock"),
                 owner: base.with_extension("owner"),
                 operations: base.with_extension("lock"),
+                stopped: settings.with_file_name(format!("stopped-{hash:016x}")),
             })
+        }
+    }
+
+    /// A value that changes with each boot.
+    #[cfg(target_os = "macos")]
+    fn boot_id() -> String {
+        let mut id = [0u8; 64];
+        let mut len = id.len();
+        // SAFETY: the name is NUL-terminated and `len` is the size of `id`.
+        let read = unsafe {
+            libc::sysctlbyname(
+                c"kern.bootsessionuuid".as_ptr(),
+                id.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        let id = if read == 0 { &id[..len] } else { &[] };
+        String::from_utf8_lossy(id)
+            .trim_end_matches('\0')
+            .to_owned()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn boot_id() -> String {
+        fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .map(|id| id.trim().to_owned())
+            .unwrap_or_default()
+    }
+
+    /// Whether the user stopped this profile and did not restart the machine since.
+    fn stopped_on_purpose(paths: &Paths) -> bool {
+        fs::read_to_string(&paths.stopped).is_ok_and(|boot| boot == boot_id())
+    }
+
+    fn remember_stop(paths: &Paths) -> io::Result<()> {
+        if let Some(parent) = paths.stopped.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&paths.stopped, boot_id())
+    }
+
+    fn forget_stop(paths: &Paths) -> io::Result<()> {
+        match fs::remove_file(&paths.stopped) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
         }
     }
 
@@ -251,13 +302,15 @@ mod unix {
         Ok(Some(reply[0]))
     }
 
-    fn start(paths: &Paths) -> io::Result<()> {
+    fn start(paths: &Paths, announce: bool) -> io::Result<()> {
         let mut child: Option<Child> = None;
         let deadline = Instant::now() + START_WAIT;
         loop {
             let state = query(paths, b'?')?;
             if state == Some(b'R') {
-                say("rproxy is running");
+                if announce {
+                    say("rproxy is running");
+                }
                 // CLI exits after reaping is handed to init. In the persistent
                 // settings UI, also reap the child when it eventually exits.
                 if let Some(mut launched) = child {
@@ -327,6 +380,10 @@ mod unix {
 
     fn dispatch(action: &str) -> io::Result<()> {
         let paths = Paths::new()?;
+        // Clients call `ensure` often. A ready server must not make them wait for a lock.
+        if action == "ensure" && query(&paths, b'?')? == Some(b'R') {
+            return Ok(());
+        }
         let operations = lock_file(&paths.operations)?;
         let deadline = Instant::now() + START_WAIT + STOP_WAIT;
         while !try_lock(&operations)? {
@@ -339,11 +396,22 @@ mod unix {
             thread::sleep(POLL);
         }
         match action {
-            "start" => start(&paths),
-            "stop" => stop(&paths),
+            "ensure" if stopped_on_purpose(&paths) => Err(io::Error::other(
+                "rproxy was stopped. Run rproxy start to use it again.",
+            )),
+            "ensure" => start(&paths, false),
+            "start" => {
+                forget_stop(&paths)?;
+                start(&paths, true)
+            }
+            "stop" => {
+                remember_stop(&paths)?;
+                stop(&paths)
+            }
             "restart" => {
+                forget_stop(&paths)?;
                 stop(&paths)?;
-                start(&paths)
+                start(&paths, true)
             }
             _ => Err(io::Error::other("Unknown rproxy service command")),
         }

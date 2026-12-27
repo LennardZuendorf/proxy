@@ -387,10 +387,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
             };
             return explained(service::show_status(json).await);
         }
-        if let Some(action @ ("start" | "stop" | "restart")) = command.to_str()
+        if let Some(action @ ("ensure" | "start" | "stop" | "restart")) = command.to_str()
             && args.len() == 0
         {
-            return service::command(action).await;
+            return explained(service::command(action).await);
         }
         if command == "login"
             && args.next().is_some_and(|provider| provider == "chatgpt")
