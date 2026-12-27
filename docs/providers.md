@@ -38,9 +38,8 @@ rproxy aliases
 
 Choose `meridian`, accept suggestions or edit an individual name. Choose
 **s** to go back, **f** to finish and **y** after reviewing the changes.
-A saved ID stays fixed when the catalog changes. Discovery needs a running
-Meridian. When serving mapped routes, Proxy can launch an installed Meridian
-itself and stops the child it owns.
+A saved ID stays fixed when the catalog changes. Proxy launches an installed
+Meridian for discovery and for mapped routes, and stops the child it owns.
 
 For a specific Claude profile, substitute its name for `work`
 and use a model from `rproxy models`.

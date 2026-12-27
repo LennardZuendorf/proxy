@@ -48,12 +48,12 @@ A, plus the supervisor the decision already requires.
 ## Design
 
 - **`rproxy ensure`:** returns at once when the server is ready; otherwise starts it and waits. Exit 0 when ready. Non-zero with one line on stderr when stopped on purpose or failed. Safe under concurrent callers (reuses the `start` operations lock).
-- **Stop intent:** `rproxy stop` writes a marker beside the control socket, holding the boot ID. `ensure` obeys it. `start` and `restart` clear it. A marker from an earlier boot is ignored.
+- **Stop intent:** `rproxy stop` writes a marker beside the settings, holding the boot ID. A system may clean the socket folder. `ensure` obeys it. `start` and `restart` clear it. A marker from an earlier boot is ignored.
 - **Plugins:** ensure at load and before each primary request (cheap when running). A failure warns and lets the request proceed.
 - **Claude Code:** Connect adds a `SessionStart` hook running `rproxy ensure`, silent on stdout. On failure it exits 2, which shows the reason and still opens the session. Connect has no removal command today; removing the hook means restoring the previewed block by hand. Flagged below.
 - **Codex:** check whether the provider auth command runs before the first request; record the answer in the decision.
 - **Meridian at setup:** new control operation asks the daemon to ensure Meridian, so the daemon stays its only owner. `provider connect`, `models` and `settings` use it.
-- **External Meridian gone:** on a refused connection, restart it and send once more. Nothing reached upstream, so this cannot spend twice.
+- **External Meridian gone:** before forwarding, check that something listens; if the connection is refused, start Meridian first. Nothing is sent twice.
 - **Finding `meridian`:** when PATH lacks it (Finder start), search the Homebrew and npm global folders.
 - **Supervisor:** `ensure` and `start` spawn a detached supervisor that spawns the daemon in its own process group, restarts it with backoff (1, 2, 4, 8, 16 s; give up after 5 failures in 10 minutes), and kills that group after a crash so no Meridian is orphaned. It answers the `S` report that `src/service/status.rs` already reads. Bare `rproxy` stays a foreground server.
 - **Upgrade:** `ensure` from a newer version restarts an idle older server; a busy one finishes its streams first.

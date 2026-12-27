@@ -306,7 +306,8 @@ def setup_starts_meridian(binary):
         ok(cmd("stop"))
         assert not alive(owned), "the daemon did not own the Meridian it started"
         # A server stopped on purpose stays stopped.
-        assert "unreachable" in ok(cmd("models", "--json")).stdout
+        stopped = ok(cmd("models", "--json"))
+        assert "unreachable" in stopped.stdout and "rproxy was stopped" in stopped.stderr, stopped
         assert len(pids(state)) == 1
 
 

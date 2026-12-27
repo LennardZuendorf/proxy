@@ -25,9 +25,9 @@ export default function rproxy(pi: ExtensionAPI) {
     codingSession = ctx.sessionManager.getSessionId();
     await ensureServer(executable);
   });
-  // Pi streams start synchronously, so check once before each prompt is worked on.
-  pi.on("before_agent_start", async () => {
-    await ensureServer(executable);
+  // Pi streams start synchronously. It waits for this hook before each model request.
+  pi.on("before_provider_request", async (_event, ctx) => {
+    if (ctx.model?.provider === "rproxy") await ensureServer(executable);
   });
 
   function requestOptions<T extends StreamOptions>(options?: T): T | undefined {

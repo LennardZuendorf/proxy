@@ -20,17 +20,25 @@ ANSWER = 'SELF_START_ANSWER_51877'
 PROMPT = 'Reply with one word.'
 
 
+def tool_call(command):
+    return (event('content_block_start', index=0, content_block={'type': 'tool_use', 'id': 'toolu_fixture', 'name': 'bash', 'input': {}})
+            + event('content_block_delta', index=0, delta={'type': 'input_json_delta', 'partial_json': json.dumps({'command': command})}))
+
+
 class Answer(Fixture):
     def do_POST(self):
         self.rfile.read(int(self.headers['Content-Length']))
         self.server.requests.append(self.path)
+        command, self.server.command = self.server.command, None
         message = {'id': 'msg_fixture', 'type': 'message', 'role': 'assistant', 'model': MODEL, 'content': [],
                    'stop_reason': None, 'stop_sequence': None, 'usage': {'input_tokens': 1, 'output_tokens': 1}}
-        self.reply(event('message_start', message=message)
-                   + event('content_block_start', index=0, content_block={'type': 'text', 'text': ''})
-                   + event('content_block_delta', index=0, delta={'type': 'text_delta', 'text': ANSWER})
+        block = tool_call(command) if command else (
+            event('content_block_start', index=0, content_block={'type': 'text', 'text': ''})
+            + event('content_block_delta', index=0, delta={'type': 'text_delta', 'text': ANSWER}))
+        self.reply(event('message_start', message=message) + block
                    + event('content_block_stop', index=0)
-                   + event('message_delta', delta={'stop_reason': 'end_turn', 'stop_sequence': None}, usage={'output_tokens': 1})
+                   + event('message_delta', delta={'stop_reason': 'tool_use' if command else 'end_turn', 'stop_sequence': None},
+                           usage={'output_tokens': 1})
                    + event('message_stop'), 'text/event-stream')
 
 
@@ -75,7 +83,7 @@ CLIENTS = {
 }
 
 
-def first_prompt(binary, name, upstream, server):
+def first_prompt(binary, name, upstream, server, lose_server=False):
     setup, command = CLIENTS[name]
     with tempfile.TemporaryDirectory(prefix=f'rproxy-self-start-{name}-') as tmp:
         base = Path(tmp)
@@ -92,6 +100,9 @@ def first_prompt(binary, name, upstream, server):
             setup(binary, env, work)
             assert not listening(port), 'setup started the server'
             server.requests.clear()
+            if lose_server:
+                # The tool takes the server away between two model requests of one run.
+                server.command = f'"{binary}" stop && rm "{base}"/config/rproxy/stopped-*'
             output = run(command, env, work)
             assert ANSWER in output, output
             assert server.requests, 'the prompt did not pass through rproxy'
@@ -104,13 +115,16 @@ def main(binary, names):
     for name in names:
         assert shutil.which(name), f'{name} must be on PATH'
     with LoopbackServer(('127.0.0.1', 0), Answer) as server:
-        server.requests = []
+        server.requests, server.command = [], None
         worker = threading.Thread(target=server.serve_forever)
         worker.start()
         try:
             for name in names:
                 first_prompt(binary, name, server.server_port, server)
                 print(f'PASS: {name} answered its first prompt with no server running')
+            if 'pi' in names:
+                first_prompt(binary, 'pi', server.server_port, server, lose_server=True)
+                print('PASS: pi started a server lost during a run before its next request')
         finally:
             server.shutdown()
             worker.join()

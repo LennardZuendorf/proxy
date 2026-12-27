@@ -252,7 +252,7 @@ pub(crate) async fn catalog_starting(
     let first = catalog(client, addr, key).await;
     let refused = matches!(&first, Err(e) if e.kind() == io::ErrorKind::ConnectionRefused);
     // The server keeps the Meridian it starts. Without one to start, do not start a server.
-    if refused && executable().is_some() && crate::service::ensure_meridian().await {
+    if refused && executable().is_some() && start_through_server().await {
         return catalog(client, addr, key).await;
     }
     first
@@ -286,6 +286,16 @@ fn drop_client_settings(command: &mut Command) {
             command.env_remove(name);
         }
     }
+}
+
+/// Have the server start Meridian. Says why when there can be no server.
+pub(crate) async fn start_through_server() -> bool {
+    crate::service::ensure_meridian()
+        .await
+        .unwrap_or_else(|reason| {
+            eprintln!("{reason}");
+            false
+        })
 }
 
 pub async fn prepare(

@@ -125,7 +125,7 @@ async fn meridian_windows(
     let client = crate::http_client();
     if crate::meridian::gone(addr).await && crate::meridian::executable().is_some() {
         // The server starts and keeps it. A stopped server leaves the read to fail.
-        crate::service::ensure_meridian().await;
+        crate::meridian::start_through_server().await;
     }
     let profiles = match crate::meridian::usage(&client, addr, key.as_ref()).await {
         Ok(profiles) => profiles,

@@ -177,7 +177,7 @@ fn show(rows: &[ProviderDiscovery]) -> Result<()> {
         if r.id == Provider::Meridian && r.cli_present && r.status == "unreachable" {
             let addr = address("MERIDIAN_ADDR", "127.0.0.1:3456")?;
             println!(
-                "Meridian is unreachable at {addr}. Run meridian to see why it does not start, then retry rproxy provider connect meridian."
+                "Meridian is unreachable at {addr}. Unless a reason is shown above, run meridian to see why it does not start, then retry rproxy provider connect meridian."
             );
             if addr.to_string() != "127.0.0.1:3456" {
                 println!(

@@ -698,8 +698,8 @@ mod unix {
     }
 
     /// Have the server of this profile run with Meridian. False when it cannot,
-    /// for example after `rproxy stop`.
-    pub async fn ensure_meridian() -> bool {
+    /// for example after `rproxy stop`. The error says why there is no server.
+    pub async fn ensure_meridian() -> io::Result<bool> {
         tokio::task::spawn_blocking(|| {
             dispatch("ensure")?;
             let mut socket = BlockingStream::connect(&Paths::new()?.socket)?;
@@ -707,10 +707,10 @@ mod unix {
             socket.write_all(b"M")?;
             let mut reply = [0];
             socket.read_exact(&mut reply)?;
-            io::Result::Ok(reply[0] == b'Y')
+            Ok(reply[0] == b'Y')
         })
         .await
-        .is_ok_and(|ready| ready.unwrap_or(false))
+        .map_err(io::Error::other)?
     }
 
     pub async fn command(action: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -741,8 +741,8 @@ pub async fn count_active(
 }
 
 #[cfg(not(unix))]
-pub async fn ensure_meridian() -> bool {
-    false
+pub async fn ensure_meridian() -> std::io::Result<bool> {
+    Ok(false)
 }
 
 #[cfg(not(unix))]
