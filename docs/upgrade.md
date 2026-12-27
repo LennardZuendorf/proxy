@@ -21,11 +21,14 @@ Expect `rproxy is running`. If a plugin still points at the old binary,
 [reinstall it](agents.md) and restart your agent. Stop Proxy before
 uninstalling it, too. Homebrew leaves settings and credentials in place.
 
+If `rproxy` was installed before the menu bar app, run the same upgrade before
+you install the app with `brew install --cask LennardZuendorf/tap/rproxy-ui`.
+
 ## Tier names
 
 Proxy reads settings in the 0.3.0 format, which Proxy 0.3.0 and earlier wrote,
 and keeps serving them until you migrate. `rproxy settings validate` tells you if
-your file is in that format.
+your file is in that format. So does an `ultra` row in `rproxy aliases`.
 
 **A client set to `genius` can start using a different model.** If you
 want to keep the former Genius model after migration, select `smart`.

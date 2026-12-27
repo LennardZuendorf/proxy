@@ -38,19 +38,19 @@ Proxy runs on macOS 15 or later and on Linux with glibc 2.39 or later, on arm64 
 
 Homebrew installs the `rproxy` command:
 
-```sh
+```bash
 brew install LennardZuendorf/tap/rproxy
 ```
 
 On a Mac, the cask adds the [menu bar app](#menu-bar-app) and installs `rproxy` with it:
 
-```sh
+```bash
 brew install --cask LennardZuendorf/tap/rproxy-ui
 ```
 
 Cargo builds the command from `main`:
 
-```sh
+```bash
 cargo install --git https://github.com/LennardZuendorf/proxy --locked rproxy
 ```
 
@@ -59,8 +59,7 @@ Archives, disk images and `SHA256SUMS` are on the
 
 Packaged installs give you the latest release; this page describes `main`.
 
-If `rproxy aliases` lists an `ultra` tier, read the [upgrade guide](docs/upgrade.md) before
-you migrate your settings: migration changes which model answers to `genius`.
+To update an existing install, follow the [upgrade guide](docs/upgrade.md).
 
 ## Quick start
 
@@ -71,7 +70,7 @@ links Proxy to your Claude login. For another account, [choose a provider](#mode
 **1. Start Meridian.** Skip the login if Claude is already signed in. Leave Meridian
 running in this terminal.
 
-```sh
+```bash
 npm install -g @rynfar/meridian
 claude auth login
 meridian
@@ -79,14 +78,14 @@ meridian
 
 **2. Map a model.** In another terminal, list what your account offers.
 
-```sh
+```bash
 rproxy models
 ```
 
 Look for `meridian: available` and copy a Claude model ID. Replace `sonnet` below if your
 list uses a different one.
 
-```sh
+```bash
 rproxy alias set genius --primary meridian/sonnet
 rproxy install omp --dry-run
 rproxy install omp </dev/null
@@ -101,7 +100,7 @@ omp models list
 **3. Send a prompt.** This uses your allowance and **may cost money**. Check your
 provider's overage settings first. An empty directory keeps project context out of the test.
 
-```sh
+```bash
 omp -p --model rproxy/genius 'Reply with PROXY_OK'
 ```
 
@@ -148,7 +147,7 @@ to pick a tier for you.
 
 Give `genius` a fallback for when its first model is busy or unavailable:
 
-```sh
+```bash
 rproxy alias set genius --fallback meridian/haiku
 rproxy aliases
 ```
@@ -159,13 +158,14 @@ to your agent as an error.
 For more than two models, or several accounts, edit the full route. This one starts new
 sessions on Claude while it has allowance left, then on ChatGPT:
 
-```sh
+```bash
 rproxy connection add gpt chatgpt
 rproxy route set smart --mode intelligent --target meridian/opus --target gpt/gpt-6.2-sol
 rproxy route explain smart
 ```
 
-`route explain` shows which target the next session would get and why, without sending a prompt.
+`route explain` needs the server running. It shows which target the next session would get and
+why, without sending a prompt.
 
 | Mode | How a new session gets its model |
 | --- | --- |
@@ -181,12 +181,7 @@ Modes other than `default` need an agent that sends a session identity. The
 ## Menu bar app
 
 **rproxy Menu Bar** shows service health, recent routing decisions and remaining quota, and
-can start, stop and restart the server. If `rproxy` was installed before the app, upgrade it
-first:
-
-```sh
-brew upgrade LennardZuendorf/tap/rproxy
-```
+can start, stop and restart the server.
 
 The app has no Developer ID signature or Apple notarization. If macOS blocks the first launch,
 use **System Settings → Privacy & Security → Open Anyway**.
