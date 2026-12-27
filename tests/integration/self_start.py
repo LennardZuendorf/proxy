@@ -147,6 +147,21 @@ def busy_server_is_waited_for(binary):
             ok(cmd("ensure"))
 
 
+def server_that_hangs_up_is_waited_for(binary):
+    """A supervisor that leaves while a caller waits resets the connection."""
+    with profile(binary) as (state, env, cmd, port):
+        with older_server(env, busy=True, hang_up=True):
+            ok(cmd("ensure"))
+
+
+def quota_verify_starts_meridian(binary):
+    with profile(binary) as (state, env, cmd, port):
+        (state / "rproxy" / "settings.json").write_text(json.dumps(
+            {"version": 1, "connections": {"claude": {"provider": "meridian"}}, "routes": {}}))
+        result = cmd("quota", "verify", "claude", "--json")
+        assert pids(state), (result.stdout, result.stderr)
+
+
 def paid_use_is_remembered_across_a_crash(binary):
     with profile(binary) as (state, env, cmd, port), LoopbackServer(("127.0.0.1", 0), Paid) as upstream:
         threading.Thread(target=upstream.serve_forever, daemon=True).start()
@@ -169,6 +184,7 @@ def paid_use_is_remembered_across_a_crash(binary):
                              {"Content-Type": "application/json", "x-opencode-session": "s"})
                 assert b"balance" in conn.getresponse().read()
             assert reason() == "billing_ineligible"
+            ok(cmd("start"))  # Already running, so nothing is checked again.
             holder = lambda: subprocess.run(["pgrep", "-P", str(supervisor_of(env)), "-f", "__worker"],
                                             text=True, capture_output=True).stdout.split()
             [worker] = holder()
@@ -276,6 +292,9 @@ def route_commands_start_the_server(binary):
         ok(cmd("route", "explain", "genius"))
         with socket.create_connection(("127.0.0.1", port), timeout=1):
             pass
+        ok(cmd("stop"))
+        refused = cmd("route", "explain", "genius")
+        assert refused.returncode != 0 and "rproxy was stopped" in refused.stderr, refused
 
 
 def setup_starts_meridian(binary):
@@ -414,7 +433,7 @@ def upgrade_waits_for_an_active_stream(binary):
 
 
 @contextmanager
-def older_server(env, busy, delay=0):
+def older_server(env, busy, delay=0, hang_up=False):
     """Stands in for a server of an earlier release."""
     lock = owner_lock(env)
     lock.parent.mkdir(mode=0o700, exist_ok=True)
@@ -434,6 +453,12 @@ def older_server(env, busy, delay=0):
                     client = server.accept()[0]
                 except OSError:
                     return
+                if hang_up and not seen:
+                    # Closing with the request unread resets the caller's connection.
+                    seen.append(b"")
+                    time.sleep(.2)
+                    client.close()
+                    continue
                 with client, suppress(OSError):  # A caller that gave up is not an error.
                     op = client.recv(1)
                     time.sleep(delay if not seen else 0)
@@ -469,6 +494,8 @@ def newer_binary_leaves_a_busy_server(binary):
 
 
 CASES = [
+    server_that_hangs_up_is_waited_for,
+    quota_verify_starts_meridian,
     meridian_does_not_inherit_claude_settings,
     meridian_keeps_your_own_model_pins,
     server_does_not_hold_the_caller_folder,

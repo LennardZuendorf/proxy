@@ -50,7 +50,7 @@ A, plus the supervisor the decision already requires.
 - **`rproxy ensure`:** returns at once when the server is ready; otherwise starts it and waits. Exit 0 when ready. Non-zero with one line on stderr when stopped on purpose or failed. Safe under concurrent callers (reuses the `start` operations lock).
 - **Stop intent:** `rproxy stop` writes a marker beside the control socket, holding the boot ID. `ensure` obeys it. `start` and `restart` clear it. A marker from an earlier boot is ignored.
 - **Plugins:** ensure at load and before each primary request (cheap when running). A failure warns and lets the request proceed.
-- **Claude Code:** Connect adds a `SessionStart` hook running `rproxy ensure`, silent on stdout, exit 0 always. Connect has no removal command today; removing the hook means restoring the previewed block by hand. Flagged below.
+- **Claude Code:** Connect adds a `SessionStart` hook running `rproxy ensure`, silent on stdout. On failure it exits 2, which shows the reason and still opens the session. Connect has no removal command today; removing the hook means restoring the previewed block by hand. Flagged below.
 - **Codex:** check whether the provider auth command runs before the first request; record the answer in the decision.
 - **Meridian at setup:** new control operation asks the daemon to ensure Meridian, so the daemon stays its only owner. `provider connect`, `models` and `settings` use it.
 - **External Meridian gone:** on a refused connection, restart it and send once more. Nothing reached upstream, so this cannot spend twice.
@@ -66,3 +66,8 @@ The decision lists plugin *load* as the plugin trigger. This adds a check before
 
 1. Approach A, or B (reverses a decision).
 2. Is an `rproxy` command to remove the Claude Code hook wanted? #40 says removal restores the previous configuration.
+
+## Shape changes
+
+- `decisions/self-starting-server.md`: the plugin check before each request, the Codex result and the upgrade limit.
+- `plan.md`: the self-starting server row.

@@ -375,12 +375,21 @@ mod unix {
         };
         socket.set_read_timeout(Some(Duration::from_secs(2)))?;
         socket.set_write_timeout(Some(Duration::from_secs(2)))?;
-        socket.write_all(&[op])?;
         let mut reply = [0];
-        match socket.read_exact(&mut reply) {
+        match socket
+            .write_all(&[op])
+            .and_then(|()| socket.read_exact(&mut reply))
+        {
             Ok(()) => Ok(Some(reply[0])),
             // A server that is leaving closes without an answer.
-            Err(e) if e.kind() == ErrorKind::UnexpectedEof => Ok(None),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe
+                ) =>
+            {
+                Ok(None)
+            }
             // One that is stopping or restarting its server answers late.
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                 Ok(Some(b'B'))
@@ -641,7 +650,10 @@ mod unix {
                 start(&paths, false)
             }
             "start" => {
-                forget_paid(&paths);
+                // A running server keeps what it learned, in memory and on disk.
+                if query(&paths, b'?')? != Some(b'R') {
+                    forget_paid(&paths);
+                }
                 forget_stop(&paths)?;
                 start(&paths, true)
             }

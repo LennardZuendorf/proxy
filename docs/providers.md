@@ -4,7 +4,7 @@
 
 Choose which account should serve your requests. Each recipe stands alone.
 Replace uppercase model IDs with exact IDs your account supports. After
-mapping a model, run `rproxy start` if stopped, then [connect an agent](agents.md).
+mapping a model, [connect an agent](agents.md). It starts the server when it needs it.
 
 | Account | Authentication | Allowance visible to Proxy |
 | --- | --- | --- |
@@ -23,8 +23,9 @@ After changing keys, let streams finish and run `rproxy restart` from that shell
 
 ## Claude via Meridian
 
-Follow step 1 of the [quick start](../README.md#quick-start) to sign in and
-start [Meridian](https://github.com/rynfar/meridian#quick-start). The default
+Follow step 1 of the [quick start](../README.md#quick-start) to install
+[Meridian](https://github.com/rynfar/meridian#quick-start) and sign in. Proxy
+starts it when it needs it. The default
 addresses are `127.0.0.1:3456` for Meridian and `127.0.0.1:8788` for Proxy.
 Set `MERIDIAN_API_KEY` for a protected gateway. Use `MERIDIAN_ADDR` and
 `PROXY_ADDR` for custom numeric loopback addresses such as `127.0.0.1:8789`.
