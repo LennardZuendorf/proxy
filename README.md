@@ -6,7 +6,7 @@
 
 [![release](https://img.shields.io/github/v/release/LennardZuendorf/proxy?sort=semver&label=release&labelColor=2A2A30&color=FF7AC6)](https://github.com/LennardZuendorf/proxy/releases/latest)
 [![ci](https://img.shields.io/github/actions/workflow/status/LennardZuendorf/proxy/ci.yml?branch=main&label=ci&labelColor=2A2A30)](https://github.com/LennardZuendorf/proxy/actions/workflows/ci.yml)
-[![license: MIT](https://img.shields.io/badge/license-MIT-5C5C66?labelColor=2A2A30)](LICENSE)
+[![license: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-5C5C66?labelColor=2A2A30)](LICENSE)
 
 [Install](#install) · [Quick start](#quick-start) · [Agents](#coding-agents) · [Providers](#model-providers) · [Routing](#tiers-and-routes)
 
@@ -219,5 +219,5 @@ is in [docs/spec](docs/spec/README.md).
 
 ## License
 
-[MIT](LICENSE). If you distribute builds, include the dependency notices that
+[Apache-2.0](LICENSE). If you distribute builds, include the dependency notices that
 [the notices script](scripts/third-party-notices.py) generates for each target.
