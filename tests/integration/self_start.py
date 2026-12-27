@@ -1,4 +1,5 @@
 """Run python3 tests/integration/self_start.py target/debug/rproxy on Unix."""
+import http.client
 import json
 import os
 import signal
@@ -6,10 +7,10 @@ import socket
 import subprocess
 import sys
 import tempfile
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
-from meridian_lifecycle import MODEL, alive, install_fixture, pids, routed, unused_ports, wait_for
+from meridian_lifecycle import MODEL, alive, install_fixture, pids, routed, running, unused_ports, wait_for
 
 
 @contextmanager
@@ -160,7 +161,55 @@ def route_commands_start_the_server(binary):
             pass
 
 
+def setup_starts_meridian(binary):
+    with profile(binary) as (state, env, cmd, port):
+        (state / "rproxy" / "settings.json").write_text(json.dumps({"version": 1, "connections": {}, "routes": {}}))
+        rows = json.loads(ok(cmd("models", "--json")).stdout)
+        assert "available" in json.dumps(rows) and MODEL in json.dumps(rows), rows
+        [owned] = pids(state)
+        ok(cmd("stop"))
+        assert not alive(owned), "the daemon did not own the Meridian it started"
+        # A server stopped on purpose stays stopped.
+        assert "unreachable" in ok(cmd("models", "--json")).stdout
+        assert len(pids(state)) == 1
+
+
+def external_meridian_death_costs_no_request(binary):
+    with profile(binary) as (state, env, cmd, port):
+        upstream = env["MERIDIAN_ADDR"].split(":")[1]
+        with running([str(state / "meridian")], {**env, "MERIDIAN_PORT": upstream}) as external:
+            wait_for((state / "ready").exists, external, "external Meridian")
+            ok(cmd("ensure"))
+            assert routed(port) == external.pid
+            external.terminate()
+            external.wait(5)
+            replacement = routed(port)
+            assert replacement not in (None, external.pid), "the first request after the loss failed"
+
+
+def meridian_found_without_path(binary):
+    with profile(binary) as (state, env, cmd, port):
+        folder = state / ".npm-global" / "bin"
+        folder.mkdir(parents=True)
+        (state / "meridian").rename(folder / "meridian")
+        ok(cmd("ensure", PATH="/usr/bin:/bin"))
+        assert routed(port) == pids(state)[0]
+
+
+def missing_meridian_keeps_other_routes(binary):
+    with profile(binary) as (state, env, cmd, port):
+        (state / "meridian").unlink()
+        ok(cmd("ensure", PATH="/usr/bin:/bin"))
+        with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as conn:
+            conn.request("GET", "/v1/models")
+            assert conn.getresponse().status == 200
+
+
 CASES = [
+    setup_starts_meridian,
+    external_meridian_death_costs_no_request,
+    meridian_found_without_path,
+    missing_meridian_keeps_other_routes,
     claude_connect_adds_one_startup_hook,
     route_commands_start_the_server,
     ensure_starts_a_stopped_server,

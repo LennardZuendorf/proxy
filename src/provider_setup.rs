@@ -27,24 +27,6 @@ pub struct ProviderDiscovery {
     cli_present: bool,
 }
 
-fn executable(name: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|path| {
-        std::env::split_paths(&path).any(|p| {
-            let file = p.join(name);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                file.metadata()
-                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-            }
-            #[cfg(not(unix))]
-            {
-                file.is_file()
-            }
-        })
-    })
-}
-
 /// A bare family name, or a `claude-` model ID that carries it.
 pub(crate) fn in_family(id: &str, family: &str) -> bool {
     let mut parts = id.split('-');
@@ -118,7 +100,7 @@ pub async fn discover(requested: Option<Provider>) -> Result<Vec<ProviderDiscove
         let client = Client::builder(TokioExecutor::new())
             .retry_canceled_requests(false)
             .build_http();
-        let (status, models) = match meridian::catalog(&client, addr, key.as_ref()).await {
+        let (status, models) = match meridian::catalog_starting(&client, addr, key.as_ref()).await {
             Ok(v) if v.is_empty() => ("empty", v),
             Ok(v) => ("available", v),
             Err(e)
@@ -132,7 +114,7 @@ pub async fn discover(requested: Option<Provider>) -> Result<Vec<ProviderDiscove
             Err(e) if e.kind() == io::ErrorKind::InvalidData => ("invalid_catalog", vec![]),
             Err(_) => ("unreachable", vec![]),
         };
-        let cli_present = executable("meridian");
+        let cli_present = meridian::executable().is_some();
         let detected = cli_present || matches!(status, "available" | "empty");
         let suggestions = meridian_suggestions(&models);
         rows.push(ProviderDiscovery {
@@ -195,7 +177,7 @@ fn show(rows: &[ProviderDiscovery]) -> Result<()> {
         if r.id == Provider::Meridian && r.cli_present && r.status == "unreachable" {
             let addr = address("MERIDIAN_ADDR", "127.0.0.1:3456")?;
             println!(
-                "Meridian is unreachable at {addr}. Start meridian in a second terminal and retry rproxy provider connect meridian."
+                "Meridian is unreachable at {addr}. Run meridian to see why it does not start, then retry rproxy provider connect meridian."
             );
             if addr.to_string() != "127.0.0.1:3456" {
                 println!(

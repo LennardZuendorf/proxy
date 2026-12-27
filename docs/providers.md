@@ -62,7 +62,8 @@ meridian profile add personal --chatgpt
 meridian profile list
 ```
 
-Start Meridian with the account enabled. In a second terminal, configure a
+Proxy starts Meridian when it needs it. If your Meridian needs options of its
+own to enable the account, start `meridian` yourself first. Then configure a
 single GPT target. This shape also works with the [Codex profile](agents.md#codex-cli).
 
 ```sh

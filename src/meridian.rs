@@ -1,7 +1,9 @@
 use std::{
+    env,
     error::Error,
     io,
     net::SocketAddr,
+    path::{Path, PathBuf},
     process::Stdio,
     time::{Duration, SystemTime},
 };
@@ -12,6 +14,7 @@ use axum::{
 };
 use serde_json::Value;
 use tokio::{
+    net::TcpStream,
     process::{Child, Command},
     time::{sleep, timeout},
 };
@@ -194,6 +197,58 @@ pub(crate) async fn usage(
     timeout(USAGE_TIMEOUT, read).await.unwrap_or(Err(FAILED))
 }
 
+/// Where `meridian` is installed. A server started by the menu bar app or another
+/// desktop program can have a PATH without the folders package managers use.
+pub(crate) fn executable() -> Option<PathBuf> {
+    let home = env::var_os("HOME").map(PathBuf::from);
+    env::var_os("PATH")
+        .iter()
+        .flat_map(env::split_paths)
+        .chain(["/opt/homebrew/bin".into(), "/usr/local/bin".into()])
+        .chain(
+            home.iter()
+                .flat_map(|home| [".npm-global/bin", ".local/bin"].map(|folder| home.join(folder))),
+        )
+        .map(|folder| folder.join("meridian"))
+        .find(|candidate| runnable(candidate))
+}
+
+fn runnable(file: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        file.is_file()
+    }
+}
+
+/// Whether nothing listens where Meridian was.
+pub(crate) async fn gone(addr: SocketAddr) -> bool {
+    matches!(
+        timeout(PROBE_TIMEOUT, TcpStream::connect(addr)).await,
+        Ok(Err(error)) if error.kind() == io::ErrorKind::ConnectionRefused
+    )
+}
+
+/// The catalog, after asking the server to start Meridian when nothing listens.
+pub(crate) async fn catalog_starting(
+    client: &HttpClient,
+    addr: SocketAddr,
+    key: Option<&HeaderValue>,
+) -> io::Result<Vec<String>> {
+    let first = catalog(client, addr, key).await;
+    let refused = matches!(&first, Err(e) if e.kind() == io::ErrorKind::ConnectionRefused);
+    // The server keeps the Meridian it starts. Without one to start, do not start a server.
+    if refused && executable().is_some() && crate::service::ensure_meridian().await {
+        return catalog(client, addr, key).await;
+    }
+    first
+}
+
 pub async fn prepare(
     client: &HttpClient,
     addr: SocketAddr,
@@ -209,7 +264,17 @@ pub async fn prepare(
         Err(error) => return Err(error),
     }
 
-    let mut command = Command::new("meridian");
+    let found = executable();
+    let program = found.clone().unwrap_or_else(|| "meridian".into());
+    let mut command = Command::new(program);
+    // Meridian is a Node script, and `node` normally sits beside it.
+    if let Some(folder) = found.as_deref().and_then(Path::parent) {
+        let path = env::var_os("PATH").unwrap_or_default();
+        let folders = std::iter::once(folder.to_owned()).chain(env::split_paths(&path));
+        if let Ok(path) = env::join_paths(folders) {
+            command.env("PATH", path);
+        }
+    }
     command
         .env("MERIDIAN_HOST", addr.ip().to_string())
         .env("MERIDIAN_PORT", addr.port().to_string())

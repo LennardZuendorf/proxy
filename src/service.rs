@@ -238,7 +238,11 @@ mod unix {
             self.ready.store(true, Ordering::Release);
         }
 
-        pub async fn serve(&self, status: &crate::status::StatusStore) -> io::Result<()> {
+        pub async fn serve(
+            &self,
+            status: &crate::status::StatusStore,
+            meridian: &crate::EnsureMeridian,
+        ) -> io::Result<()> {
             loop {
                 let (mut client, _) = self.listener.accept().await?;
                 let Ok(Ok(op)) =
@@ -268,6 +272,16 @@ mod unix {
                             b'B'
                         };
                         let _ = client.write_u8(state).await;
+                    }
+                    b'M' => {
+                        // Meridian can take long to start. Keep answering others meanwhile.
+                        let meridian = meridian.clone();
+                        tokio::spawn(async move {
+                            let (reply, result) = tokio::sync::oneshot::channel();
+                            let ready = meridian.send(reply).await.is_ok()
+                                && matches!(result.await, Ok(Ok(())));
+                            let _ = client.write_u8(if ready { b'Y' } else { b'N' }).await;
+                        });
                     }
                     b'Q' => {
                         let _ = client.write_u8(b'Q').await;
@@ -439,6 +453,22 @@ mod unix {
         Ok(())
     }
 
+    /// Have the server of this profile run with Meridian. False when it cannot,
+    /// for example after `rproxy stop`.
+    pub async fn ensure_meridian() -> bool {
+        tokio::task::spawn_blocking(|| {
+            dispatch("ensure")?;
+            let mut socket = BlockingStream::connect(&Paths::new()?.socket)?;
+            socket.set_read_timeout(Some(START_WAIT))?;
+            socket.write_all(b"M")?;
+            let mut reply = [0];
+            socket.read_exact(&mut reply)?;
+            io::Result::Ok(reply[0] == b'Y')
+        })
+        .await
+        .is_ok_and(|ready| ready.unwrap_or(false))
+    }
+
     pub async fn command(action: &str) -> Result<(), Box<dyn std::error::Error>> {
         if action == "status" {
             return super::show_status(false).await;
@@ -449,7 +479,12 @@ mod unix {
 }
 
 #[cfg(unix)]
-pub use unix::{Control, command, hold_signals, running};
+pub use unix::{Control, command, ensure_meridian, hold_signals, running};
+
+#[cfg(not(unix))]
+pub async fn ensure_meridian() -> bool {
+    false
+}
 
 #[cfg(not(unix))]
 pub struct Control;
@@ -460,7 +495,11 @@ impl Control {
         Ok(Self)
     }
     pub fn ready(&self) {}
-    pub async fn serve(&self, _: &crate::status::StatusStore) -> std::io::Result<()> {
+    pub async fn serve(
+        &self,
+        _: &crate::status::StatusStore,
+        _: &crate::EnsureMeridian,
+    ) -> std::io::Result<()> {
         std::future::pending().await
     }
 }

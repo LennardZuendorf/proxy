@@ -68,16 +68,15 @@ This example connects Claude to Oh My Pi (OMP). You need OMP, Claude Code, Node.
 later and a Claude account. [Meridian](https://github.com/rynfar/meridian#quick-start)
 links Proxy to your Claude login. For another account, [choose a provider](#model-providers).
 
-**1. Start Meridian.** Skip the login if Claude is already signed in. Leave Meridian
-running in this terminal.
+**1. Install Meridian and sign in.** Skip the login if Claude is already signed in. Proxy
+starts Meridian when it needs it.
 
 ```sh
 npm install -g @rynfar/meridian
 claude auth login
-meridian
 ```
 
-**2. Map a model.** In another terminal, list what your account offers.
+**2. Map a model.** List what your account offers.
 
 ```sh
 rproxy models
@@ -130,7 +129,7 @@ you started yourself keeps running.
 
 | Provider | Sign in with |
 | --- | --- |
-| [Claude via Meridian](docs/providers.md#claude-via-meridian) | `claude auth login`, then `meridian` |
+| [Claude via Meridian](docs/providers.md#claude-via-meridian) | `claude auth login` |
 | [ChatGPT via Meridian](docs/providers.md#chatgpt-via-meridian) | A Meridian ChatGPT profile |
 | [ChatGPT, built in](docs/providers.md#built-in-chatgpt-login) | `rproxy login chatgpt` on macOS, `CHATGPT_ACCESS_TOKEN` on Linux |
 | [Ollama Cloud](docs/providers.md#ollama-cloud-and-opencode-go) | `OLLAMA_API_KEY` |

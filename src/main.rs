@@ -77,7 +77,7 @@ struct Proxy {
 
 impl Proxy {
     async fn ready_meridian(&self) -> Result<(), StatusCode> {
-        if self.meridian_verified.load(Ordering::Acquire) {
+        if self.meridian_verified.load(Ordering::Acquire) && !meridian::gone(self.meridian).await {
             return Ok(());
         }
         let (reply, result) = oneshot::channel();
@@ -172,10 +172,14 @@ fn explained(result: Result<(), Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+pub(crate) type EnsureMeridian = mpsc::Sender<oneshot::Sender<Result<(), StatusCode>>>;
+
 async fn run(
     owned: &mut Option<tokio::process::Child>,
     control: &service::Control,
     status: status::StatusStore,
+    ensure_meridian: EnsureMeridian,
+    mut requests: mpsc::Receiver<oneshot::Sender<Result<(), StatusCode>>>,
 ) -> Result<(), Box<dyn Error>> {
     let listen = address("PROXY_ADDR", "127.0.0.1:8788")?;
     let meridian = address("MERIDIAN_ADDR", MERIDIAN_ADDR)?;
@@ -214,7 +218,6 @@ async fn run(
             Err(error) => return Err(error.into()),
         }
     }
-    let (ensure_meridian, mut requests) = mpsc::channel(16);
     let sessions = (|| -> io::Result<_> {
         let session_path = settings::path()?.with_file_name("session-routes.json");
         std::fs::create_dir_all(
@@ -279,7 +282,9 @@ async fn run(
             }
             Some(reply) = requests.recv() => {
                 if reply.is_closed() { continue; }
-                let ready = if proxy.meridian_verified.load(Ordering::Acquire) {
+                let ready = if proxy.meridian_verified.load(Ordering::Acquire)
+                    && !meridian::gone(meridian).await
+                {
                     Ok(())
                 } else {
                     // Startup owns the child even when an edit adds the first Meridian route.
@@ -418,11 +423,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let control = service::Control::bind()?;
     let status = status::StatusStore::default();
     let mut owned = None;
+    let (ensure_meridian, requests) = mpsc::channel(16);
     let result = tokio::select! {
         biased;
         _ = shutdown => Ok(()),
-        result = control.serve(&status) => result.map_err(Into::into),
-        result = run(&mut owned, &control, status.clone()) => result,
+        result = control.serve(&status, &ensure_meridian) => result.map_err(Into::into),
+        result = run(&mut owned, &control, status.clone(), ensure_meridian.clone(), requests) => result,
     };
     if let Some(mut child) = owned {
         meridian::stop(&mut child).await?;
