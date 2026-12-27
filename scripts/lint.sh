@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Static checks, the same in CI and `task lint`: cargo fmt and clippy, the menu bar UI type
-# check and bundle, shell and workflow syntax, and a scan of HEAD for committed credentials.
+# check and bundle, shell and workflow syntax, and a credential scan of HEAD (locally also of the
+# working tree).
 # MENU=false leaves out the menu bar crate.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -43,6 +44,7 @@ else
 fi
 
 run ./scripts/secret-scan.sh
+if [ -z "${GITHUB_ACTIONS:-}" ]; then run ./scripts/secret-scan.sh --worktree; fi
 
 if [ "$fail" != 0 ]; then
   printf 'xx lint FAILED\n' >&2
