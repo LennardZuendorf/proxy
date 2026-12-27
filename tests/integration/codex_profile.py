@@ -222,7 +222,7 @@ class Upstream(BaseHTTPRequestHandler):
         self.wfile.writelines(events[1:])
 
 
-def run_wire(binary, codex):
+def run_wire(binary, codex, started_by_codex=False):
     with tempfile.TemporaryDirectory(prefix='rproxy-codex-wire ') as tmp, LoopbackServer(
             ('127.0.0.1', 0), Upstream) as upstream:
         root = Path(tmp)
@@ -250,21 +250,27 @@ def run_wire(binary, codex):
                           f'(allow network-outbound (remote ip "localhost:{destination}")){extra}')
                 return [str(mac_sandbox), '-p', policy, *command]
 
-            gateway = subprocess.Popen(loopback_command(upstream.server_port, [binary]), cwd=tmp,
-                env={**env, 'CHATGPT_API_BASE': f'http://127.0.0.1:{upstream.server_port}',
-                     'CHATGPT_ACCESS_TOKEN': 'fixture-token', 'CHATGPT_ACCOUNT_ID': 'fixture-account'},
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            for _ in range(120):
-                with socket.socket() as check:
-                    if check.connect_ex(('127.0.0.1', port)) == 0:
-                        break
-                assert gateway.poll() is None, gateway.stdout.read()
-                time.sleep(.05)
+            provider = {'CHATGPT_API_BASE': f'http://127.0.0.1:{upstream.server_port}',
+                        'CHATGPT_ACCESS_TOKEN': 'fixture-token', 'CHATGPT_ACCOUNT_ID': 'fixture-account'}
+            if started_by_codex:
+                # The profile's auth command starts the server, which inherits these.
+                env = {**env, **provider}
             else:
-                raise RuntimeError('rproxy fixture failed to bind')
+                gateway = subprocess.Popen(loopback_command(upstream.server_port, [binary]), cwd=tmp,
+                    env={**env, **provider}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                for _ in range(120):
+                    with socket.socket() as check:
+                        if check.connect_ex(('127.0.0.1', port)) == 0:
+                            break
+                    assert gateway.poll() is None, gateway.stdout.read()
+                    time.sleep(.05)
+                else:
+                    raise RuntimeError('rproxy fixture failed to bind')
             tool_sandbox = 'danger-full-access' if mac_sandbox.is_file() else 'read-only'
             policy = f'(deny file-write* (literal {json.dumps(str(marker))}))'
-            result = subprocess.run(loopback_command(port, [codex,
+            # The network sandbox would also cut off a server that Codex starts.
+            confine = (lambda _, command, __: command) if started_by_codex else loopback_command
+            result = subprocess.run(confine(port, [codex,
                 '-c', 'approval_policy="never"', 'exec', '--ephemeral', '--profile', 'rproxy',
                 '--sandbox', tool_sandbox, '--skip-git-repo-check', '--json',
                 'Read the temporary marker.txt with the shell, then report that you read it.'], policy),
@@ -288,9 +294,14 @@ def run_wire(binary, codex):
             if gateway is not None:
                 gateway.terminate()
                 gateway.wait(timeout=5)
+            if started_by_codex:
+                subprocess.run([binary, 'stop'], env=env, capture_output=True, timeout=30)
             upstream.shutdown()
             thread.join()
-    print('Codex Responses streamed tool call and encrypted reasoning replay passed through rproxy')
+    if started_by_codex:
+        print('Codex started a stopped rproxy before its first request')
+    else:
+        print('Codex Responses streamed tool call and encrypted reasoning replay passed through rproxy')
 
 
 if __name__ == '__main__':
@@ -302,3 +313,5 @@ if __name__ == '__main__':
     check_install(binary)
     if args.codex:
         run_wire(binary, str(args.codex.resolve()))
+        if not Path('/usr/bin/sandbox-exec').is_file():
+            run_wire(binary, str(args.codex.resolve()), started_by_codex=True)

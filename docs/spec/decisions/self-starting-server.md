@@ -15,6 +15,6 @@ updated: 2026-12-27
 
 **Client triggers:** OMP, OpenCode and Pi use their plugin load, and check again before requests. Claude Code uses a `SessionStart` hook, which finishes before the first prompt is sent. Codex uses its provider auth command, which it runs and waits for before the first request.
 
-**Limit:** a client connected by hand, without a trigger, needs one earlier touchpoint after a reboot.
+**Limit:** a client without a trigger needs one earlier touchpoint after a reboot. That is a client wired by hand, or OMP or OpenCode set up with Connect rather than `rproxy install`.
 
 See [product](../product.md) and [tech](../tech.md).

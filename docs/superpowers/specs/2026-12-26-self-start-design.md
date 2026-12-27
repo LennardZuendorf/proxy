@@ -26,7 +26,7 @@ Read from code: `provider connect`, `models` and `settings` only probe Meridian.
 
 ## Goals
 
-1. After `rproxy install <client>` or Connect, the first prompt works with nothing started by hand, also after a reboot.
+1. After `rproxy install <client>`, or Connect for Claude Code, the first prompt works with nothing started by hand, also after a reboot. Connect for OMP or OpenCode writes a static entry with no trigger.
 2. Setup needs no `meridian` terminal.
 3. A crash of the server or Meridian recovers without the user.
 4. `rproxy stop` stays in effect until `rproxy start` or a reboot.

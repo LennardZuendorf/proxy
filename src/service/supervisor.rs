@@ -209,6 +209,11 @@ pub async fn run() -> io::Result<()> {
                         let _ = client.write_u8(b'Q').await;
                         break;
                     }
+                    // Without a server there is nothing to protect from an upgrade.
+                    b'U' if server.child.is_none() => {
+                        let _ = client.write_u8(b'Y').await;
+                        break;
+                    }
                     b'R' => {
                         if server.state == State::Failed {
                             server.crashes.clear();

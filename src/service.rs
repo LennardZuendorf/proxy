@@ -706,7 +706,16 @@ mod unix {
             socket.set_read_timeout(Some(START_WAIT))?;
             socket.write_all(b"M")?;
             let mut reply = [0];
-            socket.read_exact(&mut reply)?;
+            socket.read_exact(&mut reply).map_err(|e| {
+                // A server from before this operation closes without an answer.
+                if e.kind() == ErrorKind::UnexpectedEof {
+                    io::Error::other(
+                        "The running rproxy is from an earlier release. Run rproxy stop, then rproxy start.",
+                    )
+                } else {
+                    e
+                }
+            })?;
             Ok(reply[0] == b'Y')
         })
         .await

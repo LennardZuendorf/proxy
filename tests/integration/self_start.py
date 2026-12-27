@@ -154,6 +154,13 @@ def server_that_hangs_up_is_waited_for(binary):
             ok(cmd("ensure"))
 
 
+def old_server_is_named_when_it_cannot_start_meridian(binary):
+    with profile(binary) as (state, env, cmd, port):
+        with older_server(env, busy=True):
+            result = ok(cmd("models", "--json"))
+            assert "earlier release" in result.stderr and "rproxy stop" in result.stderr, result.stderr
+
+
 def quota_verify_starts_meridian(binary):
     with profile(binary) as (state, env, cmd, port):
         (state / "rproxy" / "settings.json").write_text(json.dumps(
@@ -403,6 +410,9 @@ def repeated_crashes_stop_at_the_cap(binary):
         assert failed["last_failure"]["code"] == "restart_limit" and failed["can_start"] is True, failed
         refused = cmd("ensure")
         assert refused.returncode != 0 and "rproxy start" in refused.stderr, refused
+        # A server that gave up serves nothing, so a newer release may replace it.
+        assert ask(env, b"U") == b"Y"
+        eventually(lambda: "stopped" in cmd("status").stdout, "the failed server to leave")
         ok(cmd("start"))
         assert routed(port)
 
@@ -495,6 +505,7 @@ def newer_binary_leaves_a_busy_server(binary):
 
 
 CASES = [
+    old_server_is_named_when_it_cannot_start_meridian,
     server_that_hangs_up_is_waited_for,
     quota_verify_starts_meridian,
     meridian_does_not_inherit_claude_settings,
