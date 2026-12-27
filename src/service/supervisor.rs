@@ -1,7 +1,7 @@
 //! Keeps one server process running. It owns the profile's lock and control
 //! socket, so both outlive a crash of the server, which listens on a socket of
 //! its own and runs in its own process group together with its Meridian.
-use super::unix::{Control, Paths};
+use super::unix::{Control, Paths, version};
 use crate::{
     connect::stable_executable,
     status::{FailureCode, State, millis},
@@ -75,15 +75,10 @@ impl Server {
     }
 
     fn report(&self) -> serde_json::Value {
-        let version: Vec<u64> = env!("CARGO_PKG_VERSION")
-            .split(['.', '-'])
-            .take(3)
-            .filter_map(|part| part.parse().ok())
-            .collect();
         let mut report = json!({
             "protocol": 1,
             "supervised": true,
-            "version": version,
+            "version": version(),
             "generation": self.generation,
             "state": self.state,
             "can_start": self.state == State::Failed,

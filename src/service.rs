@@ -444,6 +444,15 @@ mod unix {
         })
     }
 
+    /// This release, as the report of a supervised server carries it.
+    pub(super) fn version() -> Vec<u64> {
+        env!("CARGO_PKG_VERSION")
+            .split(['.', '-'])
+            .take(3)
+            .filter_map(|part| part.parse().ok())
+            .collect()
+    }
+
     /// Whether the supervisor that answers is of an earlier release than this command.
     fn outdated(paths: &Paths) -> io::Result<bool> {
         let mut socket = match BlockingStream::connect(&paths.socket) {
@@ -461,16 +470,10 @@ mod unix {
         let Ok(report) = serde_json::from_slice::<serde_json::Value>(&report) else {
             return Ok(false);
         };
-        let number = |text: &str| text.parse::<u64>().unwrap_or(0);
-        let mine: Vec<_> = env!("CARGO_PKG_VERSION")
-            .split(['.', '-'])
-            .take(3)
-            .map(number)
-            .collect();
         let theirs = report["version"]
             .as_array()
             .map(|parts| parts.iter().filter_map(serde_json::Value::as_u64).collect());
-        Ok(theirs.is_some_and(|theirs: Vec<u64>| theirs < mine))
+        Ok(theirs.is_some_and(|theirs: Vec<u64>| theirs < version()))
     }
 
     /// Stop an idle server of an earlier release, so that `start` replaces it.
