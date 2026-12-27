@@ -2,7 +2,8 @@
 
 [Proxy](../README.md) · [Providers](providers.md) · [Routing](routing.md) · [Upgrade](upgrade.md)
 
-First [map a model](providers.md) and run `rproxy start`. Examples use
+First [map a model](providers.md). Agents set up here start the server themselves
+when they need it. Examples use
 `genius` on Claude through Meridian unless noted. Substitute your mapped
 name. The [OMP](#oh-my-pi), [OpenCode](#opencode) and [Pi](#pi) plugins list
 your mapped names. [Claude Code](#claude-code) uses [Connect](#static-connect).
@@ -87,6 +88,12 @@ Connect lists the routes whose targets all speak Messages. A ChatGPT target
 anywhere on a route, even in its saving list, makes the route
 Responses-only, so Claude Code cannot use it. Use a separate Claude route.
 
+On macOS and Linux, Connect also adds a `SessionStart` hook that runs
+`rproxy ensure`, so the server is up before your first prompt. To stop using
+Proxy with Claude Code, delete that hook and the values Connect set from
+`settings.json`. A [command that does this](https://github.com/LennardZuendorf/proxy/issues/82)
+is planned.
+
 ## Codex CLI
 
 The profile selects a single model.
@@ -104,7 +111,8 @@ Check the route and loopback URL in the dry run. The installer keeps the
 previous qualifying route, then prefers `genius`, then the first eligible
 route. It writes `rproxy.config.toml` in `$CODEX_HOME` (default `~/.codex`).
 The profile uses Responses over HTTP and disables WebSockets, web search
-and remote compaction.
+and remote compaction. On macOS and Linux its provider auth command runs
+`rproxy ensure`, so Codex starts the server before its first request.
 
 Launch `codex --profile rproxy`. Check the selected model and ask for
 `PROXY_OK` (**may cost money**). Run the installer again after changing
@@ -115,7 +123,8 @@ the route or gateway address. Start a new session when changing models.
 Run `rproxy settings` and choose **c**, then select **1** for OMP, **2**
 for OpenCode or **3** for Claude Code. Review the proposed changes, press
 **y** to apply and **q** to quit. Restart the agent and use its model list
-above to verify.
+above to verify. A static OMP or OpenCode entry does not start the server;
+the plugins and the Claude Code hook do.
 
 | Agent | Usual file |
 | --- | --- |
@@ -150,7 +159,7 @@ and `chatgpt` as in [built-in login](providers.md#built-in-chatgpt-login).
 
 | Symptom | Check |
 | --- | --- |
-| Connection refused | Run `rproxy status`, then `rproxy start` if stopped. Keep `PROXY_ADDR` consistent across the agent, installer and server. |
+| Connection refused | Run `rproxy status`, then `rproxy start` if stopped. An explicit `rproxy stop` keeps agents from starting it until then. Keep `PROXY_ADDR` consistent across the agent, installer and server. |
 | No models | Run `rproxy aliases`. Map an empty tier. Reload the plugin or repeat Connect. |
 | Only some routes appear | Check the route protocol with `rproxy aliases --catalog`, then [refresh the plugin](upgrade.md#refresh-your-agents). |
 | Plugin cannot run Proxy | Check `command -v rproxy`. Reinstall the plugin from the desired binary. It records an absolute path. |

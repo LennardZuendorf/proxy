@@ -90,12 +90,12 @@ list uses a different one.
 rproxy alias set genius --primary meridian/sonnet
 rproxy install omp --dry-run
 rproxy install omp </dev/null
-rproxy start
 omp models list
 ```
 
 `</dev/null` skips the setup wizard, because `genius` is already mapped. Expect
-`rproxy is running` and a `genius` row under `rproxy` in OMP. If it is missing, see
+a `genius` row under `rproxy` in OMP. The plugin starts the server, so there is
+nothing to start by hand. If it is missing, see
 [troubleshooting](docs/agents.md#troubleshooting).
 
 **3. Send a prompt.** This uses your allowance and **may cost money**. Check your
@@ -105,8 +105,9 @@ provider's overage settings first. An empty directory keeps project context out 
 omp -p --model rproxy/genius 'Reply with PROXY_OK'
 ```
 
-`PROXY_OK` in the reply means the whole path works. Run `rproxy stop` to stop Proxy. A
-Meridian process you started yourself keeps running.
+`PROXY_OK` in the reply means the whole path works. Run `rproxy stop` to stop Proxy. It
+stays stopped until you run `rproxy start` or restart your machine. A Meridian process
+you started yourself keeps running.
 
 ## Coding agents
 

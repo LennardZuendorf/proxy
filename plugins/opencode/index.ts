@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { Model, Plugin, Provider, Skill } from "@opencode/plugin";
+import { ensureServer } from "../omp/ensure";
 import { aliases } from "../omp/feed";
 import { routingHeaders, sessionHeaders } from "../omp/session";
 
@@ -9,7 +10,9 @@ const codingHeaders = ["x-opencode-session", "x-session-affinity", "x-session-id
 export default Plugin.define({
   id: "rproxy",
   async setup(ctx) {
-    const { gateway, rows } = aliases(ctx.options?.rproxyExecutable || "rproxy");
+    const executable = ctx.options?.rproxyExecutable || "rproxy";
+    const { gateway, rows } = aliases(executable);
+    void ensureServer(executable);
     if (!rows.length) console.warn("rproxy has no mapped aliases. Run rproxy provider connect to set one up.");
     const id = Provider.ID.make("rproxy");
     await ctx.provider.transform((editor) => {
@@ -85,6 +88,7 @@ export default Plugin.define({
         const protocol = url.pathname === "/v1/messages" ? "messages"
           : url.pathname === "/v1/responses" ? "responses" : undefined;
         if (!protocol) return;
+        await ensureServer(executable);
 
         const headers = request.headers;
         headers.set("x-meridian-agent", "opencode");

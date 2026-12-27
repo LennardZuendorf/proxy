@@ -108,7 +108,61 @@ def ensure_keeps_profiles_apart(binary):
         assert routed(port)
 
 
+def connect(cmd_env, binary):
+    result = subprocess.run([binary, "settings"], env=cmd_env, input="c\n3\ny\nq\n", text=True,
+                            capture_output=True, timeout=30)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    # With nothing to change there is no question, so the menu reads the "y" as a choice.
+    expected = "Error: Choose one of the displayed actions\n" if "Already connected." in result.stdout else ""
+    assert result.stderr == expected, result.stderr
+    return result.stdout
+
+
+def claude_connect_adds_one_startup_hook(binary):
+    with profile(binary) as (state, env, cmd, port):
+        env = {**env, "CLAUDE_CONFIG_DIR": str(state / "claude")}
+        settings = state / "claude" / "settings.json"
+        settings.parent.mkdir()
+        mine = {"hooks": [{"type": "command", "command": "echo mine"}]}
+        settings.write_text(json.dumps({"hooks": {"SessionStart": [mine]}}))
+        assert "SessionStart hook" in connect(env, binary)
+        first = settings.read_text()
+        groups = json.loads(first)["hooks"]["SessionStart"]
+        assert groups[0] == mine and len(groups) == 2, groups
+        assert "Already connected." in connect(env, binary)
+        assert settings.read_text() == first
+
+        # A connect for another listener replaces the hook rather than adding a second.
+        connect({**env, "PROXY_ADDR": "127.0.0.1:9"}, binary)
+        assert len(json.loads(settings.read_text())["hooks"]["SessionStart"]) == 2
+        connect(env, binary)
+
+        [command] = [hook["command"] for hook in json.loads(settings.read_text())["hooks"]["SessionStart"][1]["hooks"]]
+
+        def session_start():
+            result = subprocess.run(["sh", "-c", command], env={"PATH": env["PATH"], "HOME": env["HOME"],
+                                    "XDG_CONFIG_HOME": env["XDG_CONFIG_HOME"], "TEST_STATE": env["TEST_STATE"],
+                                    "MERIDIAN_ADDR": env["MERIDIAN_ADDR"]},
+                                    capture_output=True, text=True, timeout=90)
+            assert (result.returncode, result.stdout, result.stderr) == (0, "", ""), result
+
+        session_start()
+        assert routed(port)
+        ok(cmd("stop"))
+        session_start()
+        assert "stopped" in ok(cmd("status")).stdout
+
+
+def route_commands_start_the_server(binary):
+    with profile(binary) as (state, env, cmd, port):
+        ok(cmd("route", "explain", "genius"))
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
+            pass
+
+
 CASES = [
+    claude_connect_adds_one_startup_hook,
+    route_commands_start_the_server,
     ensure_starts_a_stopped_server,
     concurrent_ensure_gives_one_server,
     ensure_respects_stop_until_start,

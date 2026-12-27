@@ -83,6 +83,9 @@ def check_install(binary):
         config = tomllib.loads(first_profile.decode())
         assert config['model'] == 'alpha' and config['model_provider'] == PROVIDER
         provider = config['model_providers'][PROVIDER]
+        auth = provider.pop('auth')
+        assert auth['command'] == '/bin/sh' and auth['args'][0] == '-c', auth
+        assert "PROXY_ADDR='127.0.0.1:8788'" in auth['args'][1] and ' ensure' in auth['args'][1], auth
         assert provider == {
             'name': 'rproxy', 'base_url': 'http://127.0.0.1:8788/v1',
             'wire_api': 'responses', 'requires_openai_auth': False, 'supports_websockets': False,
@@ -99,6 +102,13 @@ def check_install(binary):
         config = tomllib.loads(target.read_text())
         assert config['model'] == 'genius'
         assert config['model_providers'][PROVIDER]['base_url'] == 'http://[::1]:8877/v1'
+        # A profile from before the startup command is still recognized and gains it.
+        current = target.read_text()
+        start, end = current.index(f'\n[model_providers.{PROVIDER}.auth]'), current.index(f'\n[model_providers.{PROVIDER}.capabilities]')
+        target.write_text(current[:start] + current[end:])
+        install(binary, {**env, 'PROXY_ADDR': '[::1]:8877'})
+        assert target.read_text() == current
+
         kept = target.read_bytes()
         configure(env, {'genius': route('seat'), 'smart': {'targets': []}, 'alpha': route('gpt', 'seat'),
                         'saver': {**route(), 'saving': route('seat')['targets']}})

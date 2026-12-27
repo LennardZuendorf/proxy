@@ -12,7 +12,7 @@ include = [
     "Cargo.lock", "rust-toolchain.toml", "examples/omp/models.yml",
     "assets/brand/**", "tests/**/*.py",
     "plugins/omp/package.json", "plugins/omp/index.ts", "plugins/omp/feed.ts",
-    "plugins/omp/session.ts",
+    "plugins/omp/session.ts", "plugins/omp/ensure.ts",
     "plugins/omp/skills/rproxy/SKILL.md", "plugins/opencode/package.json",
     "plugins/opencode/index.ts",
     "plugins/pi/package.json", "plugins/pi/index.ts",
