@@ -23,7 +23,8 @@ export default function rproxy(pi: ExtensionAPI) {
   // Pi emits session_start on startup and after replacing the active session.
   pi.on("session_start", async (_event, ctx) => {
     codingSession = ctx.sessionManager.getSessionId();
-    await ensureServer(executable);
+    // Only warm the server up: this session may use another provider.
+    void ensureServer(executable);
   });
   // Pi streams start synchronously. It waits for this hook before each model request.
   pi.on("before_provider_request", async (_event, ctx) => {

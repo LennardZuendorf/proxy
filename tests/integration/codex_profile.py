@@ -246,8 +246,11 @@ def run_wire(binary, codex, started_by_codex=False):
             def loopback_command(destination, command, extra=''):
                 if not mac_sandbox.is_file():
                     return command
+                allowed = f'(remote ip "localhost:{destination}")'
+                if destination == '*':
+                    allowed += ' (remote unix-socket)'  # The server's control socket.
                 policy = (f'(version 1)(allow default)(deny network-outbound)'
-                          f'(allow network-outbound (remote ip "localhost:{destination}")){extra}')
+                          f'(allow network-outbound {allowed}){extra}')
                 return [str(mac_sandbox), '-p', policy, *command]
 
             provider = {'CHATGPT_API_BASE': f'http://127.0.0.1:{upstream.server_port}',
@@ -268,9 +271,8 @@ def run_wire(binary, codex, started_by_codex=False):
                     raise RuntimeError('rproxy fixture failed to bind')
             tool_sandbox = 'danger-full-access' if mac_sandbox.is_file() else 'read-only'
             policy = f'(deny file-write* (literal {json.dumps(str(marker))}))'
-            # The network sandbox would also cut off a server that Codex starts.
-            confine = (lambda _, command, __: command) if started_by_codex else loopback_command
-            result = subprocess.run(confine(port, [codex,
+            # A server that Codex starts shares its sandbox and must still reach the provider.
+            result = subprocess.run(loopback_command('*' if started_by_codex else port, [codex,
                 '-c', 'approval_policy="never"', 'exec', '--ephemeral', '--profile', 'rproxy',
                 '--sandbox', tool_sandbox, '--skip-git-repo-check', '--json',
                 'Read the temporary marker.txt with the shell, then report that you read it.'], policy),
@@ -313,5 +315,4 @@ if __name__ == '__main__':
     check_install(binary)
     if args.codex:
         run_wire(binary, str(args.codex.resolve()))
-        if not Path('/usr/bin/sandbox-exec').is_file():
-            run_wire(binary, str(args.codex.resolve()), started_by_codex=True)
+        run_wire(binary, str(args.codex.resolve()), started_by_codex=True)
