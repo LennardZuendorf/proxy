@@ -662,8 +662,15 @@ mod unix {
             }
             "stop" => {
                 forget_paid(&paths);
-                remember_stop(&paths)?;
-                stop(&paths)
+                // Recorded first, so that no `ensure` starts it again in between.
+                let remembered = remember_stop(&paths);
+                stop(&paths)?;
+                remembered.map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!("Stopped, but a client may start it again: {e}"),
+                    )
+                })
             }
             "restart" => {
                 forget_paid(&paths);

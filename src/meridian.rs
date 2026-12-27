@@ -206,18 +206,26 @@ pub(crate) async fn usage(
     timeout(USAGE_TIMEOUT, read).await.unwrap_or(Err(FAILED))
 }
 
+/// Where package managers put `meridian` and `node`.
+fn package_folders() -> Vec<PathBuf> {
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let own = home
+        .iter()
+        .flat_map(|home| [".npm-global/bin", ".local/bin"].map(|folder| home.join(folder)));
+    ["/opt/homebrew/bin", "/usr/local/bin"]
+        .map(PathBuf::from)
+        .into_iter()
+        .chain(own)
+        .collect()
+}
+
 /// Where `meridian` is installed. A server started by the menu bar app or another
 /// desktop program can have a PATH without the folders package managers use.
 pub(crate) fn executable() -> Option<PathBuf> {
-    let home = env::var_os("HOME").map(PathBuf::from);
     env::var_os("PATH")
         .iter()
         .flat_map(env::split_paths)
-        .chain(["/opt/homebrew/bin".into(), "/usr/local/bin".into()])
-        .chain(
-            home.iter()
-                .flat_map(|home| [".npm-global/bin", ".local/bin"].map(|folder| home.join(folder))),
-        )
+        .chain(package_folders())
         .map(|folder| folder.join("meridian"))
         .find(|candidate| runnable(candidate))
 }
@@ -317,10 +325,12 @@ pub async fn prepare(
     let program = found.clone().unwrap_or_else(|| "meridian".into());
     let mut command = Command::new(program);
     drop_client_settings(&mut command);
-    // Meridian is a Node script, and `node` normally sits beside it.
+    // Meridian is a Node script. `node` sits beside it or where a package manager put it.
     if let Some(folder) = found.as_deref().and_then(Path::parent) {
         let path = env::var_os("PATH").unwrap_or_default();
-        let folders = std::iter::once(folder.to_owned()).chain(env::split_paths(&path));
+        let folders = std::iter::once(folder.to_owned())
+            .chain(env::split_paths(&path))
+            .chain(package_folders());
         if let Ok(path) = env::join_paths(folders) {
             command.env("PATH", path);
         }

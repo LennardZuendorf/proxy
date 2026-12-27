@@ -340,6 +340,32 @@ def meridian_found_without_path(binary):
         assert routed(port) == pids(state)[0]
 
 
+def meridian_finds_node_in_another_folder(binary):
+    """An npm prefix holds meridian, while node is where a package manager put it."""
+    with profile(binary) as (state, env, cmd, port):
+        for folder in (state / ".npm-global" / "bin", state / ".local" / "bin"):
+            folder.mkdir(parents=True)
+        fixture = (state / "meridian").read_text().replace("#!/bin/sh", "#!/usr/bin/env node-stand-in")
+        (state / "meridian").unlink()
+        for path, text in ((state / ".npm-global" / "bin" / "meridian", fixture),
+                           (state / ".local" / "bin" / "node-stand-in", '#!/bin/sh\nexec /bin/sh "$@"\n')):
+            path.write_text(text)
+            path.chmod(0o755)
+        ok(cmd("ensure", PATH="/usr/bin:/bin"))
+        assert routed(port) == pids(state)[0]
+
+
+def stop_stops_even_when_it_cannot_be_remembered(binary):
+    with profile(binary) as (state, env, cmd, port):
+        ok(cmd("ensure"))
+        blocked = state / "rproxy" / f"stopped-{owner_lock(env).stem}"
+        blocked.mkdir()
+        result = cmd("stop")
+        assert result.returncode != 0 and "stopped" in result.stdout, result
+        assert "stopped" in ok(cmd("status")).stdout
+        blocked.rmdir()
+
+
 def missing_meridian_keeps_other_routes(binary):
     with profile(binary) as (state, env, cmd, port):
         (state / "meridian").unlink()
@@ -505,6 +531,8 @@ def newer_binary_leaves_a_busy_server(binary):
 
 
 CASES = [
+    meridian_finds_node_in_another_folder,
+    stop_stops_even_when_it_cannot_be_remembered,
     old_server_is_named_when_it_cannot_start_meridian,
     server_that_hangs_up_is_waited_for,
     quota_verify_starts_meridian,
