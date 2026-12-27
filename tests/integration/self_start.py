@@ -480,16 +480,20 @@ def older_server(env, busy, delay=0, hang_up=False):
         fcntl.flock(held, fcntl.LOCK_EX)
         server.bind(str(path))
         server.listen()
+        # macOS cannot shut a listening socket down to wake `accept`, so the thread looks for itself.
+        server.settimeout(.1)
+        done = threading.Event()
         seen = []
 
         def serve():
             report = json.dumps({"state": "running", "protocol": 1, "generation": 1, "version": [0, 0, 1],
                                  "supervised": True}).encode()
-            while True:
+            while not done.is_set():
                 try:
                     client = server.accept()[0]
-                except OSError:
-                    return
+                except TimeoutError:
+                    continue
+                client.settimeout(None)
                 if hang_up and not seen:
                     # Closing with the request unread resets the caller's connection.
                     seen.append(b"")
@@ -511,7 +515,7 @@ def older_server(env, busy, delay=0, hang_up=False):
         try:
             yield seen
         finally:
-            server.shutdown(socket.SHUT_RDWR)
+            done.set()
             thread.join()
 
 
