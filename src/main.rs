@@ -237,7 +237,7 @@ async fn run(
         status,
         sessions,
         quota: quota::QuotaCache::default(),
-        providers: provider_runtime::ProviderRuntime::default(),
+        providers: provider_runtime::ProviderRuntime::keeping_paid(service::paid_marker()),
         spread: route_policy::Spread::default(),
         ensure_meridian,
         client,

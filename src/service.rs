@@ -85,6 +85,10 @@ mod unix {
     /// Requests whose reply has not ended.
     static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
+    /// Set in a server that a supervisor runs.
+    static SUPERVISED: AtomicBool = AtomicBool::new(false);
+
+    #[derive(Clone)]
     pub(super) struct Paths {
         pub(super) socket: PathBuf,
         pub(super) owner: PathBuf,
@@ -201,6 +205,26 @@ mod unix {
         }
     }
 
+    /// Where a supervised server keeps what it learned about paid use, so that a
+    /// restart nobody asked for does not forget it. Only for this boot.
+    pub fn paid_marker() -> Option<(PathBuf, String)> {
+        if !SUPERVISED.load(Ordering::Relaxed) {
+            return None;
+        }
+        Some((paid_path(&Paths::passive().ok()?), boot_id()))
+    }
+
+    fn paid_path(paths: &Paths) -> PathBuf {
+        let name = paths.stopped.file_name().unwrap_or_default();
+        paths
+            .stopped
+            .with_file_name(name.to_string_lossy().replacen("stopped", "paid", 1))
+    }
+
+    fn forget_paid(paths: &Paths) {
+        let _ = fs::remove_file(paid_path(paths));
+    }
+
     fn lock_file(path: &Path) -> io::Result<File> {
         OpenOptions::new()
             .read(true)
@@ -232,6 +256,7 @@ mod unix {
         }
 
         pub fn bind_worker() -> io::Result<Self> {
+            SUPERVISED.store(true, Ordering::Relaxed);
             Self::bind_at(Paths::new()?.for_worker(), ORPHAN_WAIT)
         }
 
@@ -356,6 +381,10 @@ mod unix {
             Ok(()) => Ok(Some(reply[0])),
             // A server that is leaving closes without an answer.
             Err(e) if e.kind() == ErrorKind::UnexpectedEof => Ok(None),
+            // One that is stopping or restarting its server answers late.
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                Ok(Some(b'B'))
+            }
             Err(e) => Err(e),
         }
     }
@@ -416,7 +445,9 @@ mod unix {
         socket.set_write_timeout(Some(Duration::from_secs(2)))?;
         socket.write_all(b"S")?;
         let mut report = Vec::new();
-        socket.take(4096).read_to_end(&mut report)?;
+        if socket.take(4096).read_to_end(&mut report).is_err() {
+            return Ok(false);
+        }
         // A server without a supervisor closes without an answer.
         let Ok(report) = serde_json::from_slice::<serde_json::Value>(&report) else {
             return Ok(false);
@@ -450,6 +481,44 @@ mod unix {
             thread::sleep(POLL);
         }
         Ok(())
+    }
+
+    /// Fail with the reason when some other program holds the port. A server of this
+    /// profile that outlived its supervisor still holds it, and leaves by itself.
+    fn require_free_port(paths: &Paths) -> io::Result<()> {
+        let address = std::env::var("PROXY_ADDR").unwrap_or_else(|_| "127.0.0.1:8788".into());
+        let Ok(address) = address.parse::<std::net::SocketAddr>() else {
+            return Ok(()); // The server reports the bad setting.
+        };
+        match std::net::TcpListener::bind(address) {
+            Err(e)
+                if e.kind() == ErrorKind::AddrInUse
+                    && try_lock(&lock_file(&paths.clone().for_worker().owner)?)? =>
+            {
+                Err(io::Error::new(
+                    ErrorKind::AddrInUse,
+                    format!(
+                        "Another program is using {address}. Stop it, or set PROXY_ADDR to a free port."
+                    ),
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Where the background server runs: not in the folder of whichever project
+    /// happened to start it, which may be deleted later.
+    fn settled_folder() -> Option<PathBuf> {
+        let absolute = |name| {
+            std::env::var_os(name)
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+        };
+        // A relative override would name another profile from another folder.
+        if std::env::var_os("XDG_CONFIG_HOME").is_some() && absolute("XDG_CONFIG_HOME").is_none() {
+            return None;
+        }
+        absolute("HOME").filter(|home| home.is_dir())
     }
 
     fn start(paths: &Paths, explicit: bool) -> io::Result<()> {
@@ -490,7 +559,11 @@ mod unix {
                     )));
                 }
             } else if state.is_none() && try_lock(&lock_file(&paths.owner)?)? {
+                require_free_port(paths)?;
                 let mut command = Command::new(env::current_exe()?);
+                if let Some(folder) = settled_folder() {
+                    command.current_dir(folder);
+                }
                 command
                     .arg("__supervise")
                     .stdin(Stdio::null())
@@ -568,14 +641,17 @@ mod unix {
                 start(&paths, false)
             }
             "start" => {
+                forget_paid(&paths);
                 forget_stop(&paths)?;
                 start(&paths, true)
             }
             "stop" => {
+                forget_paid(&paths);
                 remember_stop(&paths)?;
                 stop(&paths)
             }
             "restart" => {
+                forget_paid(&paths);
                 forget_stop(&paths)?;
                 stop(&paths)?;
                 start(&paths, true)
@@ -632,7 +708,14 @@ mod unix {
 }
 
 #[cfg(unix)]
-pub use unix::{Control, command, count_active, ensure_meridian, hold_signals, running};
+pub use unix::{
+    Control, command, count_active, ensure_meridian, hold_signals, paid_marker, running,
+};
+
+#[cfg(not(unix))]
+pub fn paid_marker() -> Option<(std::path::PathBuf, String)> {
+    None
+}
 
 #[cfg(not(unix))]
 pub async fn count_active(

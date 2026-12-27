@@ -89,7 +89,8 @@ anywhere on a route, even in its saving list, makes the route
 Responses-only, so Claude Code cannot use it. Use a separate Claude route.
 
 On macOS and Linux, Connect also adds a `SessionStart` hook that runs
-`rproxy ensure`, so the server is up before your first prompt. To stop using
+`rproxy ensure`, so the server is up before your first prompt. If it cannot
+start, Claude Code shows why and the session still opens. To stop using
 Proxy with Claude Code, delete that hook and the values Connect set from
 `settings.json`. A [command that does this](https://github.com/LennardZuendorf/proxy/issues/82)
 is planned.

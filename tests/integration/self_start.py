@@ -3,6 +3,7 @@ import fcntl
 import http.client
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -10,10 +11,14 @@ import sys
 import tempfile
 import threading
 import time
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from loopback import LoopbackServer
+
 from background_control import owner_lock
+from hosted_rig import Fixture, KEYS
 from meridian_lifecycle import MODEL, alive, install_fixture, pids, routed, running, unused_ports, wait_for
 
 
@@ -90,6 +95,106 @@ def stop_from_another_boot_is_ignored(binary):
         assert routed(port)
 
 
+def started_with(state):
+    eventually((state / "started_with.json").exists, "Meridian")
+    return json.loads((state / "started_with.json").read_text())
+
+
+def meridian_does_not_inherit_claude_settings(binary):
+    with profile(binary) as (state, env, cmd, port):
+        ok(cmd("ensure", ANTHROPIC_BASE_URL=f"http://127.0.0.1:{port}", ANTHROPIC_AUTH_TOKEN="local-placeholder",
+               ANTHROPIC_DEFAULT_SONNET_MODEL="genius", ANTHROPIC_DEFAULT_OPUS_MODEL="genius", CLAUDECODE="1",
+               CLAUDE_CONFIG_DIR=str(state / "claude")))
+        assert routed(port)
+        seen = started_with(state)["env"]
+        assert not [name for name in seen if name.startswith("ANTHROPIC_") or name == "CLAUDECODE"], seen
+        assert seen["CLAUDE_CONFIG_DIR"] == str(state / "claude")
+
+
+def meridian_keeps_your_own_model_pins(binary):
+    with profile(binary) as (state, env, cmd, port):
+        ok(cmd("ensure", ANTHROPIC_DEFAULT_SONNET_MODEL="claude-pinned"))
+        assert routed(port)
+        assert started_with(state)["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL"] == "claude-pinned"
+
+
+def server_does_not_hold_the_caller_folder(binary):
+    with profile(binary) as (state, env, cmd, port):
+        project = state / "project"
+        project.mkdir()
+        ok(subprocess.run([binary, "ensure"], env=env, cwd=project, text=True, capture_output=True, timeout=90))
+        assert routed(port)
+        assert Path(started_with(state)["cwd"]).resolve() == state.resolve()
+
+
+def replaced_binary_still_recovers(binary):
+    with tempfile.TemporaryDirectory() as folder:
+        installed = Path(folder) / "rproxy"
+        shutil.copy2(binary, installed)
+        with profile(str(installed)) as (state, env, cmd, port):
+            ok(cmd("ensure"))
+            meridian, worker = worker_of(port)
+            installed.unlink()
+            shutil.copy2(binary, installed)
+            os.kill(worker, signal.SIGKILL)
+            eventually(lambda: routed(port) not in (None, meridian), "the server to return")
+
+
+def busy_server_is_waited_for(binary):
+    """A supervisor that is stopping its server answers late."""
+    with profile(binary) as (state, env, cmd, port):
+        with older_server(env, busy=True, delay=3):
+            ok(cmd("ensure"))
+
+
+def paid_use_is_remembered_across_a_crash(binary):
+    with profile(binary) as (state, env, cmd, port), LoopbackServer(("127.0.0.1", 0), Paid) as upstream:
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{upstream.server_port}"
+        (state / "rproxy" / "settings.json").write_text(json.dumps({
+            "version": 1, "connections": {"go": {"provider": "opencode-go", "included_only_confirmed": True}},
+            "routes": {"go": {"allow_paid": True, "targets": [{"connection": "go", "model": "go"}]}}}))
+        env.update({**KEYS, "RPROXY_QUOTA_TEST_BASE_URL": base})
+
+        def reason():
+            with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=10)) as conn:
+                conn.request("GET", "/internal/routes/explain?alias=go&protocol=responses")
+                return json.loads(conn.getresponse().read())["candidates"][0]["reason"]
+
+        try:
+            ok(cmd("ensure"))
+            assert reason() != "billing_ineligible"
+            with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=10)) as conn:
+                conn.request("POST", "/v1/responses", json.dumps({"model": "go", "input": "hi", "stream": True}),
+                             {"Content-Type": "application/json", "x-opencode-session": "s"})
+                assert b"balance" in conn.getresponse().read()
+            assert reason() == "billing_ineligible"
+            holder = lambda: subprocess.run(["pgrep", "-P", str(supervisor_of(env)), "-f", "__worker"],
+                                            text=True, capture_output=True).stdout.split()
+            [worker] = holder()
+            os.kill(int(worker), signal.SIGKILL)
+            eventually(lambda: holder() not in ([], [worker]) and ask(env, b"?") == b"R", "the server to return")
+            assert reason() == "billing_ineligible", "an automatic restart forgot that the account was charged"
+            ok(cmd("restart"))
+            assert reason() != "billing_ineligible", "your own restart checks the account again"
+        finally:
+            upstream.shutdown()
+
+
+class Paid(Fixture):
+    """OpenCode Go reporting that a reply was charged to the balance."""
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        event = {"type": "response.completed", "response": {"usage": {"opencode": {"billing_source": "balance"}}}}
+        data = f"event: response.completed\ndata: {json.dumps(event)}\n\n".encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
 def ensure_leaves_a_foreign_listener(binary):
     with profile(binary) as (state, env, cmd, port):
         with socket.socket() as claimed:
@@ -98,6 +203,7 @@ def ensure_leaves_a_foreign_listener(binary):
             result = cmd("ensure")
             assert result.returncode != 0 and result.stderr.startswith("Error:"), result
             assert len(result.stderr.strip().splitlines()) == 1, result.stderr
+            assert f"Another program is using 127.0.0.1:{port}" in result.stderr, result.stderr
             with socket.create_connection(claimed.getsockname(), timeout=1):
                 pass
 
@@ -149,12 +255,19 @@ def claude_connect_adds_one_startup_hook(binary):
                                     "XDG_CONFIG_HOME": env["XDG_CONFIG_HOME"], "TEST_STATE": env["TEST_STATE"],
                                     "MERIDIAN_ADDR": env["MERIDIAN_ADDR"]},
                                     capture_output=True, text=True, timeout=90)
+            return result
+
+        def quiet():
+            result = session_start()
             assert (result.returncode, result.stdout, result.stderr) == (0, "", ""), result
 
-        session_start()
+        assert f"XDG_CONFIG_HOME='{env['XDG_CONFIG_HOME']}'" in command, command
+        quiet()
         assert routed(port)
+        # A server you stopped stays stopped and says so. Exit 2 does not block a session.
         ok(cmd("stop"))
-        session_start()
+        refused = session_start()
+        assert refused.returncode == 2 and "rproxy start" in refused.stderr and not refused.stdout, refused
         assert "stopped" in ok(cmd("status")).stdout
 
 
@@ -231,6 +344,14 @@ def service(cmd):
     return json.loads(ok(cmd("status", "--json")).stdout)["service"]
 
 
+def supervisor_of(env):
+    listing = subprocess.run(["pgrep", "-f", "__supervise"], text=True, capture_output=True).stdout.split()
+    lock = str(owner_lock(env))
+    [mine] = [int(pid) for pid in listing
+              if lock in subprocess.run(["lsof", "-p", pid], text=True, capture_output=True).stdout]
+    return mine
+
+
 def ask(env, op):
     """One request on the control socket, by the rule in src/service.rs."""
     path = str(owner_lock(env)).removesuffix(".owner") + ".sock"
@@ -293,7 +414,7 @@ def upgrade_waits_for_an_active_stream(binary):
 
 
 @contextmanager
-def older_server(env, busy):
+def older_server(env, busy, delay=0):
     """Stands in for a server of an earlier release."""
     lock = owner_lock(env)
     lock.parent.mkdir(mode=0o700, exist_ok=True)
@@ -310,13 +431,15 @@ def older_server(env, busy):
                                  "supervised": True}).encode()
             while True:
                 try:
-                    with server.accept()[0] as client:
-                        op = client.recv(1)
-                        seen.append(op)
-                        client.sendall({b"?": b"R", b"S": report, b"U": b"N" if busy else b"Y"}.get(op, b""))
+                    client = server.accept()[0]
                 except OSError:
                     return
-                if op == b"U" and not busy:
+                with client, suppress(OSError):  # A caller that gave up is not an error.
+                    op = client.recv(1)
+                    time.sleep(delay if not seen else 0)
+                    seen.append(op)
+                    client.sendall({b"?": b"R", b"S": report, b"U": b"N" if busy else b"Y"}.get(op, b""))
+                if seen[-1:] == [b"U"] and not busy:
                     path.unlink()
                     fcntl.flock(held, fcntl.LOCK_UN)
                     return
@@ -346,6 +469,12 @@ def newer_binary_leaves_a_busy_server(binary):
 
 
 CASES = [
+    meridian_does_not_inherit_claude_settings,
+    meridian_keeps_your_own_model_pins,
+    server_does_not_hold_the_caller_folder,
+    replaced_binary_still_recovers,
+    busy_server_is_waited_for,
+    paid_use_is_remembered_across_a_crash,
     killed_server_returns,
     repeated_crashes_stop_at_the_cap,
     killed_supervisor_leaves_nothing_behind,

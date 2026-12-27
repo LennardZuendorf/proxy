@@ -258,6 +258,36 @@ pub(crate) async fn catalog_starting(
     first
 }
 
+/// A server started from inside a coding agent inherits the agent's settings. Those
+/// that point the agent at rproxy must not reach Meridian, which would ask Anthropic
+/// for a route name as if it were a model.
+fn drop_client_settings(command: &mut Command) {
+    let ours = env::var("PROXY_ADDR").unwrap_or_else(|_| "127.0.0.1:8788".into());
+    let points_here = env::var("ANTHROPIC_BASE_URL")
+        .is_ok_and(|url| url.trim_end_matches('/') == format!("http://{ours}"));
+    let agent = env::var_os("CLAUDECODE").is_some();
+    if !points_here && !agent {
+        return;
+    }
+    for (name, _) in env::vars_os() {
+        let Some(name) = name.to_str() else { continue };
+        let client = matches!(
+            name,
+            "CLAUDECODE" | "CLAUDE_CODE_ENTRYPOINT" | "CLAUDE_CODE_SESSION_ID"
+        ) || points_here
+            && (matches!(
+                name,
+                "ANTHROPIC_BASE_URL"
+                    | "ANTHROPIC_AUTH_TOKEN"
+                    | "ANTHROPIC_MODEL"
+                    | "ANTHROPIC_SMALL_FAST_MODEL"
+            ) || name.starts_with("ANTHROPIC_DEFAULT_"));
+        if client {
+            command.env_remove(name);
+        }
+    }
+}
+
 pub async fn prepare(
     client: &HttpClient,
     addr: SocketAddr,
@@ -276,6 +306,7 @@ pub async fn prepare(
     let found = executable();
     let program = found.clone().unwrap_or_else(|| "meridian".into());
     let mut command = Command::new(program);
+    drop_client_settings(&mut command);
     // Meridian is a Node script, and `node` normally sits beside it.
     if let Some(folder) = found.as_deref().and_then(Path::parent) {
         let path = env::var_os("PATH").unwrap_or_default();

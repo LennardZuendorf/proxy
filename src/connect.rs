@@ -76,15 +76,22 @@ pub(crate) fn ensure_command(addr: SocketAddr) -> Result<String> {
         .to_str()
         .filter(|path| !path.chars().any(char::is_control))
         .ok_or("The rproxy path cannot be written into a client command")?;
+    let quoted = |text: &str| text.replace('\'', r"'\''");
+    // The server belongs to a config folder, which the client may not be started with.
+    let config = env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|path| PathBuf::from(path).is_absolute() && !path.chars().any(char::is_control))
+        .map(|path| format!(" XDG_CONFIG_HOME='{}'", quoted(&path)))
+        .unwrap_or_default();
     Ok(format!(
-        "PROXY_ADDR='{addr}' '{}' ensure",
-        executable.replace('\'', r"'\''")
+        "PROXY_ADDR='{addr}'{config} '{}' ensure",
+        quoted(executable)
     ))
 }
 
 /// Prefer the name on PATH: package managers keep it across upgrades, while the
 /// file behind it moves.
-fn stable_executable(current: PathBuf) -> io::Result<PathBuf> {
+pub(crate) fn stable_executable(current: PathBuf) -> io::Result<PathBuf> {
     let real = fs::canonicalize(&current)?;
     Ok(env::var_os("PATH")
         .and_then(|path| {
@@ -245,8 +252,9 @@ impl Change {
                 };
                 let mut patch = json!({"model":default,"env":{"ANTHROPIC_BASE_URL":url,"ANTHROPIC_AUTH_TOKEN":"local-placeholder","ANTHROPIC_DEFAULT_OPUS_MODEL":default,"ANTHROPIC_DEFAULT_SONNET_MODEL":default,"ANTHROPIC_DEFAULT_HAIKU_MODEL":default,"ANTHROPIC_DEFAULT_FABLE_MODEL":default},"modelPicker":{"options":options}});
                 if cfg!(unix) {
-                    // A failed start must not stop the session or reach the model's context.
-                    let command = format!("{} >/dev/null 2>&1 || true", ensure_command(addr)?);
+                    // Exit 2 shows the reason and lets the session start. Nothing may
+                    // reach stdout, which becomes the model's context.
+                    let command = format!("{} >/dev/null || exit 2", ensure_command(addr)?);
                     preview += &format!("  SessionStart hook: {}\n", command);
                     patch["hooks"] =
                         json!({"SessionStart":[{"hooks":[{"type":"command","command":command}]}]});
@@ -334,7 +342,7 @@ fn managed_hook(group: &Value) -> bool {
                 hook["command"].as_str().is_some_and(|command| {
                     command.starts_with("PROXY_ADDR=")
                         && command.contains("rproxy")
-                        && command.ends_with("' ensure >/dev/null 2>&1 || true")
+                        && command.ends_with("' ensure >/dev/null || exit 2")
                 })
             })
     })

@@ -57,6 +57,7 @@ def fake_meridian():
     time.sleep(.15)
     with LoopbackServer(("127.0.0.1", int(os.environ["MERIDIAN_PORT"])), Fixture) as server:
         (state / "ready").touch()
+        (state / "started_with.json").write_text(json.dumps({"env": dict(os.environ), "cwd": os.getcwd()}))
         server.serve_forever()
 
 

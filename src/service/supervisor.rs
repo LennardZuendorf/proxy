@@ -2,7 +2,10 @@
 //! socket, so both outlive a crash of the server, which listens on a socket of
 //! its own and runs in its own process group together with its Meridian.
 use super::unix::{Control, Paths};
-use crate::status::{FailureCode, State, millis};
+use crate::{
+    connect::stable_executable,
+    status::{FailureCode, State, millis},
+};
 use serde_json::json;
 use std::{
     env, io,
@@ -27,6 +30,8 @@ const GROUP_STOP_WAIT: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(80);
 
 struct Server {
+    /// Resolved once: the file behind a running program can be replaced or removed.
+    executable: PathBuf,
     child: Option<Child>,
     /// The server's input. Held here because `wait` would otherwise close it.
     input: Option<ChildStdin>,
@@ -44,7 +49,7 @@ struct Server {
 
 impl Server {
     fn spawn(&mut self) -> io::Result<()> {
-        let mut command = Command::new(env::current_exe()?);
+        let mut command = Command::new(&self.executable);
         command
             .arg("__worker")
             // The pipe closes when this process ends, however it ends.
@@ -60,6 +65,13 @@ impl Server {
         self.generation += 1;
         self.retry = None;
         Ok(())
+    }
+
+    /// Start again. A server that cannot be started counts as one more crash.
+    fn restart(&mut self) {
+        if self.spawn().is_err() {
+            self.crashed();
+        }
     }
 
     fn report(&self) -> serde_json::Value {
@@ -170,6 +182,7 @@ pub async fn run() -> io::Result<()> {
     let mut interrupt = signal(SignalKind::interrupt())?;
     let control = Control::bind()?;
     let mut server = Server {
+        executable: stable_executable(env::current_exe()?)?,
         child: None,
         input: None,
         group: None,
@@ -204,7 +217,7 @@ pub async fn run() -> io::Result<()> {
                     b'R' => {
                         if server.state == State::Failed {
                             server.crashes.clear();
-                            server.spawn()?;
+                            server.restart();
                         }
                     }
                     // Answered here, so that it agrees with the report and never goes unanswered.
@@ -235,7 +248,7 @@ pub async fn run() -> io::Result<()> {
                 }
                 server.crashed();
             }
-            _ = sleep_until(server.retry) => server.spawn()?,
+            _ = sleep_until(server.retry) => server.restart(),
             _ = ticks.tick(), if server.state == State::Starting => {
                 if ask(&server.socket, b'?').await == Some(b'R') {
                     server.state = State::Running;

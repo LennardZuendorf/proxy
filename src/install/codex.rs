@@ -70,7 +70,7 @@ fn generated_model(text: &str) -> Option<String> {
         .get("auth")
         .and_then(|auth| auth.get("args")?.get(1)?.as_str())
         .filter(|script| {
-            script.starts_with(&format!("PROXY_ADDR='{address}' '"))
+            script.starts_with(&format!("PROXY_ADDR='{address}' "))
                 && script.ends_with(AFTER_ENSURE)
         });
     (address.ip().is_loopback() && render(model, address, script) == text).then(|| model.to_owned())
