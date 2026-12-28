@@ -31,7 +31,7 @@ The terminal menu and CLI commands use the same local settings. The server reads
 
 Meridian manages Claude authentication and upstream sessions. rproxy owns the binding from the client session to a routing target. For Meridian routes, the router uses an existing loopback service or starts the installed CLI, waits for its catalog, and owns that child until shutdown. On macOS, the router keeps its ChatGPT login in Keychain.
 
-A route advertises Messages only when every target on both lists supports it. A ChatGPT target makes the route Responses-only. The [Claude Code bridge](../decisions/claude-code-any-provider.md) is planned. [Provider routing](../tech/provider-routing.md) covers fallback and history portability.
+With current settings, a route advertises Messages only when every target on both lists supports it. Direct ChatGPT and Meridian GPT targets require Responses. Unmigrated 0.3.0 routes use a provider check alone. They advertise Messages when all targets share one provider other than ChatGPT, even for Meridian GPT. Mixed providers require Responses until migration. The [Claude Code bridge](../decisions/claude-code-any-provider.md) is planned. [Provider routing](../tech/provider-routing.md) covers fallback and history portability.
 
 ## Client registration
 

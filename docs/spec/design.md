@@ -23,7 +23,7 @@ The [surface responsibilities](tech/surfaces.md) distinguish the current status 
 2. Show a decision as tier, then provider and model, then the reason.
 3. Show remaining allowance with its window, reset time and age. Label unknown and stale values in words, not colour alone.
 4. Show whether a value is global or set for this project, and offer a way back to the global value.
-5. State when a change applies. A bound session keeps its target. An unbound request can see the change on its next turn.
+5. State when a change applies. Reordering targets preserves a binding. An unbound request can see the change on its next turn. If a target is removed or loses eligibility, explain [when a session can choose again](tech/provider-routing.md#session-state-today).
 6. Turning on paid usage is a separate, confirmed action.
 7. The menu bar app opens on status. Settings are one step away, and routine changes never need a terminal.
 8. Errors say what happened and the next step. They never show credentials or raw provider output.

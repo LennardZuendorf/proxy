@@ -32,7 +32,7 @@ The daemon refreshes hosted capabilities and verified quota in background tasks.
 - **Provisional.** A competing start for the same identity waits. A definitive first-turn rejection releases the reservation. An ambiguous failure can retain it because the upstream may still be working. Once the attempt ends without an answer, the next request can choose again.
 - **Bound.** An identified session outside `default` keeps the answering target. A low reserve, temporary outage or preference change cannot silently move it. Exhaustion currently returns a limit error. [Session switching](../decisions/session-switching.md) describes the planned exception for portable history.
 
-The local binding lookup reports `bound`, `conflict`, `pending`, `unbound` or `unmanaged` without refreshing provider data. An explicit continuation with no matching session fails. Hosted bindings survive a restart with the same credential and endpoint. Changing either requires a new binding.
+The local binding lookup reports `bound`, `conflict`, `pending`, `unbound` or `unmanaged` without refreshing provider data. If the saved target leaves the route or loses eligibility, a client sending only a session ID can bind again. An explicit continuation fails when its binding is lost. A temporary outage does not invalidate the target. Hosted bindings survive a restart with the same credential and endpoint. Changing either requires a new binding.
 
 See [session binding tests](../../../tests/integration/session_binding.py), [fallback tests](../../../tests/integration/fallback_walk.py) and the [domain map](architecture.md).
 
