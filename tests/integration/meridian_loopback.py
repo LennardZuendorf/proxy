@@ -2,7 +2,6 @@
 
 import http.client
 import json
-import os
 import socket
 import subprocess
 import sys
@@ -19,6 +18,18 @@ from loopback import LoopbackServer
 MODEL = "fixture-opus"
 TOOL_ID = "toolu_fixture"
 TOOL = {"type": "tool_use", "id": TOOL_ID, "name": "read", "input": {"path": "note"}}
+
+
+def fixture_env(home):
+    """Only fixture executables and credentials, with non-loopback HTTP blocked."""
+    blocked = "http://127.0.0.1:1"
+    return {
+        "HOME": home, "XDG_CONFIG_HOME": home, "PATH": home,
+        "RPROXY_TEST_SKIP_SYSTEM_PACKAGES": "1", "RPROXY_TEST_LOGIN_STATUS": "absent",
+        "RPROXY_QUOTA_TEST_BASE_URL": blocked, "CHATGPT_API_BASE": blocked,
+        "HTTP_PROXY": blocked, "HTTPS_PROXY": blocked, "ALL_PROXY": blocked,
+        "NO_PROXY": "127.0.0.1,localhost,::1",
+    }
 
 
 def event(kind, **fields):
@@ -191,7 +202,7 @@ def main(binary):
             with socket.socket() as reservation:
                 reservation.bind(("127.0.0.1", 0))
                 port = reservation.getsockname()[1]
-            env = {**os.environ, "XDG_CONFIG_HOME": config_home,
+            env = {**fixture_env(config_home),
                    "PROXY_ADDR": f"127.0.0.1:{port}",
                    "MERIDIAN_ADDR": f"127.0.0.1:{upstream.server_port}",
                    "MERIDIAN_API_KEY": "fixture-key"}
@@ -214,7 +225,7 @@ def main(binary):
                     payload = {"model": "genius", "max_tokens": 16,
                                "messages": [{"role": "user", "content": "ping"}]}
                     with request(port, payload, "primary") as response:
-                        assert 500 <= response.status < 600
+                        assert 500 <= response.status < 600, f"after Meridian shutdown: HTTP {response.status}"
                         response.read()
                 finally:
                     upstream.release.set()

@@ -212,6 +212,11 @@ fn package_folders() -> Vec<PathBuf> {
     let own = home
         .iter()
         .flat_map(|home| [".npm-global/bin", ".local/bin"].map(|folder| home.join(folder)));
+    // Fixtures supply their own PATH and HOME. Keep system installs out of
+    // both Meridian discovery and the child's search for Node.
+    if env::var("RPROXY_TEST_SKIP_SYSTEM_PACKAGES").as_deref() == Ok("1") {
+        return own.collect();
+    }
     ["/opt/homebrew/bin", "/usr/local/bin"]
         .map(PathBuf::from)
         .into_iter()
