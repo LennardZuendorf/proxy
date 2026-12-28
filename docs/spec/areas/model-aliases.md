@@ -1,8 +1,10 @@
 ---
 type: area
-updated: 2026-12-16
+updated: 2026-12-28
 code:
   - src/settings.rs
+  - src/alias_cli.rs
+  - src/install/codex.rs
   - src/routing.rs
   - src/provider_setup.rs
   - src/install.rs
@@ -17,24 +19,28 @@ code:
 
 ## Aliases and setup
 
-A fresh configuration lists Ultra (`rproxy/ultra`), Genius (`rproxy/genius`), Responsive (`rproxy/responsive`), and Efficient (`rproxy/efficient`). These provider-neutral aliases start unmapped. The offline alias list includes unmapped entries. The router’s model list, client pickers, and static Connect expose mapped aliases and supported named routes.
+A fresh configuration has four unmapped [tiers](../decisions/tier-names.md) called `genius`, `smart`, `responsive` and `efficient`. The offline alias list includes unmapped entries. Clients see mapped names compatible with their protocol.
 
-`rproxy provider connect` and interactive plugin installation offer provider setup. Users can select a catalog model, enter an ID manually, add an alias, or skip mapping. During Meridian setup, rproxy suggests advertised Claude Fable, Opus, Sonnet, and Haiku models for Ultra, Genius, Responsive, and Efficient respectively. The wizard previews all staged changes and saves them together on confirmation.
+`rproxy provider connect` and interactive plugin installation offer provider setup. Users can select a catalog model, enter an ID manually, add an alias, or skip mapping. During Meridian setup, rproxy suggests advertised Claude Fable, Opus, Sonnet, and Haiku models for Genius, Smart, Responsive and Efficient respectively. The wizard previews all staged changes and saves them together on confirmation.
 
 ## Settings and routing
 
-The daemon, CLI, and menu share one validated JSON settings file. Each alias has an optional primary and, once mapped, at most one user-configured fallback. Setup saves the exact chosen provider and model ID. Catalog changes leave saved IDs intact. Existing alias tables remain authoritative, including empty tables, custom mappings, and legacy Meridian `auto` targets. The former `GENIUS_MODEL` and `CHATGPT_MODEL` variables no longer seed fresh settings.
+Tiers and custom names resolve through [one routing engine](../decisions/one-routing-engine.md). Each route has an ordered target list and can have a separate saving list. A target names a connection and model. Catalog refreshes leave saved IDs intact. `alias set` is a shortcut for the first two targets. Use `route` for full lists, mode and reserves.
 
-Meridian owns Claude sessions and upstream authentication. For Meridian routes, the router uses an existing loopback service or starts the installed CLI, waits for its catalog, and owns that child until shutdown. On macOS, the router keeps its ChatGPT login in Keychain.
+The terminal menu and CLI commands use the same local settings. The server reads the settings file per request. Legacy files retain their alias tables, including empty tables and Meridian `auto` targets. `GENIUS_MODEL` and `CHATGPT_MODEL` no longer seed fresh settings. A 0.3.0 file remains readable until the user confirms [migration](../../upgrade.md). The [macOS app](../tech/surfaces.md) currently reads status and controls the service.
 
-Meridian-only routes use native Anthropic Messages. Routes involving ChatGPT use Responses. Mixed-provider routes require self-contained history. Each request tries the primary first. A configured fallback is attempted at most once for eligible failures before streaming starts, when the request history can be reused.
+Meridian manages Claude authentication and upstream sessions. rproxy owns the binding from the client session to a routing target. For Meridian routes, the router uses an existing loopback service or starts the installed CLI, waits for its catalog, and owns that child until shutdown. On macOS, the router keeps its ChatGPT login in Keychain.
+
+A route advertises Messages only when every target on both lists supports it. A ChatGPT target makes the route Responses-only. The [Claude Code bridge](../decisions/claude-code-any-provider.md) is planned. [Provider routing](../tech/provider-routing.md) covers fallback and history portability.
 
 ## Client registration
 
-`rproxy install omp`, `rproxy install opencode`, and `rproxy install pi` register the bundled clients. The Codex installer creates a dedicated Responses profile for an unshadowed legacy alias with a single ChatGPT primary. Codex CLI 0.178.0-alpha.5 is the verified host for that profile.
+`rproxy install omp`, `rproxy install opencode`, and `rproxy install pi` register the bundled clients. The Codex installer creates a dedicated Responses profile for a route with one ChatGPT target, either direct or via Meridian, and no saving list. Codex supplies no routing identity. The recorded profile check used Codex CLI 0.178.0-alpha.5.
 
-OMP, OpenCode, and Pi read `rproxy aliases --catalog` for selectable IDs and transports. A named route shadows a legacy alias of the same name. The original `rproxy aliases --json` feed remains available for legacy consumers. Reload the client to refresh discovery. Claude Code uses static Connect for Meridian Messages aliases.
+OMP, OpenCode, and Pi read `rproxy aliases --catalog` for selectable IDs and transports. In a 0.3.0 file a named route shadows a legacy alias of the same name. The original `rproxy aliases --json` feed remains available for legacy consumers. Reload the client to refresh discovery. Claude Code uses Connect for Messages routes.
 
-OMP and OpenCode use the gateway binding lookup for qualified primary sessions. Fresh roots can send `new`, and bound sessions send `continue`. Copied forks use their own identity, and utility requests leave the primary binding alone. Pi supplies coding identity for qualifying requests. Tool execution and permissions stay with the client.
+OMP and OpenCode use the gateway binding lookup for qualified primary sessions. Fresh roots can send `new`, and bound sessions send `continue`. Copied forks use their own identity, and utility requests leave the primary binding alone. Pi and Claude Code can supply an implicit session identity. Tool execution and permissions stay with the client.
+
+Installed plugins, the Claude Code session hook and the Codex provider auth command trigger [automatic startup](../decisions/self-starting-server.md). Static OMP and OpenCode entries lack that trigger.
 
 See [product](../product.md), [tech](../tech.md), and [design](../design.md).
