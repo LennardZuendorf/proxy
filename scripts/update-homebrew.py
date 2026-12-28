@@ -81,14 +81,14 @@ def cask(version, sums, base):
          intel: "{intel}"
 
   url "{base}/rproxy-ui-#{{version}}-#{{arch}}.dmg"
-  name "rproxy Menu Bar"
+  name "rproxy"
   desc "Menu bar controls and status for the rproxy service"
   homepage "https://github.com/{OWNER}"
 
   depends_on formula: "LennardZuendorf/tap/rproxy"
   depends_on macos: :sequoia
 
-  app "rproxy Menu Bar.app"
+  app "rproxy.app"
 
   caveats <<~EOS
     Requires rproxy 0.5.0 or later. To update an older Homebrew installation, run:

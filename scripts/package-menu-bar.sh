@@ -6,6 +6,7 @@ verify_app() {
   local app=$1 version=$2 arch=$3
   local plist="$app/Contents/Info.plist"
   test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")" = com.rproxy.menubar
+  test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$plist")" = rproxy
   test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")" = "$version"
   test "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$plist")" = 15.0
   test "$(/usr/libexec/PlistBuddy -c 'Print :LSUIElement' "$plist")" = true
@@ -36,13 +37,13 @@ case "$command" in
     }
     trap cleanup EXIT
     mkdir -p "$stage/volume" "$stage/mount"
-    ditto --rsrc --extattr --acl "$app" "$stage/volume/rproxy Menu Bar.app"
+    ditto --rsrc --extattr --acl "$app" "$stage/volume/rproxy.app"
     ln -s /Applications "$stage/volume/Applications"
-    hdiutil create -volname 'rproxy Menu Bar' -srcfolder "$stage/volume" -format UDZO -fs HFS+ "$stage/menu-bar.dmg"
+    hdiutil create -volname rproxy -srcfolder "$stage/volume" -format UDZO -fs HFS+ "$stage/menu-bar.dmg"
     hdiutil verify "$stage/menu-bar.dmg"
     hdiutil attach -readonly -nobrowse -mountpoint "$stage/mount" "$stage/menu-bar.dmg"
     mounted=true
-    verify_app "$stage/mount/rproxy Menu Bar.app" "$version" "$arch"
+    verify_app "$stage/mount/rproxy.app" "$version" "$arch"
     test "$(readlink "$stage/mount/Applications")" = /Applications
     hdiutil detach "$stage/mount" || hdiutil detach -force "$stage/mount"
     mounted=false

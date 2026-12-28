@@ -121,7 +121,7 @@ jobs:
             cd "$menu"
             ui/node_modules/.bin/tauri bundle --bundles app --features custom-protocol --ci
           )
-          app="$menu/target/release/bundle/macos/rproxy Menu Bar.app"
+          app="$menu/target/release/bundle/macos/rproxy.app"
           bash scripts/package-menu-bar.sh package "$VERSION" "$TARGET" "$app" dist
           RPROXY_TEST_BIN="$PWD/extracted/rproxy" cargo test --manifest-path "$menu/Cargo.toml" \
             --release --locked --features custom-protocol --lib controller_candidate_cycle -- --ignored
@@ -211,9 +211,9 @@ jobs:
           binary="$(brew --prefix "$formula")/bin/rproxy"
           test "$("$binary" --version)" = "rproxy $VERSION"
           "$binary" status --json | jq -e '.schema_version == 1 and .service.state == "stopped"'
-          bash scripts/package-menu-bar.sh verify "$VERSION" "$TARGET" "$RUNNER_TEMP/apps/rproxy Menu Bar.app"
+          bash scripts/package-menu-bar.sh verify "$VERSION" "$TARGET" "$RUNNER_TEMP/apps/rproxy.app"
           brew uninstall --cask "$cask"
-          test ! -d "$RUNNER_TEMP/apps/rproxy Menu Bar.app"
+          test ! -d "$RUNNER_TEMP/apps/rproxy.app"
           if [[ -d "$(brew --cellar)/rproxy" ]]; then
             brew uninstall --formula "$formula"
           fi

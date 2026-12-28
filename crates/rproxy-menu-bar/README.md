@@ -1,10 +1,10 @@
-# rproxy Menu Bar
+# rproxy for macOS
 
 A macOS accessory for rproxy that shows service health, routing decisions and remaining allowance in the menu bar. Read this if you use the app or work on this crate.
 
 ## Use
 
-Click the rproxy glyph in the menu bar to see service health, the latest routing decisions and remaining allowance by target. Use Start, Stop and Restart to control the service. Quit rproxy Menu Bar closes the accessory. A lifecycle command already started can finish after the app exits.
+Click the rproxy glyph in the menu bar to see service health, the latest routing decisions and remaining allowance by target. Use Start, Stop and Restart to control the service. Quit rproxy closes the accessory. A lifecycle command already started can finish after the app exits.
 
 ### CLI integration
 
@@ -27,7 +27,7 @@ cargo build --release --locked --features custom-protocol
 ui/node_modules/.bin/tauri bundle --bundles app --features custom-protocol --ci
 ```
 
-The app is under `target/release/bundle/macos/rproxy Menu Bar.app`. Run the crate tests after building the WebView assets.
+The app is under `target/release/bundle/macos/rproxy.app`. Run the crate tests after building the WebView assets.
 
 ```sh
 cargo test --locked
@@ -39,7 +39,7 @@ Run the executable inside the bundle with one of `running`, `starting`, `recover
 
 ```sh
 RPROXY_MENU_BAR_PREVIEW=running \
-  "target/release/bundle/macos/rproxy Menu Bar.app/Contents/MacOS/rproxy-menu-bar"
+  "target/release/bundle/macos/rproxy.app/Contents/MacOS/rproxy-menu-bar"
 ```
 
 Previews use a fixed clock for status age. The preview controller disables service actions and bypasses CLI lookup.
