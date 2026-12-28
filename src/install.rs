@@ -26,6 +26,7 @@ const ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../plugins/omp/package.json"),
     ),
     ("omp/index.ts", include_bytes!("../plugins/omp/index.ts")),
+    ("omp/ensure.ts", include_bytes!("../plugins/omp/ensure.ts")),
     ("omp/feed.ts", include_bytes!("../plugins/omp/feed.ts")),
     (
         "omp/session.ts",
@@ -91,6 +92,7 @@ fn check_owned_tree(root: &Path, path: &Path) -> Result<()> {
         "omp/package.json",
         "omp/index.ts",
         "omp/feed.ts",
+        "omp/ensure.ts",
         "omp/session.ts",
         "omp/rproxy-install.json",
         "omp/skills",

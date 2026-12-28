@@ -107,6 +107,10 @@ pub async fn command(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn
         return crate::config_cli::command(args).await;
     }
     let cmd = parse(args.into_iter())?;
+    // Without a server there is nothing to ask, and `ensure` says why there is none.
+    if cfg!(unix) {
+        crate::service::command("ensure").await?;
+    }
     let mut value = ask(
         &cmd.path(),
         "Route diagnostics",

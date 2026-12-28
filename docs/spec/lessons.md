@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-16
+updated: 2026-12-27
 ---
 
 # Lessons
@@ -28,3 +28,10 @@ Rules learned from failures. Add one entry per lesson.
 **Rule:** Keep continuation intent while lookup is unavailable, let the daemon verify the binding, and treat its conflict as terminal. Check recovery in the same client session.
 **Tags:** routing, sessions, opencode, omp
 **Date:** 2026-12-16
+
+### A background server inherits whoever started it
+
+**Pattern:** A server started on demand by a client hook kept that client's environment, project folder and short PATH, and passed the client's gateway settings on to its own provider child. Tests with a clean environment passed.
+**Rule:** When something other than the user can start a long-lived process, decide its environment, working folder and executable lookup explicitly, and test a start from inside each client.
+**Tags:** daemon, clients, meridian
+**Date:** 2026-12-27

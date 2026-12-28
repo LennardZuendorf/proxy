@@ -69,6 +69,41 @@ impl Client {
     }
 }
 
+/// The command a client runs to have the server up before it sends anything.
+pub(crate) fn ensure_command(addr: SocketAddr) -> Result<String> {
+    let executable = stable_executable(env::current_exe()?)?;
+    let executable = executable
+        .to_str()
+        .filter(|path| !path.chars().any(char::is_control))
+        .ok_or("The rproxy path cannot be written into a client command")?;
+    let quoted = |text: &str| text.replace('\'', r"'\''");
+    // The server belongs to a config folder, which the client may not be started with.
+    let config = env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|path| PathBuf::from(path).is_absolute() && !path.chars().any(char::is_control))
+        .map(|path| format!(" XDG_CONFIG_HOME='{}'", quoted(&path)))
+        .unwrap_or_default();
+    Ok(format!(
+        "PROXY_ADDR='{addr}'{config} '{}' ensure",
+        quoted(executable)
+    ))
+}
+
+/// Prefer the name on PATH: package managers keep it across upgrades, while the
+/// file behind it moves.
+pub(crate) fn stable_executable(current: PathBuf) -> io::Result<PathBuf> {
+    let real = fs::canonicalize(&current)?;
+    Ok(env::var_os("PATH")
+        .and_then(|path| {
+            env::split_paths(&path)
+                .map(|directory| directory.join("rproxy"))
+                .find(|found| {
+                    found.is_absolute() && fs::canonicalize(found).is_ok_and(|file| file == real)
+                })
+        })
+        .unwrap_or(real))
+}
+
 fn prompt(label: &str) -> Result<String> {
     print!("{label} ");
     io::stdout().flush()?;
@@ -215,7 +250,16 @@ impl Change {
                 } else {
                     "  Add local placeholder gateway token.\n"
                 };
-                json!({"model":default,"env":{"ANTHROPIC_BASE_URL":url,"ANTHROPIC_AUTH_TOKEN":"local-placeholder","ANTHROPIC_DEFAULT_OPUS_MODEL":default,"ANTHROPIC_DEFAULT_SONNET_MODEL":default,"ANTHROPIC_DEFAULT_HAIKU_MODEL":default,"ANTHROPIC_DEFAULT_FABLE_MODEL":default},"modelPicker":{"options":options}})
+                let mut patch = json!({"model":default,"env":{"ANTHROPIC_BASE_URL":url,"ANTHROPIC_AUTH_TOKEN":"local-placeholder","ANTHROPIC_DEFAULT_OPUS_MODEL":default,"ANTHROPIC_DEFAULT_SONNET_MODEL":default,"ANTHROPIC_DEFAULT_HAIKU_MODEL":default,"ANTHROPIC_DEFAULT_FABLE_MODEL":default},"modelPicker":{"options":options}});
+                if cfg!(unix) {
+                    // Exit 2 shows the reason and lets the session start. Nothing may
+                    // reach stdout, which becomes the model's context.
+                    let command = format!("{} >/dev/null || exit 2", ensure_command(addr)?);
+                    preview += &format!("  SessionStart hook: {}\n", command);
+                    patch["hooks"] =
+                        json!({"SessionStart":[{"hooks":[{"type":"command","command":command}]}]});
+                }
+                patch
             }
         };
         let previous: BTreeSet<String> = match client {
@@ -288,6 +332,20 @@ fn prior_model(value: &Value) -> String {
     value
         .as_str()
         .map_or_else(|| "(unset)".into(), |id| id.escape_default().to_string())
+}
+
+/// A hook group that holds only the command Connect writes.
+fn managed_hook(group: &Value) -> bool {
+    group["hooks"].as_array().is_some_and(|hooks| {
+        !hooks.is_empty()
+            && hooks.iter().all(|hook| {
+                hook["command"].as_str().is_some_and(|command| {
+                    command.starts_with("PROXY_ADDR=")
+                        && command.contains("rproxy")
+                        && command.ends_with("' ensure >/dev/null || exit 2")
+                })
+            })
+    })
 }
 
 fn managed_picker(row: &Value) -> bool {
@@ -386,6 +444,27 @@ fn json_fields(obj: &CstObject, patch: &Value) -> Result<()> {
                 if !retained.contains(row["model"].as_str().unwrap()) {
                     array.append(cst_value(row));
                 }
+            }
+        } else if key == "SessionStart" {
+            let array = obj
+                .array_value_or_create(key)
+                .ok_or("Expected an array of Claude SessionStart hooks")?;
+            let desired = &value[0];
+            let mut present = false;
+            for item in array.elements() {
+                let old: Value =
+                    jsonc_parser::parse_to_serde_value(&item.to_string(), &Default::default())
+                        .map_err(|_| "Invalid SessionStart hook")?;
+                if managed_hook(&old) {
+                    if present || old != *desired {
+                        item.remove();
+                    } else {
+                        present = true;
+                    }
+                }
+            }
+            if !present {
+                array.append(cst_value(desired));
             }
         } else if value.is_object() && key != "models" {
             json_fields(

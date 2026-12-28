@@ -11,6 +11,6 @@ Use the numbers from `rproxy route show genius` to edit a target in place, even 
 
 Never allow paid use (`--allow-paid`, `--confirm-paid`) or confirm `--included-only-confirmed` unless the user asks for exactly that. If a command says that the settings are in the 0.3.0 format, show the user `rproxy settings migrate --dry-run` and let them decide: the former `ultra` becomes `genius`, and the former `genius` becomes `smart`.
 
-If the Meridian catalog is unreachable, say suggestions are unavailable and check `MERIDIAN_ADDR`. If the Meridian CLI is installed, start `meridian` in a second terminal and retry `rproxy provider connect meridian`. Offer manual mapping or skipping setup.
+If the Meridian catalog is unreachable, say suggestions are unavailable and check `MERIDIAN_ADDR`. rproxy starts an installed Meridian itself; if it stays unreachable, run `meridian` to see why, then retry `rproxy provider connect meridian`. Offer manual mapping or skipping setup.
 
 Reload the client after adding or removing a route. Before native installation in either client, remove only the old static `rproxy` provider block from its models configuration. Keep both plugin source directories in the checkout because OpenCode reads this shared skill.

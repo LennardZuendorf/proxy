@@ -77,7 +77,7 @@ struct Proxy {
 
 impl Proxy {
     async fn ready_meridian(&self) -> Result<(), StatusCode> {
-        if self.meridian_verified.load(Ordering::Acquire) {
+        if self.meridian_verified.load(Ordering::Acquire) && !meridian::gone(self.meridian).await {
             return Ok(());
         }
         let (reply, result) = oneshot::channel();
@@ -172,10 +172,14 @@ fn explained(result: Result<(), Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+pub(crate) type EnsureMeridian = mpsc::Sender<oneshot::Sender<Result<(), StatusCode>>>;
+
 async fn run(
     owned: &mut Option<tokio::process::Child>,
     control: &service::Control,
     status: status::StatusStore,
+    ensure_meridian: EnsureMeridian,
+    mut requests: mpsc::Receiver<oneshot::Sender<Result<(), StatusCode>>>,
 ) -> Result<(), Box<dyn Error>> {
     let listen = address("PROXY_ADDR", "127.0.0.1:8788")?;
     let meridian = address("MERIDIAN_ADDR", MERIDIAN_ADDR)?;
@@ -214,7 +218,6 @@ async fn run(
             Err(error) => return Err(error.into()),
         }
     }
-    let (ensure_meridian, mut requests) = mpsc::channel(16);
     let sessions = (|| -> io::Result<_> {
         let session_path = settings::path()?.with_file_name("session-routes.json");
         std::fs::create_dir_all(
@@ -234,7 +237,7 @@ async fn run(
         status,
         sessions,
         quota: quota::QuotaCache::default(),
-        providers: provider_runtime::ProviderRuntime::default(),
+        providers: provider_runtime::ProviderRuntime::keeping_paid(service::paid_marker()),
         spread: route_policy::Spread::default(),
         ensure_meridian,
         client,
@@ -254,6 +257,7 @@ async fn run(
         .route("/internal/routes/sessions", get(named_routes::sessions))
         .route("/internal/quota", get(named_routes::quota))
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
+        .layer(axum::middleware::from_fn(service::count_active))
         .with_state(proxy.clone());
     eprintln!(
         "Listening on http://{} for {} routes",
@@ -279,7 +283,9 @@ async fn run(
             }
             Some(reply) = requests.recv() => {
                 if reply.is_closed() { continue; }
-                let ready = if proxy.meridian_verified.load(Ordering::Acquire) {
+                let ready = if proxy.meridian_verified.load(Ordering::Acquire)
+                    && !meridian::gone(meridian).await
+                {
                     Ok(())
                 } else {
                     // Startup owns the child even when an edit adds the first Meridian route.
@@ -304,10 +310,33 @@ async fn run(
     }
 }
 
+/// Resolves when a supervised server's input closes, which happens when the
+/// supervisor ends. Never resolves for a server without one.
+async fn supervisor_gone(supervised: bool) {
+    let (gone, closed) = oneshot::channel::<()>();
+    if supervised {
+        // Not a Tokio blocking task, which the runtime would wait for on exit.
+        std::thread::spawn(move || {
+            let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+            let _ = gone.send(());
+        });
+        let _ = closed.await;
+    } else {
+        std::future::pending().await
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let mut args = env::args_os().skip(1);
-    if let Some(command) = args.next() {
+    // How `rproxy start` runs the background server: a supervisor, and under it a worker.
+    let command = args.next();
+    let worker = cfg!(unix) && command.as_ref().is_some_and(|name| name == "__worker");
+    if let Some(command) = command.filter(|_| !worker) {
+        #[cfg(unix)]
+        if command == "__supervise" {
+            return Ok(service::supervise().await?);
+        }
         if command == "--help" || command == "-h" {
             say(status::help());
             return Ok(());
@@ -387,10 +416,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
             };
             return explained(service::show_status(json).await);
         }
-        if let Some(action @ ("start" | "stop" | "restart")) = command.to_str()
+        if let Some(action @ ("ensure" | "start" | "stop" | "restart")) = command.to_str()
             && args.len() == 0
         {
-            return service::command(action).await;
+            return explained(service::command(action).await);
         }
         if command == "login"
             && args.next().is_some_and(|provider| provider == "chatgpt")
@@ -415,14 +444,25 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let _ = tokio::signal::ctrl_c().await;
     };
 
+    #[cfg(unix)]
+    let control = if worker {
+        meridian::join_server_group();
+        service::Control::bind_worker()?
+    } else {
+        service::Control::bind()?
+    };
+    #[cfg(not(unix))]
     let control = service::Control::bind()?;
+    let orphaned = supervisor_gone(worker);
     let status = status::StatusStore::default();
     let mut owned = None;
+    let (ensure_meridian, requests) = mpsc::channel(16);
     let result = tokio::select! {
         biased;
         _ = shutdown => Ok(()),
-        result = control.serve(&status) => result.map_err(Into::into),
-        result = run(&mut owned, &control, status.clone()) => result,
+        _ = orphaned => Ok(()),
+        result = control.serve(&status, &ensure_meridian) => result.map_err(Into::into),
+        result = run(&mut owned, &control, status.clone(), ensure_meridian.clone(), requests) => result,
     };
     if let Some(mut child) = owned {
         meridian::stop(&mut child).await?;

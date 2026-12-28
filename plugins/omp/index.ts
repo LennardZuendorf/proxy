@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { ensureServer } from "./ensure";
 import { aliases } from "./feed";
 import { routingHeaders, sessionHeaders } from "./session";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
@@ -12,6 +13,7 @@ export default function rproxy(pi: any) {
     if (error.code !== "ENOENT") throw error;
   }
   const { gateway, rows } = aliases(executable);
+  void ensureServer(executable);
   let sessionId: string | undefined;
   let agentSession: string | undefined;
   let fresh = false;
@@ -55,6 +57,9 @@ export default function rproxy(pi: any) {
         const url = new URL(request.url);
         if (!protocol || url.origin !== gateway || request.method !== "POST"
             || url.pathname !== `/v1/${protocol}`) return priorFetch(request);
+
+        // The server may have stopped since the plugin loaded, for example by a reboot.
+        await ensureServer(executable);
 
         const headers = new Headers(request.headers);
         for (const header of routingHeaders) headers.delete(header);

@@ -51,7 +51,7 @@ async fn models(provider: Provider) -> Result<Vec<String>> {
                 .ok()
                 .map(|s| HeaderValue::from_str(&s))
                 .transpose()?;
-            let mut list = meridian::catalog(&client, addr, key.as_ref()).await?;
+            let mut list = meridian::catalog_starting(&client, addr, key.as_ref()).await?;
             list.retain(|id| {
                 id.starts_with("claude-")
                     || ["opus", "fable", "haiku", "sonnet"].contains(&id.as_str())

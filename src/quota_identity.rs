@@ -123,6 +123,10 @@ async fn meridian_windows(
     let addr = crate::address("MERIDIAN_ADDR", crate::MERIDIAN_ADDR)?;
     let key = crate::meridian_key()?;
     let client = crate::http_client();
+    if crate::meridian::gone(addr).await && crate::meridian::executable().is_some() {
+        // The server starts and keeps it. A stopped server leaves the read to fail.
+        crate::meridian::start_through_server().await;
+    }
     let profiles = match crate::meridian::usage(&client, addr, key.as_ref()).await {
         Ok(profiles) => profiles,
         Err(reason) => return Ok(Err(reason)),
@@ -169,7 +173,8 @@ const USAGE: &str = "Usage: rproxy quota [--json]
        rproxy quota verify CONNECTION [--inference] --json
 
 Without verify, show the usage that the running server last read for each connection. quota verify
-makes one read-only check itself, and needs no running server.";
+makes one read-only check itself. For a Meridian connection it has the server start Meridian
+if nothing listens. Other checks need no running server.";
 
 /// The usage that the running server has cached.
 pub(crate) async fn cached() -> Result<Value, Box<dyn Error>> {

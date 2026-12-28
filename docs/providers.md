@@ -4,7 +4,7 @@
 
 Choose which account should serve your requests. Each recipe stands alone.
 Replace uppercase model IDs with exact IDs your account supports. After
-mapping a model, run `rproxy start` if stopped, then [connect an agent](agents.md).
+mapping a model, [connect an agent](agents.md). It starts the server when it needs it.
 
 | Account | Authentication | Allowance visible to Proxy |
 | --- | --- | --- |
@@ -23,8 +23,9 @@ After changing keys, let streams finish and run `rproxy restart` from that shell
 
 ## Claude via Meridian
 
-Follow step 1 of the [quick start](../README.md#quick-start) to sign in and
-start [Meridian](https://github.com/rynfar/meridian#quick-start). The default
+Follow step 1 of the [quick start](../README.md#quick-start) to install
+[Meridian](https://github.com/rynfar/meridian#quick-start) and sign in. Proxy
+starts it when it needs it. The default
 addresses are `127.0.0.1:3456` for Meridian and `127.0.0.1:8788` for Proxy.
 Set `MERIDIAN_API_KEY` for a protected gateway. Use `MERIDIAN_ADDR` and
 `PROXY_ADDR` for custom numeric loopback addresses such as `127.0.0.1:8789`.
@@ -37,9 +38,8 @@ rproxy aliases
 
 Choose `meridian`, accept suggestions or edit an individual name. Choose
 **s** to go back, **f** to finish and **y** after reviewing the changes.
-A saved ID stays fixed when the catalog changes. Discovery needs a running
-Meridian. When serving mapped routes, Proxy can launch an installed Meridian
-itself and stops the child it owns.
+A saved ID stays fixed when the catalog changes. Proxy launches an installed
+Meridian for discovery and for mapped routes, and stops the child it owns.
 
 For a specific Claude profile, substitute its name for `work`
 and use a model from `rproxy models`.
@@ -62,7 +62,8 @@ meridian profile add personal --chatgpt
 meridian profile list
 ```
 
-Start Meridian with the account enabled. In a second terminal, configure a
+Proxy starts Meridian when it needs it. If your Meridian needs options of its
+own to enable the account, start `meridian` yourself first. Then configure a
 single GPT target. This shape also works with the [Codex profile](agents.md#codex-cli).
 
 ```sh

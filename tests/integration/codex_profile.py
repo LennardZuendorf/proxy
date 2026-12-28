@@ -83,6 +83,9 @@ def check_install(binary):
         config = tomllib.loads(first_profile.decode())
         assert config['model'] == 'alpha' and config['model_provider'] == PROVIDER
         provider = config['model_providers'][PROVIDER]
+        auth = provider.pop('auth')
+        assert auth['command'] == '/bin/sh' and auth['args'][0] == '-c', auth
+        assert "PROXY_ADDR='127.0.0.1:8788'" in auth['args'][1] and ' ensure' in auth['args'][1], auth
         assert provider == {
             'name': 'rproxy', 'base_url': 'http://127.0.0.1:8788/v1',
             'wire_api': 'responses', 'requires_openai_auth': False, 'supports_websockets': False,
@@ -99,6 +102,13 @@ def check_install(binary):
         config = tomllib.loads(target.read_text())
         assert config['model'] == 'genius'
         assert config['model_providers'][PROVIDER]['base_url'] == 'http://[::1]:8877/v1'
+        # A profile from before the startup command is still recognized and gains it.
+        current = target.read_text()
+        start, end = current.index(f'\n[model_providers.{PROVIDER}.auth]'), current.index(f'\n[model_providers.{PROVIDER}.capabilities]')
+        target.write_text(current[:start] + current[end:])
+        install(binary, {**env, 'PROXY_ADDR': '[::1]:8877'})
+        assert target.read_text() == current
+
         kept = target.read_bytes()
         configure(env, {'genius': route('seat'), 'smart': {'targets': []}, 'alpha': route('gpt', 'seat'),
                         'saver': {**route(), 'saving': route('seat')['targets']}})
@@ -212,7 +222,7 @@ class Upstream(BaseHTTPRequestHandler):
         self.wfile.writelines(events[1:])
 
 
-def run_wire(binary, codex):
+def run_wire(binary, codex, started_by_codex=False):
     with tempfile.TemporaryDirectory(prefix='rproxy-codex-wire ') as tmp, LoopbackServer(
             ('127.0.0.1', 0), Upstream) as upstream:
         root = Path(tmp)
@@ -236,25 +246,33 @@ def run_wire(binary, codex):
             def loopback_command(destination, command, extra=''):
                 if not mac_sandbox.is_file():
                     return command
+                allowed = f'(remote ip "localhost:{destination}")'
+                if destination == '*':
+                    allowed += ' (remote unix-socket)'  # The server's control socket.
                 policy = (f'(version 1)(allow default)(deny network-outbound)'
-                          f'(allow network-outbound (remote ip "localhost:{destination}")){extra}')
+                          f'(allow network-outbound {allowed}){extra}')
                 return [str(mac_sandbox), '-p', policy, *command]
 
-            gateway = subprocess.Popen(loopback_command(upstream.server_port, [binary]), cwd=tmp,
-                env={**env, 'CHATGPT_API_BASE': f'http://127.0.0.1:{upstream.server_port}',
-                     'CHATGPT_ACCESS_TOKEN': 'fixture-token', 'CHATGPT_ACCOUNT_ID': 'fixture-account'},
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            for _ in range(120):
-                with socket.socket() as check:
-                    if check.connect_ex(('127.0.0.1', port)) == 0:
-                        break
-                assert gateway.poll() is None, gateway.stdout.read()
-                time.sleep(.05)
+            provider = {'CHATGPT_API_BASE': f'http://127.0.0.1:{upstream.server_port}',
+                        'CHATGPT_ACCESS_TOKEN': 'fixture-token', 'CHATGPT_ACCOUNT_ID': 'fixture-account'}
+            if started_by_codex:
+                # The profile's auth command starts the server, which inherits these.
+                env = {**env, **provider}
             else:
-                raise RuntimeError('rproxy fixture failed to bind')
+                gateway = subprocess.Popen(loopback_command(upstream.server_port, [binary]), cwd=tmp,
+                    env={**env, **provider}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                for _ in range(120):
+                    with socket.socket() as check:
+                        if check.connect_ex(('127.0.0.1', port)) == 0:
+                            break
+                    assert gateway.poll() is None, gateway.stdout.read()
+                    time.sleep(.05)
+                else:
+                    raise RuntimeError('rproxy fixture failed to bind')
             tool_sandbox = 'danger-full-access' if mac_sandbox.is_file() else 'read-only'
             policy = f'(deny file-write* (literal {json.dumps(str(marker))}))'
-            result = subprocess.run(loopback_command(port, [codex,
+            # A server that Codex starts shares its sandbox and must still reach the provider.
+            result = subprocess.run(loopback_command('*' if started_by_codex else port, [codex,
                 '-c', 'approval_policy="never"', 'exec', '--ephemeral', '--profile', 'rproxy',
                 '--sandbox', tool_sandbox, '--skip-git-repo-check', '--json',
                 'Read the temporary marker.txt with the shell, then report that you read it.'], policy),
@@ -278,9 +296,14 @@ def run_wire(binary, codex):
             if gateway is not None:
                 gateway.terminate()
                 gateway.wait(timeout=5)
+            if started_by_codex:
+                subprocess.run([binary, 'stop'], env=env, capture_output=True, timeout=30)
             upstream.shutdown()
             thread.join()
-    print('Codex Responses streamed tool call and encrypted reasoning replay passed through rproxy')
+    if started_by_codex:
+        print('Codex started a stopped rproxy before its first request')
+    else:
+        print('Codex Responses streamed tool call and encrypted reasoning replay passed through rproxy')
 
 
 if __name__ == '__main__':
@@ -292,3 +315,4 @@ if __name__ == '__main__':
     check_install(binary)
     if args.codex:
         run_wire(binary, str(args.codex.resolve()))
+        run_wire(binary, str(args.codex.resolve()), started_by_codex=True)

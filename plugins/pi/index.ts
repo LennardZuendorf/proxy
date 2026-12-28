@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { createProvider, type ProviderStreams, type StreamOptions } from "@earendil-works/pi-ai";
 import { anthropicMessagesApi, openAIResponsesApi } from "@earendil-works/pi-ai/compat";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { ensureServer } from "../omp/ensure";
 import { aliases } from "../omp/feed";
 
 export default function rproxy(pi: ExtensionAPI) {
@@ -20,8 +21,14 @@ export default function rproxy(pi: ExtensionAPI) {
 
   let codingSession: string | undefined;
   // Pi emits session_start on startup and after replacing the active session.
-  pi.on("session_start", (_event, ctx) => {
+  pi.on("session_start", async (_event, ctx) => {
     codingSession = ctx.sessionManager.getSessionId();
+    // Only warm the server up: this session may use another provider.
+    void ensureServer(executable);
+  });
+  // Pi streams start synchronously. It waits for this hook before each model request.
+  pi.on("before_provider_request", async (_event, ctx) => {
+    if (ctx.model?.provider === "rproxy") await ensureServer(executable);
   });
 
   function requestOptions<T extends StreamOptions>(options?: T): T | undefined {

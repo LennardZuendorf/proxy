@@ -1,8 +1,11 @@
 use std::{
+    env,
     error::Error,
     io,
     net::SocketAddr,
+    path::{Path, PathBuf},
     process::Stdio,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, SystemTime},
 };
 
@@ -12,6 +15,7 @@ use axum::{
 };
 use serde_json::Value;
 use tokio::{
+    net::TcpStream,
     process::{Child, Command},
     time::{sleep, timeout},
 };
@@ -20,6 +24,14 @@ use crate::{
     HttpClient,
     meridian_usage::{self, ProfileUsage},
 };
+
+/// Set in a supervised server: its Meridian stays in the server's process group,
+/// which the supervisor ends after a crash.
+static IN_SERVER_GROUP: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn join_server_group() {
+    IN_SERVER_GROUP.store(true, Ordering::Relaxed);
+}
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -194,6 +206,106 @@ pub(crate) async fn usage(
     timeout(USAGE_TIMEOUT, read).await.unwrap_or(Err(FAILED))
 }
 
+/// Where package managers put `meridian` and `node`.
+fn package_folders() -> Vec<PathBuf> {
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let own = home
+        .iter()
+        .flat_map(|home| [".npm-global/bin", ".local/bin"].map(|folder| home.join(folder)));
+    ["/opt/homebrew/bin", "/usr/local/bin"]
+        .map(PathBuf::from)
+        .into_iter()
+        .chain(own)
+        .collect()
+}
+
+/// Where `meridian` is installed. A server started by the menu bar app or another
+/// desktop program can have a PATH without the folders package managers use.
+pub(crate) fn executable() -> Option<PathBuf> {
+    env::var_os("PATH")
+        .iter()
+        .flat_map(env::split_paths)
+        .chain(package_folders())
+        .map(|folder| folder.join("meridian"))
+        .find(|candidate| runnable(candidate))
+}
+
+fn runnable(file: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        file.is_file()
+    }
+}
+
+/// Whether nothing listens where Meridian was.
+pub(crate) async fn gone(addr: SocketAddr) -> bool {
+    matches!(
+        timeout(PROBE_TIMEOUT, TcpStream::connect(addr)).await,
+        Ok(Err(error)) if error.kind() == io::ErrorKind::ConnectionRefused
+    )
+}
+
+/// The catalog, after asking the server to start Meridian when nothing listens.
+pub(crate) async fn catalog_starting(
+    client: &HttpClient,
+    addr: SocketAddr,
+    key: Option<&HeaderValue>,
+) -> io::Result<Vec<String>> {
+    let first = catalog(client, addr, key).await;
+    let refused = matches!(&first, Err(e) if e.kind() == io::ErrorKind::ConnectionRefused);
+    // The server keeps the Meridian it starts. Without one to start, do not start a server.
+    if refused && executable().is_some() && start_through_server().await {
+        return catalog(client, addr, key).await;
+    }
+    first
+}
+
+/// A server started from inside a coding agent inherits the agent's settings. Those
+/// that point the agent at rproxy must not reach Meridian, which would ask Anthropic
+/// for a route name as if it were a model.
+fn drop_client_settings(command: &mut Command) {
+    let ours = env::var("PROXY_ADDR").unwrap_or_else(|_| "127.0.0.1:8788".into());
+    let points_here = env::var("ANTHROPIC_BASE_URL")
+        .is_ok_and(|url| url.trim_end_matches('/') == format!("http://{ours}"));
+    let agent = env::var_os("CLAUDECODE").is_some();
+    if !points_here && !agent {
+        return;
+    }
+    for (name, _) in env::vars_os() {
+        let Some(name) = name.to_str() else { continue };
+        let client = matches!(
+            name,
+            "CLAUDECODE" | "CLAUDE_CODE_ENTRYPOINT" | "CLAUDE_CODE_SESSION_ID"
+        ) || points_here
+            && (matches!(
+                name,
+                "ANTHROPIC_BASE_URL"
+                    | "ANTHROPIC_AUTH_TOKEN"
+                    | "ANTHROPIC_MODEL"
+                    | "ANTHROPIC_SMALL_FAST_MODEL"
+            ) || name.starts_with("ANTHROPIC_DEFAULT_"));
+        if client {
+            command.env_remove(name);
+        }
+    }
+}
+
+/// Have the server start Meridian. Says why when there can be no server.
+pub(crate) async fn start_through_server() -> bool {
+    crate::service::ensure_meridian()
+        .await
+        .unwrap_or_else(|reason| {
+            eprintln!("{reason}");
+            false
+        })
+}
+
 pub async fn prepare(
     client: &HttpClient,
     addr: SocketAddr,
@@ -209,14 +321,30 @@ pub async fn prepare(
         Err(error) => return Err(error),
     }
 
-    let mut command = Command::new("meridian");
+    let found = executable();
+    let program = found.clone().unwrap_or_else(|| "meridian".into());
+    let mut command = Command::new(program);
+    drop_client_settings(&mut command);
+    // Meridian is a Node script. `node` sits beside it or where a package manager put it.
+    if let Some(folder) = found.as_deref().and_then(Path::parent) {
+        let path = env::var_os("PATH").unwrap_or_default();
+        let folders = std::iter::once(folder.to_owned())
+            .chain(env::split_paths(&path))
+            .chain(package_folders());
+        if let Ok(path) = env::join_paths(folders) {
+            command.env("PATH", path);
+        }
+    }
     command
         .env("MERIDIAN_HOST", addr.ip().to_string())
         .env("MERIDIAN_PORT", addr.port().to_string())
         .stdin(Stdio::null())
         .kill_on_drop(true);
     #[cfg(unix)]
-    command.process_group(0);
+    if !IN_SERVER_GROUP.load(Ordering::Relaxed) {
+        // A terminal's Ctrl-C then reaches only the server, which stops Meridian itself.
+        command.process_group(0);
+    }
     let child = command.spawn().map_err(|error| {
         let hint = format!("Could not launch meridian from PATH: {error}. Install @rynfar/meridian or start Meridian on {addr}.");
         io::Error::new(error.kind(), hint)

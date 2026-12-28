@@ -49,6 +49,7 @@ run pi_plugin.py --pi "$(command -v pi)"
 run client_plugins.py --installation native
 run client_plugins.py --installation rproxy
 run claude_code.py
+run self_start.py
 
 if [ "$fail" != 0 ]; then
   printf 'xx e2e FAILED\n' >&2

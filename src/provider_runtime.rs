@@ -516,9 +516,40 @@ pub struct ProviderRuntime {
     native: Arc<RwLock<HashMap<NativeKey, NativeView>>>,
     meridian: Arc<RwLock<MeridianUsage>>,
     paid_go: Arc<Mutex<HashSet<QuotaAccountKey>>>,
+    /// Where `paid_go` is kept, and the boot it belongs to.
+    paid_file: Option<Arc<(std::path::PathBuf, String)>>,
 }
 
+/// The boot, then the accounts seen paying in it.
+type PaidFile = (String, Vec<(String, String, Option<String>)>);
+
 impl ProviderRuntime {
+    /// Keep the paid accounts in `file`, and start with those already there.
+    pub fn keeping_paid(file: Option<(std::path::PathBuf, String)>) -> Self {
+        let runtime = Self {
+            paid_file: file.map(Arc::new),
+            ..Self::default()
+        };
+        if let Some((path, boot)) = runtime.paid_file.as_deref()
+            && let Ok(text) = std::fs::read_to_string(path)
+            && let Ok((seen, accounts)) = serde_json::from_str::<PaidFile>(&text)
+            && seen == *boot
+        {
+            runtime
+                .paid_go
+                .lock()
+                .unwrap()
+                .extend(accounts.into_iter().map(|(provider, account, workspace)| {
+                    QuotaAccountKey {
+                        provider,
+                        account,
+                        workspace,
+                    }
+                }));
+        }
+        runtime
+    }
+
     pub fn hosted(
         &self,
         connection: &Connection,
@@ -612,7 +643,28 @@ impl ProviderRuntime {
     }
 
     pub fn record_paid_go(&self, account: QuotaAccountKey) {
-        self.paid_go.lock().unwrap().insert(account);
+        let mut paid = self.paid_go.lock().unwrap();
+        if !paid.insert(account) {
+            return;
+        }
+        let Some((path, boot)) = self.paid_file.as_deref() else {
+            return;
+        };
+        let accounts = paid
+            .iter()
+            .map(|key| {
+                (
+                    key.provider.clone(),
+                    key.account.clone(),
+                    key.workspace.clone(),
+                )
+            })
+            .collect();
+        let file: PaidFile = (boot.clone(), accounts);
+        if let Ok(text) = serde_json::to_string(&file) {
+            // The block already holds in memory, so a failed write costs only the restart case.
+            let _ = std::fs::write(path, text);
+        }
     }
 
     fn projection(

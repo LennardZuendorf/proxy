@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import shutil
+import socket
 import tempfile
 import pty
 import select
@@ -64,6 +65,8 @@ if args.installation == 'rproxy':
         assert primary.read_text() == '{}\n' and not (base / 'data').exists()
         result = subprocess.run([str(binary), 'install', 'opencode'], cwd=base, env=env, text=True, capture_output=True)
         assert result.returncode == 0, (result.stdout, result.stderr)
+        # This host only lists models. Keep its plugin from leaving a server behind.
+        subprocess.run([str(binary), 'stop'], env=env, check=True, capture_output=True)
         host = subprocess.run(['opencode', '--standalone', 'models'], cwd=base, env=env, text=True, capture_output=True, timeout=60)
         assert host.returncode == 0 and 'rproxy/stale' not in host.stdout, (host.stdout, host.stderr)
     with tempfile.TemporaryDirectory(prefix='rproxy install ') as tmp:
@@ -71,7 +74,11 @@ if args.installation == 'rproxy':
         standalone = base / 'bin/rproxy'
         standalone.parent.mkdir()
         shutil.copy2(binary, standalone)
-        env = {'HOME': tmp, 'PATH': HOST_PATH, 'TERM': 'dumb',
+        # Its own port, so that a server the plugin starts never takes yours.
+        with socket.socket() as free:
+            free.bind(('127.0.0.1', 0))
+            address = f'127.0.0.1:{free.getsockname()[1]}'
+        env = {'HOME': tmp, 'PATH': HOST_PATH, 'TERM': 'dumb', 'PROXY_ADDR': address,
                'XDG_CONFIG_HOME': str(base / 'config'), 'XDG_DATA_HOME': str(base / 'data')}
         def install(*arguments):
             return subprocess.run([str(standalone), 'install', *arguments],
@@ -144,6 +151,7 @@ if args.installation == 'rproxy':
         assert 'rproxy/genius' in client('opencode', '--standalone', 'models')
         assert 'genius' in client('omp', 'models', 'list')
         assert 'rproxy: Inspect and configure rproxy routes and connections.' in client('omp', 'render-system', '-p', '--model', 'rproxy/genius', '--no-project')
+        subprocess.run([str(standalone), 'stop'], env=env, check=True, capture_output=True)
     with tempfile.TemporaryDirectory(prefix='rproxy conflict ') as tmp:
         base = Path(tmp)
         env = {'HOME': tmp, 'PATH': HOST_PATH,
@@ -254,6 +262,8 @@ with tempfile.TemporaryDirectory(prefix='rproxy-native-') as tmp:
         return p.stdout + p.stderr
     def cli(*args):
         return run(str(binary), *args)
+    # These hosts only list models. Keep their plugins from leaving a server behind.
+    cli('stop')
     def omp():
         return run('omp', 'models', 'list')
     assert not (base / 'config/rproxy/settings.json').exists()
@@ -352,6 +362,7 @@ with tempfile.TemporaryDirectory(prefix='rproxy-no-path-') as tmp:
         assert p.returncode == 0, (cmd, p.stdout, p.stderr)
         return p.stdout + p.stderr
     no_path_run(str(binary), 'alias', 'set', 'genius', '--primary', 'meridian/opus')
+    no_path_run(str(binary), 'stop')
     omp_package = base / 'omp-package'
     shutil.copytree(ROOT / 'plugins/omp', omp_package)
     no_path_run('omp', 'plugin', 'link', str(omp_package), '--scope=user')

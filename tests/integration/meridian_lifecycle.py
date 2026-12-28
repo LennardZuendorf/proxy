@@ -43,6 +43,9 @@ class Fixture(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        # A test creates this file to keep a reply in flight.
+        while (Path(os.environ["TEST_STATE"]) / "hold").exists():
+            time.sleep(.02)
         self.reply({"model": body["model"], "pid": os.getpid()})
 
 
@@ -54,6 +57,7 @@ def fake_meridian():
     time.sleep(.15)
     with LoopbackServer(("127.0.0.1", int(os.environ["MERIDIAN_PORT"])), Fixture) as server:
         (state / "ready").touch()
+        (state / "started_with.json").write_text(json.dumps({"env": dict(os.environ), "cwd": os.getcwd()}))
         server.serve_forever()
 
 
