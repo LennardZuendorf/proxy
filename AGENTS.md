@@ -6,6 +6,11 @@ rproxy is one Rust daemon with client plugins and a menu bar app. Start with
 [README.md](README.md) and [docs/spec/](docs/spec/README.md); invoke the `spec` skill before you
 change the spec.
 
+## Pull request titles
+
+Always use the Conventional Commits format `type: summary` or `type(scope): summary`.
+Choose a prefix that fits the change, such as `feat:`, `fix:`, `chore:`, `docs:`, `ci:`, `test:` or `refactor:`.
+
 ## CI and tests
 
 CI runs only what the changed files can affect. The contract is [docs/spec/tech/ci.md](docs/spec/tech/ci.md). Keep it that way:
