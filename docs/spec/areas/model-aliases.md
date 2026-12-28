@@ -25,7 +25,7 @@ A fresh configuration has four unmapped [tiers](../decisions/tier-names.md) call
 
 ## Settings and routing
 
-Tiers and custom names resolve through [one routing engine](../decisions/one-routing-engine.md). Each route has an ordered target list and can have a separate saving list. A target names a connection and model. Catalog refreshes leave saved IDs intact. `alias set` is a shortcut for the first two targets. Use `route` for full lists, mode and reserves.
+Tiers and custom names resolve through [one routing engine](../decisions/one-routing-engine.md). Each route has an ordered target list and can have a separate saving list. A target names a connection and model. Catalog refreshes leave saved IDs intact. `rproxy alias set` supports routes with at most two main targets. For longer lists use `rproxy route target add`, `set`, `remove` or `move`. Use `rproxy route set` for mode and reserves.
 
 The terminal menu and CLI commands use the same local settings. The server reads the settings file per request. Legacy files retain their alias tables, including empty tables and Meridian `auto` targets. `GENIUS_MODEL` and `CHATGPT_MODEL` no longer seed fresh settings. A 0.3.0 file remains readable until the user confirms [migration](../../upgrade.md). The [macOS app](../tech/surfaces.md) currently reads status and controls the service.
 
