@@ -268,7 +268,7 @@ function Panel() {
   function quit() {
     if (!core) return
     setLocalError("")
-    void core.invoke("quit_menu_bar").catch(() => setLocalError("Could not quit rproxy Menu Bar."))
+    void core.invoke("quit_menu_bar").catch(() => setLocalError("Could not quit rproxy."))
   }
 
   return (
@@ -314,7 +314,7 @@ function Panel() {
         <Separator />
         <div className="quit-row">
           <Button className="quit-button" size="sm" variant="ghost" onClick={quit}>
-            Quit rproxy Menu Bar <LogOut aria-hidden="true" />
+            Quit rproxy <LogOut aria-hidden="true" />
           </Button>
         </div>
       </footer>

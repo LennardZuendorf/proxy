@@ -180,7 +180,7 @@ Modes other than `default` need an agent that sends a session identity. The
 
 ## Menu bar app
 
-**rproxy Menu Bar** shows service health, recent routing decisions and remaining quota, and
+The **rproxy** menu bar app shows service health, recent routing decisions and remaining quota, and
 can start, stop and restart the server. If `rproxy` was installed before the app, upgrade it
 first:
 
