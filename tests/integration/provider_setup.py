@@ -13,10 +13,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from loopback import LoopbackServer
+from meridian_loopback import fixture_env
 
 binary = os.path.abspath(sys.argv[1])
 with tempfile.TemporaryDirectory() as home:
-    env = dict(os.environ, HOME=home, XDG_CONFIG_HOME=home, MERIDIAN_ADDR='127.0.0.1:1', RPROXY_TEST_LOGIN_STATUS='unknown')
+    env = dict(fixture_env(home), MERIDIAN_ADDR='127.0.0.1:1', RPROXY_TEST_LOGIN_STATUS='unknown')
     p = subprocess.run([binary, 'models', '--json'], env=env, capture_output=True, text=True)
     assert p.returncode == 0, p.stderr
     data = json.loads(p.stdout)
@@ -44,9 +45,7 @@ thread = threading.Thread(target=server.serve_forever, daemon=True)
 thread.start()
 try:
     with tempfile.TemporaryDirectory() as home:
-        env = dict(os.environ, HOME=home, XDG_CONFIG_HOME=home,
-                   MERIDIAN_ADDR=f'127.0.0.1:{server.server_port}',
-                   RPROXY_TEST_LOGIN_STATUS='absent', PATH='/usr/bin:/bin')
+        env = dict(fixture_env(home), MERIDIAN_ADDR=f'127.0.0.1:{server.server_port}')
         def catalog():
             result = subprocess.run([binary, 'models', '--json'], env=env, capture_output=True, text=True, timeout=10)
             assert result.returncode == 0, result.stderr
