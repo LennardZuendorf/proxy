@@ -5,19 +5,18 @@ import {
   ArrowRight,
   CircleAlert,
   CircleCheck,
-  Clock3,
+  History,
   LoaderCircle,
-  LogOut,
   Play,
   RotateCw,
   Square,
 } from "lucide-react"
 
-import brandIcon from "../../icons/rproxy.png"
-import { Badge } from "@/components/ui/badge"
+import brandIcon from "../../../../assets/brand/icon.svg"
+import { PanelShell } from "@/components/panel"
+import { Card } from "@/components/ui/card"
+import { Accordion, AccordionItem, AccordionTrigger, AccordionContent } from "@/components/ui/accordion"
 import { Button } from "@/components/ui/button"
-import { Separator } from "@/components/ui/separator"
-import { cn } from "@/lib/utils"
 import { core, type Action, type PanelView, type Route, type Usage } from "@/status"
 import "./panel.css"
 
@@ -86,8 +85,14 @@ function ageLabel(age: number) {
 
 function localTime(at: number) {
   const date = new Date(at)
-  return Number.isNaN(date.valueOf()) ? "time unknown" :
-    date.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })
+  return Number.isNaN(date.valueOf())
+    ? "time unknown"
+    : date.toLocaleString(undefined, {
+        month: "short",
+        day: "numeric",
+        hour: "numeric",
+        minute: "2-digit",
+      })
 }
 
 function observationLabel(view: PanelView | null, connectionFailed: boolean) {
@@ -102,13 +107,15 @@ function observationLabel(view: PanelView | null, connectionFailed: boolean) {
   return `Observed ${age.toLowerCase()}`
 }
 
-function ServiceStatus({ view, connectionFailed }: {
+function ServiceStatus({
+  view,
+  connectionFailed,
+}: {
   view: PanelView | null
   connectionFailed: boolean
 }) {
   const service = view?.service ?? (connectionFailed ? "unavailable" : null)
   const expired = view && view.freshness !== "fresh" && view.observed_at_ms !== null && !view.last_known
-  const tone = expired ? "stale" : service
   const failure = view?.last_failure
   const step = expired
     ? "Wait for a new status reading."
@@ -117,22 +124,15 @@ function ServiceStatus({ view, connectionFailed }: {
       : service && guidance[service]
 
   return (
-    <section className="service" aria-label="Local service" aria-live="polite">
-      <div className="service-copy">
-        <h2>Local service</h2>
-        <p><Clock3 size={12} aria-hidden="true" />{observationLabel(view, connectionFailed)}</p>
-      </div>
-      <Badge className={cn("status-badge", tone && `status-${tone}`)} variant="secondary">
-        <span className="status-dot" aria-hidden="true" />
-        {service ? serviceLabels[service] : "Checking"}
-      </Badge>
+    <div className="service-detail" role="status">
       {failure && (
-        <p className="service-detail">Last failure · {failures[failure.code]}
+        <p>
+          Last failure · {failures[failure.code]}
           {failure.at_ms !== null && <> · {localTime(failure.at_ms)}</>}
         </p>
       )}
-      {step && !view?.pending && <p className="service-detail">{step}</p>}
-    </section>
+      {step && !view?.pending && <p>{step}</p>}
+    </div>
   )
 }
 
@@ -148,46 +148,72 @@ function RouteRow({ route }: { route: Route }) {
         </div>
       </div>
       <p className="route-reason">
-        <ArrowDownRight size={12} aria-hidden="true" />{route.reason}
+        <ArrowDownRight size={12} aria-hidden="true" />
+        {route.reason}
         {route.at_ms !== null && <time>{localTime(route.at_ms)}</time>}
       </p>
     </li>
   )
 }
 
-function RouteList({ view, connectionFailed }: {
-  view: PanelView | null
-  connectionFailed: boolean
-}) {
+function RouteList({ view, connectionFailed }: { view: PanelView | null; connectionFailed: boolean }) {
   return (
-    <section className="routes" aria-labelledby="routes-heading">
-      <h2 id="routes-heading">{view?.last_known ? "Last known routes" : "Recent routes"}</h2>
+    <Card className="routes" aria-labelledby="routes-heading">
+      <h2 className="heading" id="routes-heading">
+        {view?.last_known ? "Last known routes" : "Recent routes"}
+      </h2>
       {view?.recent_routes.length ? (
         <>
-          <ol className="route-list"><RouteRow route={view.recent_routes[0]} /></ol>
+          <ol className="route-list">
+            <RouteRow route={view.recent_routes[0]} />
+          </ol>
           {view.recent_routes.length > 1 && (
-            <details>
-              <summary>Earlier routes ({view.recent_routes.length - 1})</summary>
-              <ol className="route-list">
-                {view.recent_routes.slice(1).map((route, index) => <RouteRow key={index} route={route} />)}
-              </ol>
-            </details>
+            <Accordion type="single" collapsible>
+              <AccordionItem value="history">
+                <AccordionTrigger className="row">
+                  <span className="summary">
+                    <History />
+                    Earlier routes ({view.recent_routes.length - 1})
+                  </span>
+                </AccordionTrigger>
+                <AccordionContent className="details">
+                  <ol className="route-list">
+                    {view.recent_routes.slice(1).map((route, index) => (
+                      <RouteRow key={index} route={route} />
+                    ))}
+                  </ol>
+                </AccordionContent>
+              </AccordionItem>
+            </Accordion>
           )}
         </>
       ) : (
         <p className="empty-routes">
           {(view && !view.history_available) || connectionFailed
             ? "Routing history unavailable."
-            : view ? "No recent routing decisions." : "Waiting for status…"}
+            : view
+              ? "No recent routing decisions."
+              : "Waiting for status…"}
         </p>
       )}
-    </section>
+    </Card>
   )
+}
+
+function targetId(target: NonNullable<PanelView["quota"]>["targets"][number]) {
+  return JSON.stringify([
+    target.alias,
+    target.private_ordinal,
+    target.provider,
+    target.list,
+    target.position,
+  ])
 }
 
 function QuotaStatus({ view }: { view: PanelView }) {
   const quota = view.quota
-  const now = view.observed_at_ms !== null && view.age_ms !== null ? view.observed_at_ms + view.age_ms : null
+  const now =
+    view.observed_at_ms !== null && view.age_ms !== null ? view.observed_at_ms + view.age_ms : null
 
   function reading({ freshness, observed_at_ms: at }: Usage) {
     const age = now !== null && at !== null && now >= at ? ageLabel(now - at) : null
@@ -197,30 +223,60 @@ function QuotaStatus({ view }: { view: PanelView }) {
   }
 
   return (
-    <section className="quota" aria-label="Quota">
-      <div className="quota-heading">
+    <Card className="quota" aria-label="Quota">
+      <div className="heading">
         <h2>Quota{quota?.truncated && " · Partial list"}</h2>
-        <span>{quota ? reading(quota) : "Unavailable"}</span>
+        <small>{quota ? reading(quota) : "Unavailable"}</small>
       </div>
       {quota && !quota.current && <p>Last known usage. Waiting for an update.</p>}
-      {quota?.targets.map((target, index) => (
-        <div className="quota-target" key={index}>
-          <div className="quota-heading">
-            <h3>{target.alias}{target.private_ordinal && ` ${target.private_ordinal}`} · {target.provider} · {target.list} {target.position}</h3>
-            <span>{reading(target)}</span>
-          </div>
-          {target.waiting_for_usage && <p className="quota-warning">Waiting for safe usage</p>}
-          {target.blocked && <p className="quota-warning">Blocked</p>}
-          {target.windows.map((window, index) => (
-            <div className="quota-window" key={index}>
-              <div>{windowLabels[window.kind]} · {window.remaining_percent === null
-                ? "Remaining unknown" : `${window.remaining_percent.toLocaleString(undefined, { maximumFractionDigits: 2 })}% remaining`}</div>
-              <span>{reading(window)} · {window.resets_at_ms === null ? "Reset unknown" : `Reset ${localTime(window.resets_at_ms)}`}</span>
-            </div>
+      {quota?.targets.length ? (
+        <Accordion type="multiple" defaultValue={[targetId(quota.targets[0])]}>
+          {quota?.targets.map((target) => (
+            <AccordionItem key={targetId(target)} value={targetId(target)}>
+              <AccordionTrigger className="row">
+                <span className="summary">
+                  <span>
+                    {target.alias}
+                    {target.private_ordinal && ` ${target.private_ordinal}`} · {target.provider} ·{" "}
+                    {target.list} {target.position}
+                    {target.waiting_for_usage && (
+                      <span className="warning"> · Waiting for safe usage</span>
+                    )}
+                    {target.blocked && <span className="warning"> · Blocked</span>}
+                  </span>
+                  <small>{reading(target)}</small>
+                </span>
+              </AccordionTrigger>
+              <AccordionContent className="details">
+                {target.windows.map((window, index) => (
+                  <div className="quota-window" key={index}>
+                    <div>
+                      {windowLabels[window.kind]} ·{" "}
+                      {window.remaining_percent === null
+                        ? "Remaining unknown"
+                        : `${window.remaining_percent.toLocaleString(undefined, { maximumFractionDigits: 2 })}% remaining`}
+                    </div>
+                    {window.remaining_percent !== null && (
+                      <meter
+                        aria-label={windowLabels[window.kind] + " remaining"}
+                        max={100}
+                        value={window.remaining_percent}
+                      />
+                    )}
+                    <span>
+                      {reading(window)} ·{" "}
+                      {window.resets_at_ms === null
+                        ? "Reset unknown"
+                        : `Reset ${localTime(window.resets_at_ms)}`}
+                    </span>
+                  </div>
+                ))}
+              </AccordionContent>
+            </AccordionItem>
           ))}
-        </div>
-      ))}
-    </section>
+        </Accordion>
+      ) : null}
+    </Card>
   )
 }
 
@@ -271,54 +327,68 @@ function Panel() {
     void core.invoke("quit_menu_bar").catch(() => setLocalError("Could not quit rproxy."))
   }
 
+  const service = view?.service ?? (connectionFailed ? "unavailable" : null)
+  const showStart = service === "stopped" || view?.allowed_actions.includes("start")
   return (
-    <div className="panel">
-      <header className="panel-header">
-        <img src={brandIcon} alt="" width={34} height={34} className="brand-icon" />
-        <h1>rproxy</h1>
-      </header>
-      <main className="panel-content" tabIndex={0} aria-label="Service status and routing">
-        <ServiceStatus view={view} connectionFailed={connectionFailed} />
-        <RouteList view={view} connectionFailed={connectionFailed} />
-        {view && <QuotaStatus view={view} />}
-      </main>
-      <footer className="panel-footer">
-        <Separator />
-        <div className="controls">
-          <div className="action-feedback" aria-live="polite" aria-atomic="true">
-            {pendingLabel ? (
-              <p><LoaderCircle className="pending-icon animate-spin" size={14} aria-hidden="true" />{pendingLabel}</p>
-            ) : feedback && (
-              <p className={`feedback-${feedback.kind}`}>
-                {feedback.kind === "success"
-                  ? <CircleCheck size={14} aria-hidden="true" />
-                  : <CircleAlert size={14} aria-hidden="true" />}
-                {feedback.message}
-              </p>
-            )}
-          </div>
-          <div className="service-actions" role="group" aria-label="Service actions">
-            {actions.map(({ key, label, Icon }) => (
-              <Button
-                key={key}
-                size="sm"
-                variant={key === "start" ? "secondary" : "outline"}
-                disabled={Boolean(pending) || !view?.allowed_actions.includes(key)}
-                onClick={() => void requestAction(key)}
-              >
-                <Icon aria-hidden="true" />{label}
-              </Button>
-            ))}
-          </div>
-        </div>
-        <Separator />
-        <div className="quit-row">
-          <Button className="quit-button" size="sm" variant="ghost" onClick={quit}>
-            Quit rproxy <LogOut aria-hidden="true" />
+    <PanelShell
+      title="rproxy"
+      icon={brandIcon}
+      label="Service status and routing"
+      subtitle={observationLabel(view, connectionFailed)}
+      status={
+        <span role="status" className={service === "failed" ? "warning" : ""}>
+          {service ? serviceLabels[service] : "Checking"}
+          {view && (
+            <span className="sr-only">
+              {view.last_known
+                ? " · Last known"
+                : view.freshness === "stale"
+                  ? " · Stale"
+                  : view.freshness === "unknown"
+                    ? " · Freshness unknown"
+                    : " · Current"}
+            </span>
+          )}
+        </span>
+      }
+      backgroundTask="the proxy"
+      quit={quit}
+      actions={actions
+        .filter(
+          ({ key }) => key !== (showStart ? "stop" : "start") || view?.allowed_actions.includes(key),
+        )
+        .map(({ key, label, Icon }) => (
+          <Button
+            key={key}
+            size="sm"
+            variant={key === "stop" ? "outline" : "default"}
+            disabled={Boolean(pending) || !view?.allowed_actions.includes(key)}
+            onClick={() => void requestAction(key)}
+          >
+            <Icon aria-hidden="true" />
+            {label}
           </Button>
-        </div>
-      </footer>
-    </div>
+        ))}
+      feedback={
+        pendingLabel ? (
+          <p>
+            <LoaderCircle className="animate-spin" />
+            {pendingLabel}
+          </p>
+        ) : (
+          feedback && (
+            <p className={`feedback-${feedback.kind}`}>
+              {feedback.kind === "success" ? <CircleCheck /> : <CircleAlert />}
+              {feedback.message}
+            </p>
+          )
+        )
+      }
+    >
+      <ServiceStatus view={view} connectionFailed={connectionFailed} />
+      <RouteList view={view} connectionFailed={connectionFailed} />
+      {view && <QuotaStatus view={view} />}
+    </PanelShell>
   )
 }
 

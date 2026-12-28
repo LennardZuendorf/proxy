@@ -48,6 +48,7 @@ class ChangesTest(unittest.TestCase):
             ('docs/verification.md', ''),
             ('src/new.rs', 'lint test macos e2e'),
             ('plugins/omp/skills/rproxy/SKILL.md', 'lint test e2e'),
+            ('assets/brand/icon.svg', 'lint test macos menu'),
             ('crates/rproxy-menu-bar/ui/src/main.tsx', 'lint test macos menu'),
             ('packaging/homebrew/render', 'lint test'),
             ('scripts/test_publish_release.py', 'lint test'),
