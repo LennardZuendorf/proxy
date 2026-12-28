@@ -19,7 +19,12 @@ if want spec; then
   if command -v vibe >/dev/null; then run spec vibe spec validate --strict
   else run spec vibe-spec validate --strict; fi
 fi
-if want lint; then run lint ./scripts/lint.sh; fi
+# Every change gets the secret scan, prose included; `lint` has it when it runs.
+if want lint; then run lint ./scripts/lint.sh
+else
+  run secrets ./scripts/secret-scan.sh
+  run secrets-worktree ./scripts/secret-scan.sh --worktree
+fi
 if want test || { want macos && [ "$(uname -s)" = Darwin ]; }; then run test ./scripts/test.sh; fi
 if want e2e; then run e2e ./scripts/e2e.sh; fi
 

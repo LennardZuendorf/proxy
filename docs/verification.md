@@ -5,7 +5,7 @@ CI (`.github/workflows/ci.yml`) and `task check` run the same scripts.
 | Job | Task | Script | What it runs |
 |---|---|---|---|
 | `spec` | `task spec` | `vibe spec validate --strict` | The `docs/spec/` tree |
-| `lint` | `task lint` | `scripts/lint.sh` | `cargo fmt` and clippy (CLI and menu bar crate), menu bar UI type check and bundle, `shellcheck`, `actionlint`, secret scan of `HEAD` |
+| `lint` | `task lint` | `scripts/lint.sh` | `cargo fmt` and clippy (CLI and menu bar crate), menu bar UI type check and bundle, `shellcheck`, `actionlint`, secret scan of `HEAD`, and locally of the working tree; a change that skips `lint` still gets the scan |
 | `test` | `task test` | `scripts/test.sh` | `cargo test`, `tests/integration/` against the built binary, the release script tests, the menu bar crate tests |
 | `test (macos)` | `task test` on a Mac | `scripts/test.sh` | The same, with the macOS code and app compiled and a turn through the real Codex CLI (`CODEX_BIN`) |
 | `e2e` | `task e2e` | `scripts/e2e.sh` | `tests/e2e/`: the built binary driven by real OMP, OpenCode, Pi and Claude Code through the plugins, the installer and named routes |

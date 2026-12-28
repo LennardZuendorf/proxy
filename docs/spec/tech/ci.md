@@ -1,6 +1,6 @@
 ---
 type: tech
-updated: 2026-12-24
+updated: 2026-12-27
 applies: ".github/workflows/**"
 ---
 
@@ -10,7 +10,7 @@ applies: ".github/workflows/**"
 
 | Job | Command | Holds |
 |---|---|---|
-| `changes` | `scripts/changes.py` | which jobs run |
+| `changes` | `scripts/secret-scan.sh`, `scripts/changes.py` | secret scan; which jobs run |
 | `spec` | `task spec` | the spec tree |
 | `lint` | `task lint` | format, clippy, UI types, shell, workflows, secret scan |
 | `test`, `test (macos)` | `task test` | unit, integration, release scripts, menu bar |
@@ -23,6 +23,7 @@ applies: ".github/workflows/**"
   every check succeeded or was skipped on purpose.
 - The change rules name what may be skipped. No rule, an empty or failed comparison and a manual
   run select everything, so a forgotten path costs time, never safety.
+- The secret scan is never skipped. `task check` also scans uncommitted files.
 - Check names and `task` commands are the same in all of the owner's repositories.
 - A newer push cancels the pull request's older run. Runs on `main` are never cancelled.
 - `scripts/changes.py` holds the rules for CI and `task check`.
