@@ -20,6 +20,7 @@ from loopback import LoopbackServer
 from background_control import owner_lock
 from hosted_rig import Fixture, KEYS
 from meridian_lifecycle import MODEL, alive, install_fixture, pids, routed, running, unused_ports, wait_for
+from meridian_loopback import fixture_env
 
 
 @contextmanager
@@ -30,7 +31,7 @@ def profile(binary):
         install_fixture(state)
         proxy_port, upstream_port = unused_ports()
         env = {
-            "PATH": f"{temp}:{os.environ['PATH']}", "HOME": temp, "XDG_CONFIG_HOME": temp,
+            **fixture_env(temp),
             "TEST_STATE": temp, "PROXY_ADDR": f"127.0.0.1:{proxy_port}",
             "MERIDIAN_ADDR": f"127.0.0.1:{upstream_port}",
         }
@@ -274,11 +275,10 @@ def claude_connect_adds_one_startup_hook(binary):
         [command] = [hook["command"] for hook in json.loads(settings.read_text())["hooks"]["SessionStart"][1]["hooks"]]
 
         def session_start():
-            result = subprocess.run(["sh", "-c", command], env={"PATH": env["PATH"], "HOME": env["HOME"],
-                                    "XDG_CONFIG_HOME": env["XDG_CONFIG_HOME"], "TEST_STATE": env["TEST_STATE"],
-                                    "MERIDIAN_ADDR": env["MERIDIAN_ADDR"]},
-                                    capture_output=True, text=True, timeout=90)
-            return result
+            # The hook must supply the listener address itself.
+            hook_env = {key: value for key, value in env.items() if key != "PROXY_ADDR"}
+            return subprocess.run(["/bin/sh", "-c", command], env=hook_env,
+                                  capture_output=True, text=True, timeout=90)
 
         def quiet():
             result = session_start()
@@ -336,7 +336,7 @@ def meridian_found_without_path(binary):
         folder = state / ".npm-global" / "bin"
         folder.mkdir(parents=True)
         (state / "meridian").rename(folder / "meridian")
-        ok(cmd("ensure", PATH="/usr/bin:/bin"))
+        ok(cmd("ensure"))
         assert routed(port) == pids(state)[0]
 
 
@@ -351,8 +351,11 @@ def meridian_finds_node_in_another_folder(binary):
                            (state / ".local" / "bin" / "node-stand-in", '#!/bin/sh\nexec /bin/sh "$@"\n')):
             path.write_text(text)
             path.chmod(0o755)
-        ok(cmd("ensure", PATH="/usr/bin:/bin"))
-        assert routed(port) == pids(state)[0]
+        ok(cmd("ensure"))
+        [fixture_pid] = pids(state)
+        assert routed(port) == fixture_pid, "the fixture Meridian did not answer the first request"
+        path = started_with(state)["env"]["PATH"]
+        assert all(Path(folder).is_relative_to(state) for folder in path.split(os.pathsep)), path
 
 
 def stop_stops_even_when_it_cannot_be_remembered(binary):
@@ -369,7 +372,7 @@ def stop_stops_even_when_it_cannot_be_remembered(binary):
 def missing_meridian_keeps_other_routes(binary):
     with profile(binary) as (state, env, cmd, port):
         (state / "meridian").unlink()
-        ok(cmd("ensure", PATH="/usr/bin:/bin"))
+        ok(cmd("ensure"))
         with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as conn:
             conn.request("GET", "/v1/models")
             assert conn.getresponse().status == 200
