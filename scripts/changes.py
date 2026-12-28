@@ -25,6 +25,8 @@ RELEASE = ('packaging/', 'scripts/package-release.py', 'scripts/publish-release.
 def affected(path):
     if path.startswith(('docs/spec/', 'docs/superpowers/')):
         return {'spec'}
+    if path == 'assets/brand/icon.svg':  # bundled by the menu bar
+        return {'lint', 'test', 'macos', 'menu'}
     if path in PROSE or path.startswith('assets/') or (path.startswith('docs/') and path.endswith('.md')):
         return set()
     if path.startswith('crates/rproxy-menu-bar/'):
