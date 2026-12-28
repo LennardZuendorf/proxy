@@ -38,7 +38,7 @@ def formula(version, sums, base):
     return f'''class Rproxy < Formula
   desc "Local proxy for AI providers"
   homepage "https://github.com/{OWNER}"
-  license "MIT"
+  license "Apache-2.0"
 
   on_macos do
     depends_on macos: :sequoia

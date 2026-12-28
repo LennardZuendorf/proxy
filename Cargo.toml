@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.97.1"
 repository = "https://github.com/LennardZuendorf/proxy"
 description = "Local LLM router for coding clients"
-license = "MIT"
+license = "Apache-2.0"
 include = [
     "/src/**", "/README.md", "/LICENSE", "/scripts/third-party-notices*",
     "/scripts/package-release.py", "/scripts/publish-release.py",
