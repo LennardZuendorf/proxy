@@ -1,4 +1,5 @@
 //! Public v1 display data. No request, session or provider object is serializable here.
+pub(crate) mod dashboard;
 pub(crate) mod labels;
 mod terminal;
 pub(crate) mod usage;
@@ -10,7 +11,7 @@ use std::{
     collections::VecDeque,
     io,
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 pub(crate) const MAX_BYTES: usize = 256 * 1024;
@@ -123,6 +124,12 @@ pub(crate) struct Snapshot {
         skip_serializing_if = "Option::is_none"
     )]
     quota: Option<QuotaView>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    dashboard: Option<dashboard::Dashboard>,
 }
 
 impl Snapshot {
@@ -138,6 +145,7 @@ impl Snapshot {
             },
             recent_routes: None,
             quota: None,
+            dashboard: None,
         }
     }
     pub fn encode(&self) -> io::Result<Vec<u8>> {
@@ -169,6 +177,7 @@ impl Snapshot {
         if s.service.state != State::Running {
             s.recent_routes = None;
             s.quota = None;
+            s.dashboard = None;
         }
         if let Some(routes) = &mut s.recent_routes {
             routes.truncate(HISTORY);
@@ -182,6 +191,9 @@ impl Snapshot {
         if let Some(q) = &mut s.quota {
             q.sanitize();
         }
+        if let Some(dashboard) = &mut s.dashboard {
+            dashboard.sanitize();
+        }
         Ok(s)
     }
 }
@@ -189,8 +201,16 @@ impl Snapshot {
 #[derive(Default, Clone)]
 pub(crate) struct StatusStore {
     routes: Arc<Mutex<VecDeque<Route>>>,
-    quota: Arc<Mutex<Option<usage::QuotaProjection>>>,
+    observations: Arc<Mutex<Option<Observations>>>,
 }
+
+#[derive(Clone)]
+struct Observations {
+    published: SystemTime,
+    quota: Option<usage::QuotaProjection>,
+    dashboard: dashboard::Dashboard,
+}
+
 impl StatusStore {
     pub fn record(
         &self,
@@ -212,9 +232,24 @@ impl StatusStore {
             });
         }
     }
-    pub fn publish_quota(&self, projection: Option<usage::QuotaProjection>) {
-        if let Ok(mut slot) = self.quota.lock() {
-            *slot = projection;
+    pub fn clear_observations(&self) {
+        if let Ok(mut observations) = self.observations.lock() {
+            *observations = None;
+        }
+    }
+
+    pub fn publish(
+        &self,
+        published: SystemTime,
+        quota: Option<usage::QuotaProjection>,
+        dashboard: dashboard::Dashboard,
+    ) {
+        if let Ok(mut observations) = self.observations.lock() {
+            *observations = Some(Observations {
+                published,
+                quota,
+                dashboard,
+            });
         }
     }
     pub fn snapshot(&self) -> Snapshot {
@@ -224,8 +259,19 @@ impl StatusStore {
             .try_lock()
             .ok()
             .map(|rows| rows.iter().cloned().collect());
-        let projection = self.quota.try_lock().ok().and_then(|q| q.clone());
-        s.quota = projection.and_then(|q| q.view(SystemTime::now()));
+        let now = SystemTime::now();
+        if let Some(published) = self
+            .observations
+            .try_lock()
+            .ok()
+            .and_then(|state| state.clone())
+            && now
+                .duration_since(published.published)
+                .is_ok_and(|age| age <= Duration::from_secs(4))
+        {
+            s.quota = published.quota.and_then(|quota| quota.view(now));
+            s.dashboard = Some(published.dashboard);
+        }
         s
     }
 }

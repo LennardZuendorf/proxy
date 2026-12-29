@@ -70,6 +70,99 @@ fn status_invalid_required_fields_are_unavailable() {
 }
 
 #[test]
+fn dashboard_retains_configuration_and_expires_live_data() {
+    let mut input = snapshot_with("running", NOW);
+    input["dashboard"] = json!({
+        "providers": [{
+            "provider": "meridian",
+            "connections": [{
+                "freshness": "fresh",
+                "observed_at_ms": NOW,
+                "plans": {"claude": "Max 5x", "chatgpt": "private-value"},
+                "blocked": true,
+                "resets_at_ms": NOW + 100,
+                "windows": [{
+                    "kind": "weekly",
+                    "serves": "claude",
+                    "freshness": "fresh",
+                    "remaining_percent": 23,
+                    "observed_at_ms": NOW,
+                    "resets_at_ms": NOW + 100
+                }]
+            }]
+        }],
+        "profiles": [{
+            "name": "mixed",
+            "routes": [{
+                "tier": "smart", "mode": "intelligent",
+                "next": {"provider": "meridian", "model": "claude-opus-5-5", "effort": "high"},
+                "forecast_stale": true,
+                "next_position": 9,
+                "targets": [{"provider": "meridian", "model": "claude-opus-5-5", "effort": "private-value"}]
+            }]
+        }]
+    });
+
+    let dashboard_at = |now| serde_json::to_value(project(input.clone(), now)).unwrap();
+    let live = dashboard_at(NOW);
+    let connection = &live["dashboard"]["providers"][0]["connections"][0];
+    let route = &live["dashboard"]["profiles"][0]["routes"][0];
+    assert_eq!(connection["plans"], json!({"claude": "Max 5x"}));
+    assert_eq!(connection["blocked"], true);
+    assert_eq!(route["forecast_stale"], true);
+    assert_eq!(route["next_position"], 9);
+    assert_eq!(
+        live.pointer("/dashboard/profiles/0/routes/0/next/effort")
+            .unwrap(),
+        "high"
+    );
+    assert!(
+        live.pointer("/dashboard/profiles/0/routes/0/targets/0/effort")
+            .is_none()
+    );
+    assert_eq!(
+        live.pointer("/dashboard/providers/0/connections/0/windows/0/serves")
+            .unwrap(),
+        "claude"
+    );
+    assert_eq!(
+        live.pointer("/dashboard/profiles/0/routes/0/next/model")
+            .unwrap(),
+        "claude-opus-5-5"
+    );
+    let expired = dashboard_at(NOW + 100);
+    assert!(
+        expired["dashboard"]["providers"][0]["connections"][0]
+            .get("blocked")
+            .is_none()
+    );
+    assert_eq!(
+        expired
+            .pointer("/dashboard/providers/0/connections/0/windows/0/freshness")
+            .unwrap(),
+        "stale"
+    );
+    let stale = dashboard_at(NOW + 10_001);
+    assert!(
+        stale["dashboard"]["profiles"][0]["routes"][0]
+            .get("next_position")
+            .is_none()
+    );
+    assert!(
+        stale
+            .pointer("/dashboard/profiles/0/routes/0/next")
+            .unwrap()
+            .is_null()
+    );
+    assert_eq!(
+        stale
+            .pointer("/dashboard/profiles/0/routes/0/targets/0/model")
+            .unwrap(),
+        "claude-opus-5-5"
+    );
+}
+
+#[test]
 fn status_age_boundaries_and_last_known() {
     let mut input = snapshot_with("running", NOW);
     input["quota"] = json!({"freshness":"fresh","observed_at_ms":NOW});

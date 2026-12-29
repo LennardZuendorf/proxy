@@ -45,14 +45,21 @@ export function PanelShell({
         <div className="stack">{children}</div>
       </main>
       <footer>
-        <div className="actions">
-          {actions}
-          <Button className="quit" size="sm" variant="ghost" aria-describedby={note} onClick={quit}>
-            <LogOut aria-hidden="true" />
-            Quit {title}
-          </Button>
+        <div className="footer-controls">
+          <div className="footer-group">
+            <div className="actions">{actions}</div>
+            <small>control {title}</small>
+          </div>
+          <div className="footer-group">
+            <div className="actions">
+              <Button size="sm" variant="ghost" aria-describedby={note} onClick={quit}>
+                <LogOut aria-hidden="true" />
+                Close UI
+              </Button>
+            </div>
+            <small id={note}>Quitting won’t stop {backgroundTask}.</small>
+          </div>
         </div>
-        <small id={note}>Quitting won’t stop {backgroundTask}.</small>
         <div className="feedback" role="status">
           {feedback}
         </div>

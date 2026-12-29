@@ -6,21 +6,39 @@ export type Usage = {
   freshness: Freshness | "unavailable" | "inapplicable"
   observed_at_ms: number | null
 }
-type UsageWindow = Usage & {
+export type NativeProvider = "claude" | "chatgpt"
+export type UsageWindow = Usage & {
+  serves?: NativeProvider
   kind: "five_hour" | "weekly" | "weekly_family" | "monthly" | "budget" | "key_limit" | "session" | "rolling" | "balance" | "unknown"
   remaining_percent: number | null
   resets_at_ms: number | null
 }
-type Target = Usage & {
+export type QuotaReading = Usage & {
+  waiting_for_usage?: boolean
+  blocked?: boolean
+  resets_at_ms?: number | null
+  serves?: NativeProvider[]
+  plans?: Partial<Record<NativeProvider, string>>
+  windows: UsageWindow[]
+}
+type Target = QuotaReading & {
   alias: string
   provider: string
   list: "main" | "saving" | "unknown"
   position: number
   private_ordinal?: number
-  waiting_for_usage?: boolean
-  blocked?: boolean
-  windows: UsageWindow[]
 }
+export type ProviderQuota = { provider: string; connections: QuotaReading[] }
+export type ModelTarget = { provider: string; model: string; effort?: string }
+type ProfileRoute = {
+  tier: string
+  mode: string
+  next: ModelTarget | null
+  next_position?: number
+  forecast_stale?: boolean
+  targets: ModelTarget[]
+}
+export type RoutingProfile = { name: string; routes: ProfileRoute[] }
 export type Route = {
   alias: string
   provider: string
@@ -43,6 +61,7 @@ export type PanelView = {
     truncated: boolean
     targets: Target[]
   }
+  dashboard?: { providers: ProviderQuota[]; profiles: RoutingProfile[] } | null
   allowed_actions: Action[]
   pending: Action | null
   feedback?: { kind: "success" | "error"; message: string }

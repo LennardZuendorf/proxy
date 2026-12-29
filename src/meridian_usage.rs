@@ -10,6 +10,69 @@ use std::{
 /// The bucket of a ChatGPT seat whose plan is used up although no window says so.
 pub(crate) const CREDITS: &str = "credits";
 
+#[derive(Default)]
+pub(crate) struct ProfilePlans([HashMap<String, Option<&'static str>>; 2]);
+
+impl ProfilePlans {
+    pub fn get(&self, id: &str, chatgpt: bool) -> Option<&'static str> {
+        self.0[usize::from(chatgpt)].get(id).copied().flatten()
+    }
+}
+
+/// Plan metadata is optional and cannot establish the identity of a quota reading.
+pub(crate) fn profile_plans(value: &Value) -> Option<ProfilePlans> {
+    let mut plans = ProfilePlans::default();
+    for entry in value.get("profiles")?.as_array()? {
+        let Some(id) = entry["id"].as_str().filter(|id| sendable_id(id)) else {
+            continue;
+        };
+        let kind = entry["type"].as_str();
+        let chatgpt = match kind {
+            Some("chatgpt") => true,
+            Some("claude-max" | "api") => false,
+            _ => continue,
+        };
+        let plan = if kind == Some("api") {
+            Some("API")
+        } else if entry["loggedIn"] == false {
+            None
+        } else {
+            ["planName", "subscriptionType"]
+                .into_iter()
+                .filter_map(|field| entry[field].as_str())
+                .find_map(|name| plan_name(name, chatgpt))
+        };
+        plans.0[usize::from(chatgpt)]
+            .entry(id.to_owned())
+            .and_modify(|previous| *previous = None)
+            .or_insert(plan);
+    }
+    Some(plans)
+}
+
+fn plan_name(name: &str, chatgpt: bool) -> Option<&'static str> {
+    let name = name.trim().to_ascii_lowercase();
+    Some(match (chatgpt, name.as_str()) {
+        (false, "max") => "Max",
+        (false, "max 5x") => "Max 5x",
+        (false, "max 20x") => "Max 20x",
+        (_, "pro") => "Pro",
+        (_, "team") => "Team",
+        (_, "enterprise") => "Enterprise",
+        (true, "free") => "Free",
+        (true, "go") => "Go",
+        (true, "plus") => "Plus",
+        (true, "pro lite" | "prolite") => "Pro Lite",
+        (true, "pro (legacy)") => "Pro (legacy)",
+        (true, "business") => "Business",
+        _ => return None,
+    })
+}
+
+fn sendable_id(id: &str) -> bool {
+    !id.is_empty() && id.trim() == id && HeaderValue::from_str(id).is_ok()
+}
+
 /// When Meridian lets a seat with a used-up plan go on with purchased credits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CreditsPolicy {
@@ -206,7 +269,7 @@ fn profile(entry: &Value, now: SystemTime) -> ProfileUsage {
         )
     };
     let id = text("id").unwrap_or_default();
-    let sendable = !id.is_empty() && id.trim() == id && HeaderValue::from_str(id).is_ok();
+    let sendable = sendable_id(id);
     let chatgpt = text("type") == Some("chatgpt");
     let on_credits = says("servingOnCredits");
     let plan_spent = chatgpt && (says("planSpent") || on_credits);
@@ -389,6 +452,32 @@ mod tests {
                     .iter()
                     .all(|b| b.remaining_percent.is_some_and(|p| p > 0.0))
         })
+    }
+
+    #[test]
+    fn plan_labels_require_matching_family_and_an_explicit_plan() {
+        let plans = profile_plans(&json!({"profiles": [
+            {"id": "shared", "type": "claude-max", "planName": "Max 20x", "subscriptionType": "max"},
+            {"id": "shared", "type": "chatgpt", "subscriptionType": "plus"},
+            {"id": "api", "type": "api", "planName": "Private plan"},
+            {"id": "transport", "type": "claude-max"},
+            {"id": "wrong-family", "type": "claude-max", "planName": "Plus"},
+            {"id": "private", "type": "chatgpt", "planName": "Private plan"},
+            {"id": "duplicate", "type": "chatgpt", "planName": "Pro"},
+            {"id": "duplicate", "type": "chatgpt", "planName": "Plus"},
+            {"id": "expired", "type": "claude-max", "planName": "Pro", "loggedIn": false}
+        ]}))
+        .unwrap();
+
+        assert_eq!(plans.get("shared", false), Some("Max 20x"));
+        assert_eq!(plans.get("shared", true), Some("Plus"));
+        assert_eq!(plans.get("api", false), Some("API"));
+        assert_eq!(plans.get("api", true), None);
+        assert_eq!(plans.get("transport", false), None);
+        assert_eq!(plans.get("wrong-family", false), None);
+        assert_eq!(plans.get("private", true), None);
+        assert_eq!(plans.get("duplicate", true), None);
+        assert_eq!(plans.get("expired", false), None);
     }
 
     #[test]

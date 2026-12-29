@@ -4,9 +4,7 @@
 .service-detail {
   color: var(--warn);
 }
-.route,
-.empty-routes,
-.quota > p {
+.route {
   padding: 7px 12px;
 }
 .details .route {
@@ -25,7 +23,6 @@
   font-weight: 600;
 }
 .route-reason,
-.quota > p,
 .empty-routes {
   font-size: 12px;
   color: var(--muted);
@@ -35,31 +32,4 @@
 }
 .routes .summary {
   justify-content: flex-start;
-}
-.routes [data-slot="accordion"] {
-  border-top: 1px solid var(--line);
-}
-.quota-window + .quota-window {
-  margin-top: 8px;
-}
-.quota-window > div {
-  color: white;
-}
-meter {
-  display: block;
-  width: 100%;
-  margin: 5px 0;
-  height: 6px;
-  appearance: none;
-  border-radius: 4px;
-  overflow: hidden;
-  background: #333;
-}
-meter::-webkit-meter-bar {
-  height: 6px;
-  background: #333;
-  border: 0;
-}
-meter::-webkit-meter-optimum-value {
-  background: white;
 }

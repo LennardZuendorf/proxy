@@ -82,7 +82,7 @@ class Upstream(BaseHTTPRequestHandler):
             if answer == 'hang':
                 state['done'].wait(30)
                 return
-            if self.path == '/v1/usage/quota/all':
+            if self.path in ('/v1/usage/quota/all', '/profiles/list'):
                 assert self.headers.get('x-api-key') == 'fixture-meridian-key'
             else:
                 assert self.headers.get('Authorization', '').startswith('Bearer fixture-')

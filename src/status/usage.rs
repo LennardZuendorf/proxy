@@ -308,7 +308,7 @@ impl Target {
     }
 }
 
-fn window(bucket: &QuotaBucket, now: SystemTime) -> (WindowView, Option<SystemTime>) {
+pub(crate) fn window(bucket: &QuotaBucket, now: SystemTime) -> (WindowView, Option<SystemTime>) {
     let kind = match bucket.window {
         Window::FiveHour if bucket.id == "session" => "session",
         Window::FiveHour if bucket.id == "rolling" => "rolling",
@@ -321,6 +321,7 @@ fn window(bucket: &QuotaBucket, now: SystemTime) -> (WindowView, Option<SystemTi
         Window::Unknown => "unknown",
     };
     let mut row = WindowView {
+        serves: None,
         kind: kind.into(),
         freshness: "unavailable".into(),
         remaining_percent: None,

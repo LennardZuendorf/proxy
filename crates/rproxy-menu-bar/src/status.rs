@@ -3,6 +3,8 @@ use std::ffi::OsStr;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[path = "../../../src/status/dashboard.rs"]
+mod dashboard;
 #[path = "../../../src/status/labels.rs"]
 mod labels;
 #[path = "../../../src/status/quota_view.rs"]
@@ -90,6 +92,7 @@ pub struct Snapshot {
     last_failure: Option<Failure>,
     recent_routes: Option<Vec<Route>>,
     quota: Option<quota_view::QuotaView>,
+    dashboard: Option<dashboard::Dashboard>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +110,8 @@ struct WireStatus {
     recent_routes: Value,
     #[serde(default)]
     quota: Value,
+    #[serde(default)]
+    dashboard: Value,
 }
 
 #[derive(Deserialize)]
@@ -181,6 +186,12 @@ pub fn parse_status(bytes: &[u8]) -> Result<Snapshot, StatusError> {
             }
         }
     }
+    let dashboard = serde_json::from_value::<dashboard::Dashboard>(wire.dashboard)
+        .ok()
+        .map(|mut dashboard| {
+            dashboard.sanitize();
+            dashboard
+        });
     Ok(Snapshot {
         service,
         can_start: wire.service.can_start == Value::Bool(true),
@@ -188,6 +199,7 @@ pub fn parse_status(bytes: &[u8]) -> Result<Snapshot, StatusError> {
         recent_routes,
         last_failure: serde_json::from_value(wire.service.last_failure).ok(),
         quota,
+        dashboard,
     })
 }
 
@@ -246,6 +258,8 @@ pub struct StatusView {
     pub recent_routes: Vec<Route>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quota: Option<QuotaView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dashboard: Option<dashboard::Dashboard>,
 }
 
 #[derive(Default)]
@@ -272,6 +286,45 @@ impl StatusState {
             Some(_) => Freshness::Stale,
             None => Freshness::Unknown,
         };
+        let live = self.current
+            && freshness == Freshness::Fresh
+            && snapshot.service == ServiceState::Running;
+        let mut dashboard = snapshot.dashboard.clone();
+        if let Some(dashboard) = &mut dashboard {
+            for provider in &mut dashboard.providers {
+                for connection in &mut provider.connections {
+                    if !live || connection.resets_at_ms.is_some_and(|at| now_ms >= at) {
+                        connection.blocked = None;
+                        connection.resets_at_ms = None;
+                    }
+                    expire_reading(
+                        &mut connection.freshness,
+                        connection.observed_at_ms,
+                        None,
+                        now_ms,
+                        live,
+                    );
+                    for window in &mut connection.windows {
+                        expire_reading(
+                            &mut window.freshness,
+                            window.observed_at_ms,
+                            window.resets_at_ms,
+                            now_ms,
+                            live,
+                        );
+                    }
+                }
+            }
+            if !live {
+                for profile in &mut dashboard.profiles {
+                    for route in &mut profile.routes {
+                        route.next = None;
+                        route.next_position = None;
+                        route.forecast_stale = false;
+                    }
+                }
+            }
+        }
         StatusView {
             can_start: snapshot.can_start,
             service: if self.current {
@@ -286,16 +339,25 @@ impl StatusState {
             last_failure: snapshot.last_failure,
             history_available: snapshot.recent_routes.is_some(),
             recent_routes: snapshot.recent_routes.clone().unwrap_or_default(),
-            quota: snapshot.quota.as_ref().map(|quota| {
-                QuotaView::new(
-                    quota,
-                    now_ms,
-                    self.current
-                        && freshness == Freshness::Fresh
-                        && snapshot.service == ServiceState::Running,
-                )
-            }),
+            quota: snapshot
+                .quota
+                .as_ref()
+                .map(|quota| QuotaView::new(quota, now_ms, live)),
+            dashboard,
         }
+    }
+}
+
+fn expire_reading(
+    freshness: &mut String,
+    sample: Option<u64>,
+    reset: Option<u64>,
+    now: u64,
+    live: bool,
+) {
+    let sample_valid = sample.is_some_and(|at| now >= at && now - at <= 120_000);
+    if freshness == "fresh" && (!live || !sample_valid || reset.is_some_and(|at| now >= at)) {
+        *freshness = "stale".into();
     }
 }
 

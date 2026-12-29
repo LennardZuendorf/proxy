@@ -15,7 +15,7 @@ use crate::{
         StartGuard, Target,
     },
     settings::{Connection, ConnectionProvider, RouteConfig, RouteMode, RouteTarget, Settings},
-    status::labels::reasons::DecisionCause,
+    status::{dashboard, labels, labels::reasons::DecisionCause, provider_name},
 };
 use axum::{
     Json,
@@ -26,7 +26,7 @@ use axum::{
 };
 use futures_util::StreamExt;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -2019,16 +2019,7 @@ pub async fn explain(State(proxy): State<Proxy>, uri: Uri) -> impl IntoResponse 
     let Prepared {
         items, excluded, ..
     } = prepare(&proxy, &settings, alias, mode, requirements);
-    let (candidates, snapshots, at) = assessable(&proxy, &items);
-    let decide = |counts: &crate::session_routes::Counts| {
-        route_policy::select_route(mode, &candidates, &snapshots, counts, at)
-    };
-    let decision = if let Some(sessions) = &proxy.sessions {
-        sessions.preview(now(), decide)
-    } else {
-        decide(&Default::default())
-    };
-    let selected = spread_choice(&items, &decision, |pool| proxy.spread.peek(alias, pool));
+    let (decision, selected, _) = preview(&proxy, alias, mode, &items);
     let mut rows: Vec<_> = items.iter().zip(&decision.assessments).map(|(item, assessment)| {
         let freshness = item.snapshot.freshness;
         let reason = if assessment.reason == "unknown_quota" && freshness == Freshness::Stale {
@@ -2064,6 +2055,171 @@ pub async fn explain(State(proxy): State<Proxy>, uri: Uri) -> impl IntoResponse 
     )
 }
 
+/// Predict a new coding session without reserving quota or taking a spread turn.
+fn preview(
+    proxy: &Proxy,
+    alias: &str,
+    mode: RouteMode,
+    items: &[OptionTarget],
+) -> (RouteDecision, Option<usize>, bool) {
+    let (candidates, snapshots, at) = assessable(proxy, items);
+    let decide = |counts: &crate::session_routes::Counts| {
+        route_policy::select_route(mode, &candidates, &snapshots, counts, at)
+    };
+    let decision = if let Some(sessions) = &proxy.sessions {
+        sessions.preview(now(), decide)
+    } else {
+        decide(&Default::default())
+    };
+    let selected = spread_choice(items, &decision, |pool| proxy.spread.peek(alias, pool));
+    let stale = selected.is_some_and(|index| snapshots[index].freshness == Freshness::Stale);
+    (decision, selected, stale)
+}
+
+pub(crate) fn dashboard(
+    proxy: &Proxy,
+    settings: &Settings,
+    now: SystemTime,
+) -> dashboard::Dashboard {
+    let mut connections_by_provider: BTreeMap<&str, Vec<dashboard::Connection>> = BTreeMap::new();
+    for (name, connection) in &settings.connections {
+        let group = connections_by_provider
+            .entry(provider_name(connection.provider))
+            .or_default();
+        if group.len() == dashboard::MAX_CONNECTIONS {
+            continue;
+        }
+        let usage = connection_usage(proxy, settings, name, connection, now, true);
+        let windows: Vec<_> = usage
+            .buckets
+            .iter()
+            .filter(|(bucket, _)| bucket.id != crate::meridian_usage::CREDITS)
+            .take(dashboard::MAX_WINDOWS)
+            .map(|(bucket, serves)| {
+                let mut window = crate::status::usage::window(bucket, now).0;
+                window.serves = serves.map(str::to_owned);
+                window
+            })
+            .collect();
+        let observed_at_ms = windows
+            .iter()
+            .filter_map(|window| window.observed_at_ms)
+            .min();
+        let freshness = if observed_at_ms.is_none() || usage.state == "unknown" {
+            "unavailable"
+        } else if usage.state == "stale" || windows.iter().any(|window| window.freshness == "stale")
+        {
+            "stale"
+        } else {
+            "fresh"
+        };
+        group.push(dashboard::Connection {
+            freshness: freshness.into(),
+            observed_at_ms,
+            windows,
+            serves: usage.serves,
+            plans: usage.plans,
+            blocked: (usage.state == "exhausted").then_some(true),
+            resets_at_ms: usage
+                .reset
+                .and_then(|reset| reset.as_millis().try_into().ok()),
+        });
+    }
+    let providers = connections_by_provider
+        .into_iter()
+        .map(|(provider, connections)| dashboard::Provider {
+            provider: provider.into(),
+            connections,
+        })
+        .collect();
+    let target_view = |provider, model: &str, effort: Option<&str>| dashboard::Target {
+        provider: match provider {
+            ConnectionProvider::Meridian if crate::settings::is_gpt(model) => "chatgpt",
+            ConnectionProvider::Meridian => "claude",
+            _ => provider_name(provider),
+        }
+        .into(),
+        model: labels::model(model).into(),
+        effort: effort.and_then(dashboard::effort).map(str::to_owned),
+    };
+    let mut profiles: Vec<_> = dashboard::PROFILES
+        .into_iter()
+        .filter_map(|profile| {
+            let routes: Vec<_> = dashboard::TIERS
+                .into_iter()
+                .filter_map(|tier| {
+                    let alias = if profile == "default" {
+                        tier.into()
+                    } else {
+                        format!("{profile}-{tier}")
+                    };
+                    let route = settings.routes.get(&alias)?;
+                    if route.targets.is_empty() {
+                        return None;
+                    }
+                    let mode = settings.effective_mode(&alias, None);
+                    let requirements = Requirements {
+                        protocol: if settings.speaks_messages(&alias) {
+                            Protocol::Messages
+                        } else {
+                            Protocol::Responses
+                        },
+                        tools: true,
+                        binding: None,
+                        body: None,
+                    };
+                    let Prepared { items, .. } =
+                        prepare(proxy, settings, &alias, mode, requirements);
+                    let (_, selected, forecast_stale) = preview(proxy, &alias, mode, &items);
+                    let next = selected.map(|i| {
+                        let item = &items[i];
+                        target_view(item.provider, &item.spec.model, item.spec.effort.as_deref())
+                    });
+                    let configured =
+                        route
+                            .for_mode(mode)
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(index, spec)| {
+                                let connection = settings.connections.get(&spec.connection)?;
+                                Some((index, spec, connection.provider))
+                            });
+                    let next_position = selected.and_then(|selected| {
+                        configured
+                            .clone()
+                            .position(|(index, _, _)| index == items[selected].index)
+                    });
+                    let targets = configured
+                        .take(dashboard::MAX_TARGETS)
+                        .map(|(_, spec, provider)| {
+                            target_view(provider, &spec.model, spec.effort.as_deref())
+                        })
+                        .collect();
+                    Some(dashboard::Route {
+                        tier: tier.into(),
+                        mode: mode_name(mode).into(),
+                        next,
+                        next_position,
+                        forecast_stale,
+                        targets,
+                    })
+                })
+                .collect();
+            (!routes.is_empty()).then_some(dashboard::Profile {
+                name: profile.into(),
+                routes,
+            })
+        })
+        .collect();
+    if profiles.iter().any(|profile| profile.name != "default") {
+        profiles.retain(|profile| profile.name != "default");
+    }
+    dashboard::Dashboard {
+        providers,
+        profiles,
+    }
+}
+
 /// The cached usage of every connection. Reads nothing from a provider, and names no account.
 pub async fn quota(State(proxy): State<Proxy>) -> Response {
     let Ok(settings) = crate::settings::load() else {
@@ -2075,7 +2231,17 @@ pub async fn quota(State(proxy): State<Proxy>) -> Response {
     };
     let now = SystemTime::now();
     let rows: Vec<_> = (settings.connections.iter())
-        .map(|(name, connection)| connection_usage(&proxy, &settings, name, connection, now))
+        .map(|(name, connection)| {
+            let usage = connection_usage(&proxy, &settings, name, connection, now, false);
+            let windows: Vec<_> = usage
+                .buckets
+                .iter()
+                .map(|(b, serves)| window_json(b, *serves, now))
+                .collect();
+            json!({"connection": name, "provider": connection.provider, "state": usage.state,
+                   "reason": usage.reason, "usage": usage.note,
+                   "resets_at": usage.reset.map(|at| utc(at.as_secs())), "windows": windows})
+        })
         .collect();
     Json(json!({"connections": rows})).into_response()
 }
@@ -2088,24 +2254,37 @@ fn usage_state(freshness: Freshness) -> &'static str {
     }
 }
 
+struct ConnectionUsage {
+    state: &'static str,
+    reason: Option<&'static str>,
+    note: Option<&'static str>,
+    reset: Option<std::time::Duration>,
+    buckets: Vec<(QuotaBucket, Option<&'static str>)>,
+    plans: dashboard::Plans,
+    serves: Vec<String>,
+}
+
 fn connection_usage(
     proxy: &Proxy,
     settings: &Settings,
     name: &str,
     connection: &Connection,
     now: SystemTime,
-) -> Value {
+    tag_meridian_windows: bool,
+) -> ConnectionUsage {
     let uses: Vec<_> = (settings.routes.values())
         .flat_map(|route| route.all_targets().map(move |target| (route, target)))
         .filter(|(_, target)| target.connection == name)
         .collect();
     let mut states = vec![];
-    let mut windows = vec![];
+    let mut buckets = vec![];
     let mut unread: Option<Unread> = None;
     let mut block = None;
-    let mut add = |buckets: &[QuotaBucket], freshness, serves: Option<&str>| {
+    let mut plans = dashboard::Plans::default();
+    let mut providers = Vec::new();
+    let mut add = |windows: Vec<QuotaBucket>, freshness, serves| {
         states.push(usage_state(freshness));
-        windows.extend(buckets.iter().map(|b| window_json(b, serves, now)));
+        buckets.extend(windows.into_iter().map(|b| (b, serves)));
     };
     match connection.provider {
         _ if uses.is_empty() => {
@@ -2120,18 +2299,28 @@ fn connection_usage(
                 })
                 .collect();
             for &chatgpt in &kinds {
-                // Two profiles have windows of the same name.
+                // The menu bar groups native allowances by the provider they serve.
                 let kind = if chatgpt { "chatgpt" } else { "claude" };
-                let serves = (kinds.len() > 1).then_some(kind);
+                let grouped =
+                    tag_meridian_windows && connection.provider == ConnectionProvider::Meridian;
+                if grouped {
+                    providers.push(kind.to_owned());
+                }
+                let serves = (kinds.len() > 1 || grouped).then_some(kind);
                 match (proxy.providers).native_windows(connection, chatgpt, now) {
-                    Ok((seen, problem)) => {
-                        add(&seen.buckets, seen.freshness, serves);
+                    Ok((seen, problem, plan)) => {
+                        if chatgpt {
+                            plans.chatgpt = plan.map(str::to_owned);
+                        } else {
+                            plans.claude = plan.map(str::to_owned);
+                        }
+                        add(seen.buckets, seen.freshness, serves);
                         if seen.freshness != Freshness::Fresh && problem.is_some() {
                             unread = unread.or(Some(("unknown_quota", problem)));
                         }
                     }
                     Err(reason) => {
-                        add(&[], Freshness::Unavailable, serves);
+                        add(Vec::new(), Freshness::Unavailable, serves);
                         unread = Some(reason);
                     }
                 }
@@ -2145,7 +2334,7 @@ fn connection_usage(
                 Ok(context) => {
                     let budget = connection.monthly_budget_usd;
                     let (seen, reason) = context.usage(&proxy.quota, budget, now);
-                    add(&seen.buckets, seen.freshness, None);
+                    add(seen.buckets, seen.freshness, None);
                     block = (seen.blocks.into_iter())
                         .filter(|block| block.until > now)
                         .max_by_key(|block| block.until);
@@ -2175,9 +2364,15 @@ fn connection_usage(
     let reset = block
         .filter(|block| block.until_known)
         .and_then(|block| block.until.duration_since(UNIX_EPOCH).ok());
-    json!({"connection": name, "provider": connection.provider, "state": state,
-           "reason": reason, "usage": usage.flatten(),
-           "resets_at": reset.map(|at| utc(at.as_secs())), "windows": windows})
+    ConnectionUsage {
+        state,
+        reason,
+        note: usage.flatten(),
+        reset,
+        buckets,
+        plans,
+        serves: providers,
+    }
 }
 
 fn window_json(bucket: &QuotaBucket, serves: Option<&str>, now: SystemTime) -> Value {

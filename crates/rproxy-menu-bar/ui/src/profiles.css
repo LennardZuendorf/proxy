@@ -1,0 +1,69 @@
+.profile-picker {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 2px;
+  min-width: 0;
+  margin: 3px 8px 7px;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--background);
+}
+.profile-picker label {
+  position: relative;
+  display: grid;
+  place-items: center;
+  min-height: 26px;
+  padding: 3px 4px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  font-size: 12px;
+  text-align: center;
+  cursor: pointer;
+}
+.profile-picker label:hover,
+.profile-picker label:has(input:checked) {
+  background: var(--hover);
+}
+.profile-picker label:has(input:checked) {
+  border-color: var(--control-border);
+  font-weight: 650;
+}
+.profile-picker label:has(input:focus-visible) {
+  outline: 2px solid var(--text);
+  outline-offset: -2px;
+}
+.profile-name {
+  padding: 0 12px 6px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 550;
+}
+.profile-routes {
+  border-top: 1px solid var(--line);
+}
+.row.profile-route {
+  min-height: 42px;
+  padding-block: 4px;
+}
+.profile-route-summary {
+  display: grid;
+  flex: 1;
+  grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.6fr);
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.profile-route-summary > span {
+  display: grid;
+  min-width: 0;
+}
+.profile-routes .details p + ul {
+  margin-top: 2px;
+}
+.profile-empty {
+  padding: 0 12px 10px;
+  color: var(--muted);
+  font-size: 12px;
+}

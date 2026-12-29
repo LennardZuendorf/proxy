@@ -91,6 +91,24 @@ time {
   padding: 4px 8px;
   max-width: 45%;
 }
+.health:has(.service-running) {
+  border: 0;
+  background: none;
+  box-shadow: none;
+}
+.service-running {
+  color: #8bdbab;
+}
+.service-running::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  vertical-align: 1px;
+}
 main {
   flex: 1;
   overflow: auto;
@@ -160,8 +178,22 @@ main:focus-visible {
 footer {
   border-top: 1px solid var(--line);
 }
+.footer-controls {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+}
+.footer-group {
+  display: grid;
+  justify-items: start;
+}
+.footer-group:last-child {
+  justify-items: end;
+  text-align: right;
+}
 .actions {
-  flex-wrap: wrap;
+  justify-content: center;
   gap: 5px;
 }
 .actions [data-slot="button"] {
@@ -185,12 +217,7 @@ footer {
   outline-color: black;
   outline-offset: -4px;
 }
-.quit {
-  margin-left: auto;
-}
-footer small {
-  display: block;
-  text-align: right;
+.footer-group small {
   margin-top: 4px;
 }
 .feedback:not(:empty) {

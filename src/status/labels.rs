@@ -12,7 +12,7 @@ pub fn tier(name: &str) -> &str {
 
 pub fn provider(name: &str) -> &str {
     match name {
-        "meridian" | "chatgpt" | "opencode-go" | "ollama-cloud" | "openrouter" => name,
+        "meridian" | "claude" | "chatgpt" | "opencode-go" | "ollama-cloud" | "openrouter" => name,
         _ => "Unknown provider",
     }
 }
@@ -59,22 +59,23 @@ fn claude(s: &str) -> bool {
 }
 
 pub fn model(id: &str) -> &str {
-    if id.len() <= 64
-        && (id
-            .strip_prefix("anthropic/")
-            .unwrap_or(id)
-            .strip_prefix("claude-")
-            .is_some_and(claude)
-            || id
-                .strip_prefix("openai/")
+    if matches!(id, "auto" | "opus" | "sonnet" | "haiku" | "fable")
+        || (id.len() <= 64
+            && (id
+                .strip_prefix("anthropic/")
                 .unwrap_or(id)
-                .strip_prefix("gpt-")
-                .is_some_and(|s| {
-                    version(match s.rsplit_once('-') {
-                        Some((v, "sol" | "astra" | "mini" | "codex")) => v,
-                        _ => s,
-                    })
-                }))
+                .strip_prefix("claude-")
+                .is_some_and(claude)
+                || id
+                    .strip_prefix("openai/")
+                    .unwrap_or(id)
+                    .strip_prefix("gpt-")
+                    .is_some_and(|s| {
+                        version(match s.rsplit_once('-') {
+                            Some((v, "sol" | "astra" | "terra" | "mini" | "codex")) => v,
+                            _ => s,
+                        })
+                    })))
     {
         id
     } else {

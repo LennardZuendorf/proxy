@@ -206,6 +206,33 @@ pub(crate) async fn usage(
     timeout(USAGE_TIMEOUT, read).await.unwrap_or(Err(FAILED))
 }
 
+/// Read display-safe plan labels for the profiles in the quota report.
+pub(crate) async fn profile_plans(
+    client: &HttpClient,
+    addr: SocketAddr,
+    key: Option<&HeaderValue>,
+) -> Option<meridian_usage::ProfilePlans> {
+    let read = async {
+        let mut request = Request::get(format!("http://{addr}/profiles/list"));
+        if let Some(key) = key {
+            request = request.header("x-api-key", key);
+        }
+        let request = request
+            .body(Body::empty())
+            .expect("validated socket address");
+        let response = client.request(request).await.ok()?;
+        if response.status() != StatusCode::OK {
+            return None;
+        }
+        let bytes = to_bytes(Body::new(response.into_body()), 1024 * 1024)
+            .await
+            .ok()?;
+        let value = serde_json::from_slice(&bytes).ok()?;
+        meridian_usage::profile_plans(&value)
+    };
+    timeout(PROBE_TIMEOUT, read).await.ok().flatten()
+}
+
 /// Where package managers put `meridian` and `node`.
 fn package_folders() -> Vec<PathBuf> {
     let home = env::var_os("HOME").map(PathBuf::from);
