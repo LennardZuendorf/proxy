@@ -52,7 +52,7 @@ const ASSETS: &[(&str, &[u8])] = &[
 ];
 const EXECUTABLE_MANIFESTS: &[&str] = &["omp/rproxy-install.json", "pi/rproxy-install.json"];
 const MARKER: &str = "rproxy managed client packages v1\n";
-fn data_dir() -> Result<PathBuf> {
+pub(crate) fn data_dir() -> Result<PathBuf> {
     let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is unset")?);
     let data = env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
@@ -175,7 +175,7 @@ fn swap_directories(_: &Path, _: &Path) -> io::Result<()> {
     ))
 }
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn publish_new(a: &Path, b: &Path) -> io::Result<()> {
+pub(crate) fn publish_new(a: &Path, b: &Path) -> io::Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
     let a = CString::new(a.as_os_str().as_bytes())?;
     let b = CString::new(b.as_os_str().as_bytes())?;
@@ -206,9 +206,9 @@ fn publish_new(a: &Path, b: &Path) -> io::Result<()> {
     }
 }
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn publish_new(_: &Path, _: &Path) -> io::Result<()> {
+pub(crate) fn publish_new(_: &Path, _: &Path) -> io::Result<()> {
     Err(io::Error::other(
-        "Atomic plugin publication is unsupported on this platform",
+        "Atomic directory publication is unsupported on this platform",
     ))
 }
 #[cfg(unix)]

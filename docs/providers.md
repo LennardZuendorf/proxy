@@ -23,9 +23,8 @@ After changing keys, let streams finish and run `rproxy restart` from that shell
 
 ## Claude via Meridian
 
-Follow step 1 of the [quick start](../README.md#quick-start) to install
-[Meridian](https://github.com/rynfar/meridian#quick-start) and sign in. Proxy
-starts it when it needs it. The default
+Run `rproxy login meridian` to set up Meridian and sign in to Claude. Proxy
+starts Meridian when it needs it. The default
 addresses are `127.0.0.1:3456` for Meridian and `127.0.0.1:8788` for Proxy.
 Set `MERIDIAN_API_KEY` for a protected gateway. Use `MERIDIAN_ADDR` and
 `PROXY_ADDR` for custom numeric loopback addresses such as `127.0.0.1:8789`.
@@ -58,12 +57,13 @@ Add a profile once, or use one you already have. Check the profile’s
 purchased-credit settings before sending a prompt.
 
 ```sh
-meridian profile add personal --chatgpt
-meridian profile list
+rproxy meridian profile add personal --chatgpt
+rproxy meridian profile list
 ```
 
-Proxy starts Meridian when it needs it. If your Meridian needs options of its
-own to enable the account, start `meridian` yourself first. Then configure a
+Proxy sets up Meridian the first time you run `rproxy meridian` and starts it
+when it needs it. If your Meridian needs options of its own to enable the
+account, start `rproxy meridian` yourself first with those options. Then configure a
 single GPT target. This shape also works with the [Codex profile](agents.md#codex-cli).
 
 ```sh

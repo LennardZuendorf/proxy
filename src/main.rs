@@ -6,6 +6,7 @@ mod hosted;
 mod install;
 mod menu;
 mod meridian;
+mod meridian_install;
 mod meridian_usage;
 mod migrate;
 mod named_routes;
@@ -421,11 +422,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
         {
             return explained(service::command(action).await);
         }
-        if command == "login"
-            && args.next().is_some_and(|provider| provider == "chatgpt")
-            && args.next().is_none()
-        {
-            return chatgpt::login().await;
+        if command == "login" {
+            return match (args.next(), args.next()) {
+                (Some(provider), None) if provider == "chatgpt" => chatgpt::login().await,
+                (Some(provider), None) if provider == "meridian" => {
+                    explained(meridian_install::login().await)
+                }
+                _ => Err("Usage: rproxy login chatgpt|meridian".into()),
+            };
+        }
+        if command == "meridian" {
+            return explained(meridian_install::command(args).await);
         }
         return Err("Unknown command or invalid arguments. Run rproxy --help.".into());
     }
