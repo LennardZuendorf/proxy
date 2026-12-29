@@ -6,10 +6,10 @@ import sys
 import threading
 import time
 
-from live_usage import CONNECTIONS, GPT, KEY, MERIDIAN, OLLAMA, Upstream, key, router, targets, usage
+from live_usage import CLAUDE, CONNECTIONS, GPT, KEY, MERIDIAN, OLLAMA, Upstream, key, router, targets, usage
 
 
-def status(daemon):
+def status(daemon, section='quota'):
     root = str(daemon.home)
     env = {**daemon.env(), 'PROXY_ADDR': f'127.0.0.1:{daemon.port}'}
     start = time.monotonic()
@@ -19,13 +19,13 @@ def status(daemon):
     assert time.monotonic() - start < 3 and result['service']['state'] == 'running'
     for marker in (b'private-', b'ada@example.test', b'grace', b'fixture-', b'hosted-v1-', b'meridian-v1-', root.encode()):
         assert marker not in read.stdout + read.stderr
-    return result.get('quota')
+    return result.get(section)
 
 
-def wait_for(daemon, predicate):
+def wait_for(daemon, predicate, section='quota'):
     until = time.monotonic() + 8
     while time.monotonic() < until:
-        result = status(daemon)
+        result = status(daemon, section)
         if predicate(result):
             return result
         time.sleep(.1)
@@ -98,6 +98,10 @@ def cold_meridian_waits_for_safe_usage(binary):
             free, paid = pending['targets']
             assert free['freshness'] == 'unavailable' and free['observed_at_ms'] is None
             assert paid['waiting_for_usage'] is False
+            dashboard = wait_for(daemon, lambda d: d and d['providers'], 'dashboard')
+            unread = dashboard['providers'][0]['connections'][0]
+            assert unread == {'freshness': 'unavailable', 'observed_at_ms': None,
+                              'windows': [], 'serves': ['chatgpt']}
             daemon.refused(503, 'free')
             assert daemon.sent('paid') == (GPT, None)
         finally:
@@ -108,7 +112,57 @@ def cold_meridian_waits_for_safe_usage(binary):
         assert daemon.state['gets'].count(MERIDIAN) == 1
 
 
+def grouped_dashboard_uses_cached_quota_and_previews_new_sessions(binary):
+    settings = {'connections': {name: CONNECTIONS[name] for name in ('claude', 'gpt', 'login')},
+                'routes': {
+                    'mixed-smart': {'mode': 'intelligent', 'targets': targets('claude', 'gpt')},
+                    'claude-only-genius': {'mode': 'pinned', 'targets': targets('claude')},
+                    'chatgpt-only-responsive': {'targets': targets('gpt')},
+                    'smart': {'targets': targets('claude')},
+                    'private-project': {'targets': targets('gpt')},
+                }}
+    plans = '/profiles/list'
+    answers = {**usage(claude=.995), plans: {'profiles': [
+        {'id': 'ada@example.test', 'type': 'claude-max', 'planName': 'Max 5x'},
+        {'id': 'grace', 'type': 'chatgpt', 'subscriptionType': 'plus'},
+    ]}}
+    with router(binary, settings, answers, start=False) as daemon:
+        root = str(daemon.home)
+        env = dict(daemon.env(), PATH=root, XDG_CACHE_HOME=root, XDG_DATA_HOME=root, XDG_STATE_HOME=root)
+        daemon.env = lambda: env
+        daemon.start()
+        report = wait_for(daemon, lambda d: d and d['providers'][1]['connections'][0].get('plans'), 'dashboard')
+        assert [p['provider'] for p in report['providers']] == ['chatgpt', 'meridian']
+        assert report['providers'][0]['connections'] == [
+            {'freshness': 'unavailable', 'observed_at_ms': None, 'windows': []}
+        ]
+        meridian = report['providers'][1]['connections']
+        assert len(meridian) == 2 and all(c['freshness'] == 'fresh' for c in meridian)
+        assert [round(c['windows'][0]['remaining_percent'], 1) for c in meridian] == [.5, 90]
+        assert [{w['serves'] for w in c['windows']} for c in meridian] == [{'claude'}, {'chatgpt'}]
+        assert [c['plans'] for c in meridian] == [{'claude': 'Max 5x'}, {'chatgpt': 'Plus'}]
+        profiles = {p['name']: p['routes'] for p in report['profiles']}
+        assert set(profiles) == {'mixed', 'claude-only', 'chatgpt-only'}
+        assert profiles['mixed'] == [{
+            'tier': 'smart', 'mode': 'intelligent', 'next': {'provider': 'chatgpt', 'model': GPT},
+            'next_position': 1,
+            'targets': [{'provider': 'claude', 'model': CLAUDE}, {'provider': 'chatgpt', 'model': GPT}],
+        }]
+        assert profiles['claude-only'][0]['tier'] == 'genius'
+        assert profiles['chatgpt-only'][0]['tier'] == 'responsive'
+        for _ in range(4):
+            assert status(daemon, 'dashboard') == report
+        assert daemon.state['gets'].count(MERIDIAN) == 1
+        assert daemon.state['gets'].count(plans) == 1
+        assert daemon.state['posts'] == []
+
+        daemon.configure({**settings, 'routes': {'smart': settings['routes']['smart']}})
+        report = wait_for(daemon, lambda d: d and [p['name'] for p in d['profiles']] == ['default'], 'dashboard')
+        assert report['profiles'][0]['routes'][0]['tier'] == 'smart'
+
+
 if __name__ == '__main__':
     candidate = str(Path(sys.argv[1]).resolve(strict=True))
     waiting_is_not_stopped(candidate)
     cold_meridian_waits_for_safe_usage(candidate)
+    grouped_dashboard_uses_cached_quota_and_previews_new_sessions(candidate)

@@ -1,7 +1,7 @@
 use crate::{
     Proxy,
     hosted::{HostedConnection, HostedError, HostedProvider, ModelCapabilities, Protocol},
-    meridian_usage::{CREDITS, CreditsPolicy, ODD_ID, ProfileUsage},
+    meridian_usage::{CREDITS, CreditsPolicy, ODD_ID, ProfilePlans, ProfileUsage},
     openrouter::NO_BUDGET,
     quota::{Freshness, Observation, QuotaAccountKey, QuotaCache, QuotaSnapshot, ReadError},
     settings::{Connection, ConnectionProvider, RouteMode, RouteTarget, Settings},
@@ -300,6 +300,7 @@ pub const SEVERAL_PROFILES: &str =
 struct MeridianUsage {
     read_at: Option<SystemTime>,
     profiles: Vec<ProfileUsage>,
+    plans: ProfilePlans,
     /// Used-up profiles that the last read did not list.
     gone: Vec<ProfileUsage>,
     problem: Option<&'static str>,
@@ -331,6 +332,7 @@ impl MeridianUsage {
         self.gone.append(&mut self.profiles);
         self.gone.retain(|p| p.used_up(now, None));
         self.read_at = None;
+        self.plans = ProfilePlans::default();
         self.problem = None;
     }
 
@@ -599,13 +601,13 @@ impl ProviderRuntime {
     }
 
     /// Every window of the profile that serves a native connection's Claude or `chatgpt`
-    /// models, also when the reading is stale, and why there is no newer one.
+    /// models, why there is no newer reading, and the optional verified plan label.
     pub fn native_windows(
         &self,
         connection: &Connection,
         chatgpt: bool,
         now: SystemTime,
-    ) -> Result<(Observation, Option<&'static str>), Unread> {
+    ) -> Result<(Observation, Option<&'static str>, Option<&'static str>), Unread> {
         let unknown = |usage| Err(("unknown_quota", Some(usage)));
         if connection.provider != ConnectionProvider::Meridian {
             return unknown(LOGIN);
@@ -620,7 +622,8 @@ impl ProviderRuntime {
             [profile] if profile.problem == Some(ODD_ID) => unknown(ODD_ID),
             [profile] => {
                 let problem = usage.problem.or(profile.problem);
-                Ok((profile.windows(now, |_| true), problem))
+                let plan = usage.plans.get(&profile.id, chatgpt);
+                Ok((profile.windows(now, |_| true), problem, plan))
             }
             _ => Err(("profile_required", Some(SEVERAL_PROFILES))),
         }
@@ -718,7 +721,7 @@ impl ProviderRuntime {
             tick.tick().await;
             while tasks.try_join_next().is_some() {}
             let Ok(settings) = crate::settings::load() else {
-                proxy.status.publish_quota(None);
+                proxy.status.clear_observations();
                 continue;
             };
             let Desired {
@@ -733,7 +736,7 @@ impl ProviderRuntime {
                 || hosted_tasks.keys().any(|key| !hosted.contains_key(key))
                 || native_tasks.keys().any(|key| !native.contains(key))
             {
-                proxy.status.publish_quota(None);
+                proxy.status.clear_observations();
             }
 
             if !meridian {
@@ -818,8 +821,10 @@ impl ProviderRuntime {
                 native_tasks.insert(key, task);
             }
             drop(entries);
-            let projected = self.projection(&settings, &accounts, &proxy.quota, SystemTime::now());
-            proxy.status.publish_quota(projected);
+            let now = SystemTime::now();
+            let quota = self.projection(&settings, &accounts, &proxy.quota, now);
+            let dashboard = crate::named_routes::dashboard(proxy, &settings, now);
+            proxy.status.publish(now, quota, dashboard);
         }
     }
 }
@@ -955,8 +960,22 @@ async fn refresh_meridian(usage: Arc<RwLock<MeridianUsage>>, proxy: Proxy) {
         let delay = match read {
             Ok(profiles) => {
                 failures = 0;
-                usage.write().unwrap().update(profiles, SystemTime::now());
-                MERIDIAN_INTERVAL
+                let published = Instant::now();
+                let read_at = SystemTime::now();
+                usage.write().unwrap().update(profiles, read_at);
+                if let Some(plans) = crate::meridian::profile_plans(
+                    &proxy.client,
+                    proxy.meridian,
+                    proxy.api_key.as_ref(),
+                )
+                .await
+                {
+                    let mut usage = usage.write().unwrap();
+                    if usage.read_at == Some(read_at) {
+                        usage.plans = plans;
+                    }
+                }
+                MERIDIAN_INTERVAL.saturating_sub(published.elapsed())
             }
             // A failed refresh cannot keep authorizing a formerly healthy seat.
             Err(problem) => {
@@ -1168,8 +1187,8 @@ mod tests {
         let mut usage = MeridianUsage {
             read_at: Some(now),
             profiles: crate::meridian_usage::parse(&body, now).unwrap(),
-            gone: vec![],
             problem: Some("unreadable"),
+            ..Default::default()
         };
         let connection = Connection::new(ConnectionProvider::Meridian);
         let of = |usage: &MeridianUsage, at| usage.of(&connection, "claude-opus-5-6", at);

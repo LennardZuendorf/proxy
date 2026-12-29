@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WindowView {
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serves: Option<String>,
     pub freshness: String,
     pub remaining_percent: Option<f64>,
     pub observed_at_ms: Option<u64>,
@@ -46,6 +48,18 @@ fn freshness(label: &str) -> &str {
     }
 }
 
+impl WindowView {
+    pub fn sanitize(&mut self) {
+        self.serves = self
+            .serves
+            .take()
+            .filter(|label| matches!(label.as_str(), "claude" | "chatgpt"));
+        self.kind = labels::window(&self.kind).into();
+        self.freshness = freshness(&self.freshness).into();
+        self.remaining_percent = self.remaining_percent.filter(|n| (0.0..=100.0).contains(n));
+    }
+}
+
 impl QuotaView {
     pub fn sanitize(&mut self) {
         self.freshness = freshness(&self.freshness).into();
@@ -61,9 +75,7 @@ impl QuotaView {
             self.truncated |= t.windows.len() > 8;
             t.windows.truncate(8);
             for w in &mut t.windows {
-                w.kind = labels::window(&w.kind).into();
-                w.freshness = freshness(&w.freshness).into();
-                w.remaining_percent = w.remaining_percent.filter(|n| (0.0..=100.0).contains(n));
+                w.sanitize();
             }
         }
         if self.truncated {

@@ -4,7 +4,9 @@ A macOS accessory for rproxy that shows service health, routing decisions and re
 
 ## Use
 
-Click the rproxy glyph in the menu bar to see service health, the latest routing decisions and remaining allowance by target. Use Start, Stop and Restart to control the service. Quit rproxy closes the accessory. A lifecycle command already started can finish after the app exits.
+Click the rproxy glyph to see service health, provider quota and the expected targets for a new coding session. Quota shows Claude and ChatGPT under their provider names and includes the plan when verified. Expand a provider to see quota windows and reset times. Switch routing profiles to see the expected model and effort for each tier. Expand a tier to see its configured targets or open Recent routing to see previous decisions.
+
+Use Start, Stop and Restart to control the service. Close UI closes the accessory. A lifecycle command already started can finish after the app exits.
 
 ### CLI integration
 
@@ -64,8 +66,10 @@ A minimal stopped response looks like this.
 
 All times use Unix milliseconds. [The running fixture](fixtures/running.json) includes a previous failure, a successful routing decision and two quota targets. Recovery and terminal failure previews simulate supervisor observations. The app only reports failures provided by the CLI.
 
-- Recent routes show the tier, provider, model and selection reason, newest first. A row records upstream acceptance. An empty history means no decisions yet. Missing history means unavailable.
-- The adapter only displays known providers, reasons, window labels, built-in tiers and recognized public model IDs. Custom names appear as “Custom route” and unfamiliar models as “Private model”. Some legitimate public IDs are masked. CLI diagnostics never reach the panel.
+- Quota is grouped by configured provider. Separate connections can have separate allowance windows. Older CLIs supply route targets, which the panel groups by provider.
+- Routing profiles show the targets for each configured tier and the expected target for a new session. Existing sessions can keep their bindings. A missing forecast means that the panel cannot predict a target from the current status.
+- Recent routing is expandable. Each entry records upstream acceptance along with the provider, model and selection reason. Missing history means the CLI could not report it.
+- The adapter displays only known providers, reasons, window labels, built-in tiers, recognized profile groups and public model IDs. The Mixed, Claude Only and ChatGPT Only groups use names such as `mixed-smart`. Routes with arbitrary names appear as “Custom route” in existing status views. Unfamiliar model IDs appear as “Private model”. CLI diagnostics never reach the panel.
 - Weekly limits distinguish the account (`weekly`) from the model family (`weekly_family`). Meridian `auto` uses the Opus family without a status-time catalog request.
 - Allowance has its own sample time and expiry. A service poll cannot make old quota fresh. “Waiting for safe usage” applies to one target. Other targets can remain usable. Legacy v1 summaries and routes without timestamps are accepted.
 - Service observations up to ten seconds old allow Start when stopped and Stop or Restart when running. After automatic recovery stops, a fresh failed state allows Start only when the CLI reports `service.can_start` as boolean `true`. Older failed responses keep controls disabled. Check `rproxy status` in Terminal for recovery steps.

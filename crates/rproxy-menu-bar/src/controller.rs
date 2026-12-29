@@ -693,6 +693,9 @@ mod tests {
                         continue;
                     }
                     let status = read(expected).await.status;
+                    let Some(dashboard) = status.dashboard else {
+                        continue;
+                    };
                     let Some(quota) = status.quota.filter(|q| {
                         q.current && q.freshness == crate::status::QuotaFreshness::Fresh
                     }) else {
@@ -703,6 +706,20 @@ mod tests {
                     assert_eq!(route.provider, "meridian");
                     assert_eq!(route.model, "claude-opus-5-6");
                     assert_eq!(route.reason, "Pinned target");
+                    assert_eq!(dashboard.providers[0].provider, "meridian");
+                    assert!(
+                        dashboard.providers[0].connections[0]
+                            .windows
+                            .iter()
+                            .any(|w| {
+                                w.kind == "five_hour" && w.remaining_percent == Some(75.0)
+                            })
+                    );
+                    assert_eq!(dashboard.profiles[0].name, "default");
+                    let forecast = &dashboard.profiles[0].routes[0];
+                    assert_eq!(forecast.tier, "smart");
+                    assert_eq!(forecast.mode, "pinned");
+                    assert_eq!(forecast.next.as_ref().unwrap().model, route.model);
                     assert!(
                         quota.targets[0]
                             .windows
