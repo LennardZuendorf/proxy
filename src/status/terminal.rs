@@ -125,6 +125,10 @@ impl Terminal {
             ("models", "Discover provider models."),
             ("settings", "Open, validate or migrate settings."),
             ("install", "Set up OMP, OpenCode, Pi, or Codex CLI."),
+            (
+                "meridian",
+                "Run the Meridian CLI, installing it on first use.",
+            ),
         ] {
             let start = if self.width < 60 { 2 } else { 16 };
             if self.width < 60 {
@@ -155,7 +159,9 @@ impl Terminal {
             out.push('\n');
         }
         writeln!(out, "\n{}", self.bold("Examples")).unwrap();
-        out.push_str("  rproxy\n  rproxy status --json\n  rproxy login chatgpt");
+        out.push_str(
+            "  rproxy\n  rproxy status --json\n  rproxy login meridian\n  rproxy login chatgpt",
+        );
         if self.width >= 60 {
             out.push_str("\n  rproxy route explain smart\n\nRun without arguments to serve in the foreground.");
         }

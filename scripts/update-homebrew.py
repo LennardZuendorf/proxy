@@ -40,6 +40,8 @@ def formula(version, sums, base):
   homepage "https://github.com/{OWNER}"
   license "Apache-2.0"
 
+  depends_on "node"
+
   on_macos do
     depends_on macos: :sequoia
 

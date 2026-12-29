@@ -1,0 +1,11 @@
+{
+  "name": "rproxy-meridian",
+  "version": "1.0.0",
+  "private": true,
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "dependencies": {
+    "@rynfar/meridian": "1.101.0"
+  }
+}

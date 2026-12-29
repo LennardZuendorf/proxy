@@ -36,7 +36,7 @@ tool results reach the provider that answers**, including a fallback.
 
 Proxy runs on macOS 15 or later and on Linux with glibc 2.39 or later, on arm64 and x86_64.
 
-Homebrew installs the `rproxy` command:
+Homebrew installs the `rproxy` command and Node.js for Meridian setup.
 
 ```sh
 brew install LennardZuendorf/tap/rproxy
@@ -64,17 +64,19 @@ you migrate your settings: migration changes which model answers to `genius`.
 
 ## Quick start
 
-This example connects Claude to Oh My Pi (OMP). You need OMP, Claude Code, Node.js 22 or
-later and a Claude account. [Meridian](https://github.com/rynfar/meridian#quick-start)
-links Proxy to your Claude login. For another account, [choose a provider](#model-providers).
+This example connects Claude to Oh My Pi (OMP). You need OMP and a Claude account.
+For another account, [choose a provider](#model-providers).
 
-**1. Install Meridian and sign in.** Skip the login if Claude is already signed in. Proxy
-starts Meridian when it needs it.
+**1. Sign in to Claude.** This command sets up Meridian and then opens Claude Code sign-in.
 
 ```sh
-npm install -g @rynfar/meridian
-claude auth login
+rproxy login meridian
 ```
+
+Proxy reuses an existing Meridian installation when it finds one. Otherwise, it
+downloads a pinned copy into your Proxy data directory. If you already signed in to Claude,
+run `rproxy meridian profile list` to set up Meridian and keep your login.
+Cargo and archive installs need Node.js 22.12 or later with npm for this step.
 
 **2. Map a model.** List what your account offers.
 
@@ -129,7 +131,7 @@ you started yourself keeps running.
 
 | Provider | Sign in with |
 | --- | --- |
-| [Claude via Meridian](docs/providers.md#claude-via-meridian) | `claude auth login` |
+| [Claude via Meridian](docs/providers.md#claude-via-meridian) | `rproxy login meridian` |
 | [ChatGPT via Meridian](docs/providers.md#chatgpt-via-meridian) | A Meridian ChatGPT profile |
 | [ChatGPT, built in](docs/providers.md#built-in-chatgpt-login) | `rproxy login chatgpt` on macOS, `CHATGPT_ACCESS_TOKEN` on Linux |
 | [Ollama Cloud](docs/providers.md#ollama-cloud-and-opencode-go) | `OLLAMA_API_KEY` |

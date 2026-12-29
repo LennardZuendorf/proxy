@@ -209,33 +209,40 @@ pub(crate) async fn usage(
 /// Where package managers put `meridian` and `node`.
 fn package_folders() -> Vec<PathBuf> {
     let home = env::var_os("HOME").map(PathBuf::from);
-    let own = home
-        .iter()
-        .flat_map(|home| [".npm-global/bin", ".local/bin"].map(|folder| home.join(folder)));
+    let own = home.iter().flat_map(|home| {
+        [".npm-global/bin", ".local/bin", ".linuxbrew/bin"].map(|folder| home.join(folder))
+    });
     // Fixtures supply their own PATH and HOME. Keep system installs out of
     // both Meridian discovery and the child's search for Node.
     if env::var("RPROXY_TEST_SKIP_SYSTEM_PACKAGES").as_deref() == Ok("1") {
         return own.collect();
     }
-    ["/opt/homebrew/bin", "/usr/local/bin"]
-        .map(PathBuf::from)
-        .into_iter()
-        .chain(own)
-        .collect()
+    [
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/home/linuxbrew/.linuxbrew/bin",
+    ]
+    .map(PathBuf::from)
+    .into_iter()
+    .chain(own)
+    .collect()
 }
 
-/// Where `meridian` is installed. A server started by the menu bar app or another
-/// desktop program can have a PATH without the folders package managers use.
 pub(crate) fn executable() -> Option<PathBuf> {
+    package_executable("meridian").or_else(crate::meridian_install::installed)
+}
+
+/// A server started by a desktop app can have a PATH without package manager folders.
+pub(crate) fn package_executable(name: &str) -> Option<PathBuf> {
     env::var_os("PATH")
         .iter()
         .flat_map(env::split_paths)
         .chain(package_folders())
-        .map(|folder| folder.join("meridian"))
+        .map(|folder| folder.join(name))
         .find(|candidate| runnable(candidate))
 }
 
-fn runnable(file: &Path) -> bool {
+pub(crate) fn runnable(file: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -245,6 +252,19 @@ fn runnable(file: &Path) -> bool {
     #[cfg(not(unix))]
     {
         file.is_file()
+    }
+}
+
+pub(crate) fn with_package_path(command: &mut Command, executable: &Path) {
+    let path = env::var_os("PATH").unwrap_or_default();
+    let folders = executable
+        .parent()
+        .map(Path::to_owned)
+        .into_iter()
+        .chain(env::split_paths(&path))
+        .chain(package_folders());
+    if let Ok(path) = env::join_paths(folders) {
+        command.env("PATH", path);
     }
 }
 
@@ -274,7 +294,7 @@ pub(crate) async fn catalog_starting(
 /// A server started from inside a coding agent inherits the agent's settings. Those
 /// that point the agent at rproxy must not reach Meridian, which would ask Anthropic
 /// for a route name as if it were a model.
-fn drop_client_settings(command: &mut Command) {
+pub(crate) fn drop_client_settings(command: &mut Command) {
     let ours = env::var("PROXY_ADDR").unwrap_or_else(|_| "127.0.0.1:8788".into());
     let points_here = env::var("ANTHROPIC_BASE_URL")
         .is_ok_and(|url| url.trim_end_matches('/') == format!("http://{ours}"));
@@ -331,14 +351,8 @@ pub async fn prepare(
     let mut command = Command::new(program);
     drop_client_settings(&mut command);
     // Meridian is a Node script. `node` sits beside it or where a package manager put it.
-    if let Some(folder) = found.as_deref().and_then(Path::parent) {
-        let path = env::var_os("PATH").unwrap_or_default();
-        let folders = std::iter::once(folder.to_owned())
-            .chain(env::split_paths(&path))
-            .chain(package_folders());
-        if let Ok(path) = env::join_paths(folders) {
-            command.env("PATH", path);
-        }
+    if let Some(executable) = found.as_deref() {
+        with_package_path(&mut command, executable);
     }
     command
         .env("MERIDIAN_HOST", addr.ip().to_string())
@@ -351,7 +365,7 @@ pub async fn prepare(
         command.process_group(0);
     }
     let child = command.spawn().map_err(|error| {
-        let hint = format!("Could not launch meridian from PATH: {error}. Install @rynfar/meridian or start Meridian on {addr}.");
+        let hint = format!("Could not launch Meridian: {error}. Run rproxy login meridian to set it up, or start your gateway on {addr}.");
         io::Error::new(error.kind(), hint)
     })?;
     let child = owned.insert(child);
