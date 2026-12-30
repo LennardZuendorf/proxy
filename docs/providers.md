@@ -2,15 +2,15 @@
 
 [Proxy](../README.md) · [Agents](agents.md) · [Routing](routing.md) · [Upgrade](upgrade.md)
 
-Choose which account should serve your requests. Each recipe stands alone.
+Use Meridian for ChatGPT and Claude subscriptions. For other providers, choose a
+direct Rust adapter or use OpenRouter for models in its catalog.
 Replace uppercase model IDs with exact IDs your account supports. After
 mapping a model, [connect an agent](agents.md). It starts the server when it needs it.
 
 | Account | Authentication | Allowance visible to Proxy |
 | --- | --- | --- |
-| [Claude via Meridian](#claude-via-meridian) | Claude sign-in | By profile and model |
-| [ChatGPT via Meridian](#chatgpt-via-meridian) | Meridian ChatGPT profile | Plan windows and credit policy when reported |
-| [Built-in ChatGPT](#built-in-chatgpt-login) | macOS Keychain or `CHATGPT_ACCESS_TOKEN` | Unknown |
+| [ChatGPT via Meridian](#chatgpt-via-meridian) | `rproxy login meridian --chatgpt` | Plan windows and credit policy when reported |
+| [Claude via Meridian](#claude-via-meridian) | `rproxy login meridian` | By profile and model |
 | [Ollama Cloud](#ollama-cloud-and-opencode-go) | `OLLAMA_API_KEY` | Usage windows |
 | [OpenCode Go](#ollama-cloud-and-opencode-go) | `OPENCODE_API_KEY` | Usage windows |
 | [OpenRouter](#openrouter) | `OPENROUTER_API_KEY` | Key limit or monthly budget |
@@ -109,6 +109,11 @@ prediction and its policy sources.
 
 ## Built-in ChatGPT login
 
+Existing direct ChatGPT connections can keep using this login. Use
+[Meridian](#chatgpt-via-meridian) for new ChatGPT connections or
+[move your existing routes](#switch-an-existing-intelligent-setup-to-meridian)
+with the policy wizard.
+
 On macOS, run `rproxy login chatgpt` and complete
 sign-in. Proxy saves the login in Keychain. On Linux supply
 `CHATGPT_ACCESS_TOKEN` to the server. This variable also overrides Keychain
@@ -124,6 +129,14 @@ Choose a candidate ID from the ChatGPT section. The list alone cannot
 confirm access. Select `rproxy/chatgpt` in a Responses-capable agent.
 The built-in login supplies no allowance data, so `saving` mode cannot
 select it for a new identified session.
+
+## Other providers
+
+rproxy uses Rig, a Rust library, to encode inference requests for the direct
+Ollama Cloud, OpenCode Go, and OpenRouter adapters. Use OpenRouter when its
+catalog includes the model you want. Adding another direct provider requires
+an rproxy adapter for its credentials, inference protocol, and usage and
+billing behavior.
 
 ## Ollama Cloud and OpenCode Go
 
