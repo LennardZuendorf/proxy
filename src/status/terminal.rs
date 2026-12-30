@@ -163,11 +163,9 @@ impl Terminal {
             out.push('\n');
         }
         writeln!(out, "\n{}", self.bold("Examples")).unwrap();
-        out.push_str(
-            "  rproxy\n  rproxy status --json\n  rproxy login meridian\n  rproxy login meridian --chatgpt",
-        );
+        out.push_str("  rproxy\n  rproxy status --json\n  rproxy login meridian");
         if self.width >= 60 {
-            out.push_str("\n  rproxy route explain smart\n\nRun without arguments to serve in the foreground.");
+            out.push_str("\n  rproxy login meridian --chatgpt\n  rproxy route explain smart\n\nRun without arguments to serve in the foreground.");
         }
         out
     }
