@@ -13,6 +13,7 @@ mod named_routes;
 mod ollama_cloud;
 mod opencode_go;
 mod openrouter;
+mod policy_setup;
 mod portability;
 mod provider_runtime;
 mod provider_setup;
@@ -393,6 +394,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         if command == "route" {
             return explained(route_cli::command(args).await);
         }
+        if command == "policy" {
+            return explained(policy_setup::command(args).await);
+        }
         if command == "quota" {
             let args = args
                 .map(|arg| arg.into_string().map_err(|_| "Invalid quota argument."))
@@ -423,12 +427,28 @@ async fn main() -> Result<(), Box<dyn Error>> {
             return explained(service::command(action).await);
         }
         if command == "login" {
-            return match (args.next(), args.next()) {
-                (Some(provider), None) if provider == "chatgpt" => chatgpt::login().await,
-                (Some(provider), None) if provider == "meridian" => {
-                    explained(meridian_install::login().await)
+            const USAGE: &str =
+                "Usage: rproxy login chatgpt | rproxy login meridian [--chatgpt [PROFILE]]";
+            let args: Vec<_> = args.collect();
+            return match args.as_slice() {
+                [flag] if flag == "--help" || flag == "-h" => {
+                    say(USAGE);
+                    Ok(())
                 }
-                _ => Err("Usage: rproxy login chatgpt|meridian".into()),
+                [provider] if provider == "chatgpt" => chatgpt::login().await,
+                [provider] if provider == "meridian" => explained(meridian_install::login().await),
+                [provider, flag, rest @ ..]
+                    if provider == "meridian" && flag == "--chatgpt" && rest.len() <= 1 =>
+                {
+                    let profile = match rest.first() {
+                        Some(profile) => {
+                            profile.to_str().ok_or("Invalid Meridian profile name.")?
+                        }
+                        None => "rproxy-chatgpt",
+                    };
+                    explained(meridian_install::login_chatgpt(profile).await)
+                }
+                _ => explained(Err(USAGE.into())),
             };
         }
         if command == "meridian" {

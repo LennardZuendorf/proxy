@@ -1159,7 +1159,7 @@ fn validate(args: &Args) -> Result<()> {
     if args.has("--json") {
         let format = match &result {
             Ok(snapshot) if snapshot.legacy.is_some() => "0.3.0".into(),
-            Ok(_) => Value::from(1),
+            Ok(snapshot) => Value::from(snapshot.settings.version),
             Err(_) => Value::Null,
         };
         let error = result.as_ref().err().map(ToString::to_string);

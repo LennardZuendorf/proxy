@@ -7,7 +7,7 @@ use crate::{
     settings::{
         self, ConnectionProvider, RouteConfig, RouteMode, RouteTarget, Settings, Snapshot, Target,
     },
-    settings_shape::{shown, shown_id},
+    settings_shape::{self, shown, shown_id},
     settings_v0,
 };
 use std::{
@@ -19,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const USAGE: &str = "Usage: rproxy settings migrate [--dry-run] [--yes]";
+pub const USAGE: &str = "Usage: rproxy settings migrate [--to 2] [--dry-run] [--yes]";
 
 #[derive(Debug)]
 pub struct Plan {
@@ -356,10 +356,10 @@ fn needed_keys(settings: &Settings) -> BTreeSet<&str> {
 }
 
 /// Copy the file as it was read, with its permissions, to a name that is free.
-fn back_up(snapshot: &Snapshot, seconds: u64) -> io::Result<PathBuf> {
+fn back_up(snapshot: &Snapshot, version: u8, seconds: u64) -> io::Result<PathBuf> {
     let path = snapshot
         .path()
-        .with_file_name(format!("settings.v0.{seconds}.json"));
+        .with_file_name(format!("settings.v{version}.{seconds}.json"));
     write_backup(
         &path,
         snapshot.bytes().unwrap_or_default(),
@@ -420,7 +420,12 @@ fn back_up_sessions(path: &Path, seconds: u64) -> io::Result<Option<PathBuf>> {
 
 fn show(path: &Path, plan: &Plan) -> io::Result<()> {
     let mut out = io::stdout().lock();
-    writeln!(out, "Migration of {} to version 1\n", path.display())?;
+    writeln!(
+        out,
+        "Migration of {} to version {}\n",
+        path.display(),
+        plan.settings.version
+    )?;
     for change in &plan.changes {
         writeln!(out, "{change}")?;
     }
@@ -430,12 +435,21 @@ fn show(path: &Path, plan: &Plan) -> io::Result<()> {
 The published 0.3.0 plugins read aliases --json and can miss routes with profiles, saving lists or more than two targets.
 Refresh installed plugins with rproxy install omp and rproxy install opencode, then restart those clients.
 Afterwards, run Connect in rproxy settings and rproxy install codex again to update your clients.
-A running server restarts. Active streams end, and it then runs in the background with this shell's environment.
-A server that uses this file with another PROXY_ADDR is not restarted. Stop it first.
 The old file is kept beside the new one as settings.v0.<time>.json.
 Existing sessions are backed up for rollback as session-routes.v0.<time>.json.
 If the store includes newer session records, its exact copy is session-routes.before.<time>.json."
     )?;
+    if plan.settings.version == 2 {
+        writeln!(
+            out,
+            "For this upgrade, finish active requests and stop all servers using this file before applying."
+        )?;
+    } else {
+        writeln!(
+            out,
+            "A running server restarts. Active streams end, and it then runs in the background with this shell's environment.\nA server that uses this file with another PROXY_ADDR is not restarted. Stop it first."
+        )?;
+    }
     out.flush()
 }
 
@@ -448,12 +462,78 @@ fn quoted(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
 }
 
+fn confirm(dry_run: bool, yes: bool) -> Result<bool, Box<dyn Error>> {
+    if dry_run {
+        println!("\nDry run: nothing was changed.");
+        return Ok(false);
+    }
+    if yes {
+        return Ok(true);
+    }
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err("Nothing was changed. Without a terminal, confirm with --yes.".into());
+    }
+    let answer = prompt("\nMigrate now? [y/N]")?.to_lowercase();
+    let confirmed = matches!(answer.as_str(), "y" | "yes");
+    if !confirmed {
+        println!("Cancelled.");
+    }
+    Ok(confirmed)
+}
+
+/// Save a fully previewed wizard draft or a version-only upgrade. A first v2
+/// write must not race an older worker and must leave a rollback file.
+pub(crate) async fn save_v2(snapshot: &Snapshot) -> Result<Option<PathBuf>, Box<dyn Error>> {
+    save_v2_draft(snapshot, false)
+}
+
+/// A verified provider cutover needs a rollback file even when the settings
+/// already use v2.
+pub(crate) async fn save_v2_cutover(
+    snapshot: &Snapshot,
+) -> Result<Option<PathBuf>, Box<dyn Error>> {
+    save_v2_draft(snapshot, true)
+}
+
+fn save_v2_draft(snapshot: &Snapshot, cutover: bool) -> Result<Option<PathBuf>, Box<dyn Error>> {
+    if snapshot.settings.version != 2 {
+        return Err("Expected a version 2 settings draft.".into());
+    }
+    snapshot.check_writable()?;
+    snapshot.settings.validate()?;
+    let previous = snapshot.bytes().map(settings_shape::value).transpose()?;
+    let already_v2 = previous.as_ref().is_some_and(|file| file["version"] == 2);
+    // A missing file still needs the capability check before the initial v2 write.
+    let _guard = if already_v2 {
+        None
+    } else {
+        Some(service::settings_v2_guard(false)?)
+    };
+    if previous.is_none() || (already_v2 && !cutover) {
+        snapshot.save()?;
+        return Ok(None);
+    }
+    if !snapshot.unchanged()? {
+        return Err(
+            "Settings changed after the preview. Nothing was saved. Open a new preview.".into(),
+        );
+    }
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let backup = back_up(snapshot, if already_v2 { 2 } else { 1 }, seconds)?;
+    snapshot.save()?;
+    Ok(Some(backup))
+}
+
 pub async fn command(args: &[String]) -> Result<(), Box<dyn Error>> {
-    let (mut dry_run, mut yes) = (false, false);
-    for arg in args {
+    let (mut dry_run, mut yes, mut v2) = (false, false, false);
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--dry-run" if !dry_run => dry_run = true,
             "--yes" if !yes => yes = true,
+            "--to" if !v2 && args.next().is_some_and(|version| version == "2") => v2 = true,
             _ => return Err(USAGE.into()),
         }
     }
@@ -462,36 +542,55 @@ pub async fn command(args: &[String]) -> Result<(), Box<dyn Error>> {
     // Taking it makes the snapshot writable, with the previewed bytes as the
     // only file that `save` replaces.
     let Some(old) = snapshot.legacy.take() else {
-        let state = match snapshot.bytes() {
-            Some(_) => "is already in the version 1 format",
-            None => "does not exist",
-        };
-        println!("Nothing to migrate: {} {state}.", path.display());
+        if v2 && snapshot.bytes().is_some() && snapshot.settings.version == 1 {
+            println!(
+                "Migration of {} to version 2. Existing routes and settings are preserved.",
+                path.display()
+            );
+            println!(
+                "Finish active requests and stop any worker that cannot read version 2 before applying."
+            );
+            if confirm(dry_run, yes)? {
+                snapshot.settings.version = 2;
+                if let Some(backup) = save_v2(&snapshot).await? {
+                    println!(
+                        "Migrated {}. The old file is at {}.",
+                        path.display(),
+                        backup.display()
+                    );
+                }
+            }
+        } else if snapshot.bytes().is_some() {
+            println!(
+                "Nothing to migrate: {} is already in the version {} format.",
+                path.display(),
+                snapshot.settings.version
+            );
+        } else {
+            println!("Nothing to migrate: {} does not exist.", path.display());
+        }
         return Ok(());
     };
-    let plan = plan(&old).map_err(|conflict| {
+    let mut plan = plan(&old).map_err(|conflict| {
         format!(
             "{conflict}. Edit {}, then run rproxy settings migrate again. Nothing was changed.",
             path.display()
         )
     })?;
+    if v2 {
+        plan.settings.version = 2;
+    }
     show(&path, &plan)?;
-    if dry_run {
-        println!("\nDry run: nothing was changed.");
+    if !confirm(dry_run, yes)? {
         return Ok(());
     }
-    if !yes {
-        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-            return Err("Nothing was changed. Without a terminal, confirm with --yes.".into());
-        }
-        let answer = prompt("\nMigrate now? [y/N]")?.to_lowercase();
-        if !matches!(answer.as_str(), "y" | "yes") {
-            println!("Cancelled.");
-            return Ok(());
-        }
-    }
 
-    let running = service::running()?;
+    let _guard = if v2 {
+        Some(service::settings_v2_guard(true)?)
+    } else {
+        None
+    };
+    let running = !v2 && service::running()?;
     if running {
         let missing: Vec<_> = needed_keys(&plan.settings)
             .into_iter()
@@ -515,7 +614,7 @@ pub async fn command(args: &[String]) -> Result<(), Box<dyn Error>> {
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
-    let backup = back_up(&snapshot, seconds).map_err(|e| {
+    let backup = back_up(&snapshot, 0, seconds).map_err(|e| {
         format!(
             "The backup failed, so nothing was migrated. {}",
             sentence(e)
@@ -883,7 +982,7 @@ Restart client sessions that run on ultra or genius.
             fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
         }
         let snapshot = Snapshot::read(path.clone()).unwrap();
-        let backup = back_up(&snapshot, 7).unwrap();
+        let backup = back_up(&snapshot, 0, 7).unwrap();
         assert_eq!(backup, dir.path().join("settings.v0.7.json"));
         assert_eq!(fs::read(&backup).unwrap(), b"{ }\n");
         assert_eq!(
@@ -891,9 +990,49 @@ Restart client sessions that run on ultra or genius.
             fs::metadata(&path).unwrap().permissions()
         );
         fs::write(&backup, "older").unwrap();
-        let error = back_up(&snapshot, 7).unwrap_err().to_string();
+        let error = back_up(&snapshot, 0, 7).unwrap_err().to_string();
         assert!(error.contains("settings.v0.7.json"), "{error}");
         assert_eq!(fs::read(&backup).unwrap(), b"older");
+    }
+
+    #[tokio::test]
+    async fn v2_cutover_backs_up_previewed_bytes_and_refuses_a_stale_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let initial = b"{ \"version\": 2 }\n";
+        fs::write(&path, initial).unwrap();
+
+        let mut draft = Snapshot::read(path.clone()).unwrap();
+        draft.settings.mode = RouteMode::Intelligent;
+        let backup = save_v2_cutover(&draft).await.unwrap().unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), initial);
+        assert!(
+            backup
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("settings.v2.")
+        );
+        assert_eq!(
+            Snapshot::read(path.clone()).unwrap().settings.mode,
+            RouteMode::Intelligent
+        );
+
+        let edited = b"{ \"version\": 2, \"mode\": \"spread\" }\n";
+        fs::write(&path, edited).unwrap();
+        assert!(save_v2_cutover(&draft).await.is_err());
+        assert_eq!(fs::read(&path).unwrap(), edited);
+        assert_eq!(
+            fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|file| file
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("settings.v2."))
+                .count(),
+            1
+        );
     }
 
     #[test]

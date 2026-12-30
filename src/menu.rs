@@ -286,7 +286,7 @@ pub async fn run() -> Result<()> {
                 println!("Saved {name}.");
                 Ok(())
             }
-            _ => Err("Usage: rproxy settings [list | test ALIAS | set ALIAS PROVIDER/MODEL [FALLBACK_PROVIDER/MODEL] | validate [FILE] | migrate [--dry-run] [--yes]]".into()),
+            _ => Err("Usage: rproxy settings [list | test ALIAS | set ALIAS PROVIDER/MODEL [FALLBACK_PROVIDER/MODEL] | validate [FILE] | migrate [--to 2] [--dry-run] [--yes]]".into()),
         };
     }
     loop {
@@ -301,7 +301,7 @@ pub async fn run() -> Result<()> {
         println!("   {}\n", path.display());
         crate::alias_cli::table(&snapshot.settings);
         println!(
-            "\n[a] Add   [e] Edit   [t] Test   [c] Connect   [v] Provider setup   [p] Proxy controls   [q] Quit"
+            "\n[a] Add   [e] Edit   [t] Test   [c] Connect   [v] Provider setup   [i] Routing policies   [p] Proxy controls   [q] Quit"
         );
         let choice = match prompt(">") {
             Ok(s) => s,
@@ -320,6 +320,7 @@ pub async fn run() -> Result<()> {
                 let providers = crate::provider_setup::discover(None).await?;
                 crate::provider_setup::wizard(snapshot, &providers)
             }
+            "i" | "policy" => crate::policy_setup::wizard(false).await,
             "p" | "proxy" => {
                 let action = prompt("Proxy action (start, status, stop, restart):")?;
                 match action.as_str() {

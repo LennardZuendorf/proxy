@@ -9,18 +9,23 @@
     "providers": [
       {
         "provider": "chatgpt",
-        "connections": [{ "freshness": "unavailable", "observed_at_ms": null, "windows": [] }]
+        "connections": [{
+          "freshness": "fresh", "observed_at_ms": 1799999993000,
+          "plans": { "chatgpt": "Plus" },
+          "windows": [
+            {"kind": "weekly", "freshness": "fresh", "observed_at_ms": 1799999993000, "remaining_percent": 81, "resets_at_ms": 1800529200000, "serves": "chatgpt"}
+          ]
+        }]
       },
       {
-        "provider": "meridian",
+        "provider": "claude",
         "connections": [
           {
             "freshness": "fresh", "observed_at_ms": 1799999993000,
-            "plans": { "claude": "Max", "chatgpt": "Plus" },
+            "plans": { "claude": "Max" },
             "windows": [
               {"kind": "five_hour", "freshness": "fresh", "observed_at_ms": 1799999993000, "remaining_percent": 72, "resets_at_ms": 1800007200000, "serves": "claude"},
-              {"kind": "weekly", "freshness": "fresh", "observed_at_ms": 1799999993000, "remaining_percent": 23, "resets_at_ms": 1800432000000, "serves": "claude"},
-              {"kind": "weekly", "freshness": "fresh", "observed_at_ms": 1799999993000, "remaining_percent": 81, "resets_at_ms": 1800529200000, "serves": "chatgpt"}
+              {"kind": "weekly", "freshness": "fresh", "observed_at_ms": 1799999993000, "remaining_percent": 23, "resets_at_ms": 1800432000000, "serves": "claude"}
             ]
           }
         ]
@@ -32,6 +37,9 @@
         "routes": [
           {
             "tier": "genius", "mode": "intelligent",
+            "preset": "pace_allowance", "preset_source": "profile",
+            "forecast_reason": "reserve_protected",
+            "reserve": {"provider": "claude", "window": "weekly", "floor_percent": 20, "projected_percent": 18, "source": "route"},
             "next": {"provider": "chatgpt", "model": "gpt-6.3-astra", "effort": "xhigh"},
             "targets": [
               {"provider": "claude", "model": "claude-opus-5-5", "effort": "max"},
@@ -40,6 +48,7 @@
           },
           {
             "tier": "smart", "mode": "intelligent",
+            "preset": "pace_allowance", "preset_source": "profile", "forecast_reason": "healthy",
             "next": {"provider": "claude", "model": "claude-opus-5-5", "effort": "high"},
             "targets": [
               {"provider": "claude", "model": "claude-opus-5-5", "effort": "high"},
@@ -48,6 +57,7 @@
           },
           {
             "tier": "responsive", "mode": "intelligent",
+            "preset": "pace_allowance", "preset_source": "profile", "forecast_reason": "healthy",
             "next": {"provider": "claude", "model": "claude-sonnet-5-5", "effort": "medium"},
             "targets": [
               {"provider": "claude", "model": "claude-sonnet-5-5", "effort": "medium"},
@@ -56,10 +66,11 @@
           },
           {
             "tier": "efficient", "mode": "intelligent",
+            "preset": "exhaust_in_order", "preset_source": "route", "forecast_reason": "ordered",
             "next": {"provider": "chatgpt", "model": "gpt-6.2-mini", "effort": "low"},
             "targets": [
-              {"provider": "claude", "model": "claude-haiku-4-5", "effort": "low"},
-              {"provider": "chatgpt", "model": "gpt-6.2-mini", "effort": "low"}
+              {"provider": "chatgpt", "model": "gpt-6.2-mini", "effort": "low"},
+              {"provider": "claude", "model": "claude-haiku-4-5", "effort": "low"}
             ]
           }
         ]

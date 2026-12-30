@@ -57,9 +57,14 @@ Add a profile once, or use one you already have. Check the profile’s
 purchased-credit settings before sending a prompt.
 
 ```sh
-rproxy meridian profile add personal --chatgpt
+rproxy login meridian --chatgpt personal
 rproxy meridian profile list
 ```
+
+Omit the profile name to use `rproxy-chatgpt`. Meridian prints a device
+code in the terminal. Complete sign-in in any browser, including on
+another device. The CLI keeps running while you sign in and returns once
+Meridian saves the seat.
 
 Proxy sets up Meridian the first time you run `rproxy meridian` and starts it
 when it needs it. If your Meridian needs options of its own to enable the
@@ -82,6 +87,25 @@ When multiple Meridian accounts could serve a model, set `--profile` on
 each connection. Otherwise `default` mode can proceed with unknown usage
 and other modes can skip it with `profile_required` for a new identified
 session. A profile identifies an account. Its billing settings still apply.
+
+### Switch an existing Intelligent setup to Meridian
+
+Sign in to a ChatGPT seat in Meridian and set the seat's purchased-credit
+policy to Never for verification. Run `rproxy policy setup` and choose
+**Move ChatGPT to Meridian**. Add the named Meridian connection in the
+wizard first if needed. The preview lists every built-in ChatGPT target,
+including targets in saving lists. When you approve verification, the
+wizard reads the pinned seat's quota and sends a short request to each
+mapped model. Review the proposed routing changes before saving. If
+verification fails or a running session still holds its old route, the
+existing targets stay in place.
+
+Choose **Routing policies** in `rproxy settings` to reopen the same
+wizard. Configure provider reserves, connection overrides, the profile
+preset and per-route exceptions under **Advanced**. Use
+`rproxy policy setup --dry-run` for a draft without saving or testing a
+provider. Use `rproxy route explain ROUTE` to see the next-session
+prediction and its policy sources.
 
 ## Built-in ChatGPT login
 

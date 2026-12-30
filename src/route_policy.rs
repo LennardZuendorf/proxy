@@ -1,11 +1,18 @@
+use crate::quota::QuotaBucket;
 use crate::quota::{Freshness, QuotaAccountKey, QuotaSnapshot, Scope, Units, Window};
-use crate::session_routes::Counts;
-use crate::settings::{PolicyValues, RouteMode};
+use crate::session_routes::{Counts, reservation_key};
+use crate::settings::{
+    PolicyValues, ReserveBehavior, ReserveRule, ReserveWindow, RouteMode, Strategy, Uncertainty,
+};
+use serde::Serialize;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+pub(crate) mod resolved;
+use resolved::{Effective, Sourced, TargetRules};
 
 /// The adapter must independently verify billing controls and identity before constructing this value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +52,10 @@ pub struct Assessment {
     /// When the last of the limits that exhaust the target resets. `None` if any
     /// of them has no known reset.
     pub reset_at: Option<SystemTime>,
+    pub(crate) fallback_only: bool,
+    pub(crate) reserve_windows: Vec<ReserveReading>,
+    pub(crate) uncertainty: Option<Sourced<Uncertainty>>,
+    pub(crate) quota_freshness: Option<Freshness>,
 }
 impl Assessment {
     fn exhaust(&mut self) {
@@ -52,6 +63,108 @@ impl Assessment {
         self.reason = "exhausted";
     }
 }
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct ReserveReading {
+    pub window: ReserveWindow,
+    pub remaining_percent: f64,
+    pub reserved_percent: f64,
+    pub expected_percent: f64,
+    pub expected_source: resolved::Source,
+    pub projected_percent: f64,
+    pub floor_percent: Option<f64>,
+    pub crossed: bool,
+    pub reset_at: Option<u64>,
+    pub rule: Sourced<ReserveRule>,
+}
+
+fn reserve_window(bucket: &QuotaBucket) -> ReserveWindow {
+    match (bucket.window, &bucket.scope) {
+        (Window::FiveHour, _) => ReserveWindow::FiveHour,
+        (Window::Weekly, Scope::Family(_) | Scope::Models(_)) => ReserveWindow::WeeklyFamily,
+        (Window::Weekly, _) => ReserveWindow::Weekly,
+        (Window::Monthly, _) => ReserveWindow::Monthly,
+        (Window::Budget, _) => ReserveWindow::Budget,
+        (Window::Unknown, _) => ReserveWindow::Other,
+    }
+}
+
+fn effective_floor(rule: &ReserveRule, now: SystemTime, reset: Option<SystemTime>) -> Option<f64> {
+    match *rule {
+        ReserveRule::Fixed { percent } => Some(percent),
+        ReserveRule::PerDayRemaining {
+            percent_per_day,
+            min_percent,
+            max_percent,
+        } => {
+            let remaining = reset?.duration_since(now).ok()?.as_secs_f64();
+            Some(
+                (percent_per_day * remaining / 86_400.0)
+                    .clamp(min_percent.unwrap_or(0.0), max_percent.unwrap_or(100.0)),
+            )
+        }
+    }
+}
+
+fn uncertainty_rank(value: Uncertainty) -> u8 {
+    match value {
+        Uncertainty::Allow => 0,
+        Uncertainty::FallbackOnly => 1,
+        Uncertainty::Exclude => 2,
+    }
+}
+
+fn finish_uncertainty(
+    result: &mut Assessment,
+    active: Option<(&TargetRules, ReserveBehavior)>,
+    unknown: bool,
+    stale: bool,
+) {
+    let Some((rules, behavior)) = active else {
+        if result.class == Classification::Healthy && (unknown || stale) {
+            result.class = Classification::Unknown;
+            result.reason = "unknown_quota";
+        }
+        return;
+    };
+    if result.class == Classification::Exhausted {
+        return;
+    }
+    if behavior == ReserveBehavior::Protect
+        && result.reserve_windows.iter().any(|reading| reading.crossed)
+    {
+        result.class = Classification::Excluded;
+        result.reason = "reserve_protected";
+        return;
+    }
+    let strongest = [
+        unknown.then_some(&rules.unknown),
+        stale.then_some(&rules.stale),
+    ]
+    .into_iter()
+    .flatten()
+    .max_by_key(|rule| uncertainty_rank(rule.value));
+    if let Some(rule) = strongest {
+        result.uncertainty = Some(rule.clone());
+        match rule.value {
+            Uncertainty::Exclude => {
+                result.class = Classification::Excluded;
+                result.reason = if stale && std::ptr::eq(rule, &rules.stale) {
+                    "stale_quota_excluded"
+                } else {
+                    "unknown_quota_excluded"
+                };
+            }
+            Uncertainty::Allow | Uncertainty::FallbackOnly => {
+                result.fallback_only = rule.value == Uncertainty::FallbackOnly;
+                if result.class == Classification::Healthy {
+                    result.class = Classification::Unknown;
+                    result.reason = "unknown_quota";
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RouteDecision {
     pub selected: Option<usize>,
@@ -90,11 +203,26 @@ pub(crate) fn assess(
     mode: RouteMode,
     now: SystemTime,
 ) -> Assessment {
+    assess_effective(c, observation, counts, mode, now, None)
+}
+
+fn assess_effective(
+    c: &Candidate,
+    observation: Option<&QuotaSnapshot>,
+    counts: &Counts,
+    mode: RouteMode,
+    now: SystemTime,
+    active: Option<(&TargetRules, ReserveBehavior)>,
+) -> Assessment {
     let mut result = Assessment {
         class: Classification::Healthy,
         reason: "preferred",
         limiting_buckets: vec![],
         reset_at: None,
+        fallback_only: false,
+        reserve_windows: vec![],
+        uncertainty: None,
+        quota_freshness: observation.map(|snapshot| snapshot.freshness),
     };
     if c.billing == BillingEligibility::Excluded {
         result.class = Classification::Excluded;
@@ -102,24 +230,27 @@ pub(crate) fn assess(
         return result;
     }
     let Some(s) = observation else {
-        result.class = Classification::Unknown;
-        result.reason = "unknown_quota";
+        finish_uncertainty(&mut result, active, true, false);
         return result;
     };
     // One entry for each block and used-up window that exhausts the target.
     let mut resets: Vec<Option<SystemTime>> = vec![];
-    let mut unknown = !matches!(s.freshness, Freshness::Fresh | Freshness::Inapplicable);
+    let mut unknown = s.freshness == Freshness::Unavailable;
+    let mut stale = s.freshness == Freshness::Stale;
     let mut seen = false;
+    let reservation_account = reservation_key(&c.reservation_account, &c.model);
     for bucket in &s.buckets {
         if !applicable(&bucket.scope, &c.model) || bucket.freshness == Freshness::Inapplicable {
             continue;
         }
         seen = true;
+        let expired = bucket.freshness == Freshness::Stale
+            || bucket.reset_at.is_some_and(|t| t <= now)
+            || now.duration_since(bucket.observed_at).unwrap_or_default()
+                > Duration::from_secs(120);
         let percent = bucket.remaining_percent.filter(|p| {
-            bucket.freshness == Freshness::Fresh
-                && bucket.reset_at.is_none_or(|t| t > now)
-                && now.duration_since(bucket.observed_at).unwrap_or_default()
-                    <= Duration::from_secs(120)
+            !expired
+                && bucket.freshness == Freshness::Fresh
                 && bucket.observed_at <= now
                 && bucket.units == Units::Percent
                 && p.is_finite()
@@ -145,7 +276,8 @@ pub(crate) fn assess(
             continue;
         }
         let Some(p) = percent else {
-            unknown = true;
+            stale |= expired;
+            unknown |= !expired;
             continue;
         };
         if p == 0.0 {
@@ -154,26 +286,78 @@ pub(crate) fn assess(
                 result.reason = "included_allowance_used";
             }
             result.limiting_buckets.push(bucket.id.clone());
-            continue;
+            if active.is_none() {
+                continue;
+            }
         }
         let Some(allowance) = allowance(&c.policy, bucket.window) else {
             unknown = true;
             continue;
         };
         let reserved = counts
-            .get(&(c.reservation_account.clone(), bucket.id.clone()))
+            .get(&(reservation_account.clone(), bucket.id.clone()))
             .copied()
             .unwrap_or(0.0);
         if !reserved.is_finite() || reserved < 0.0 {
             unknown = true;
             continue;
         }
-        let reserve = c.reserve.unwrap_or(if mode == RouteMode::Saving {
+        let baseline = c.reserve.unwrap_or(if mode == RouteMode::Saving {
             c.policy.saving_reserve
         } else {
             c.policy.intelligent_reserve
         });
-        if p - reserved - allowance < reserve
+        let projected = p - reserved - allowance;
+        let crossed = if let Some((rules, behavior)) = active {
+            let window = reserve_window(bucket);
+            let rule = rules.reserves.get(&window).cloned().unwrap_or_else(|| {
+                Sourced::new(
+                    ReserveRule::Fixed { percent: baseline },
+                    rules.numeric_reserve_source.clone(),
+                )
+            });
+            let floor = effective_floor(&rule.value, now, bucket.reset_at);
+            let crossed = behavior != ReserveBehavior::Ignore
+                && floor.is_some_and(|floor| floor > 0.0 && projected < floor);
+            if floor.is_none() && behavior != ReserveBehavior::Ignore {
+                unknown = true;
+            }
+            let estimate_field = match bucket.window {
+                Window::FiveHour => "five_hour",
+                Window::Weekly => "weekly",
+                Window::Monthly => "monthly",
+                Window::Budget => "budget",
+                Window::Unknown => "other",
+            };
+            let expected_source =
+                if self::allowance(&PolicyValues::default(), bucket.window) == Some(allowance) {
+                    resolved::Source::new(
+                        resolved::PolicyScope::Default,
+                        format!("defaults/{estimate_field}"),
+                    )
+                } else {
+                    rules.estimate_source.at(estimate_field)
+                };
+            result.reserve_windows.push(ReserveReading {
+                window,
+                remaining_percent: p,
+                reserved_percent: reserved,
+                expected_percent: allowance,
+                expected_source,
+                projected_percent: projected,
+                floor_percent: floor,
+                crossed,
+                reset_at: bucket
+                    .reset_at
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|t| t.as_secs()),
+                rule,
+            });
+            crossed
+        } else {
+            projected < baseline
+        };
+        if crossed
             && matches!(
                 result.class,
                 Classification::Healthy | Classification::Tight
@@ -200,14 +384,76 @@ pub(crate) fn assess(
         .into_iter()
         .collect::<Option<Vec<_>>>()
         .and_then(|resets| resets.into_iter().max());
-    if !seen && s.freshness != Freshness::Inapplicable {
+    if !seen && !matches!(s.freshness, Freshness::Inapplicable | Freshness::Stale) {
         unknown = true;
     }
-    if result.class == Classification::Healthy && unknown {
-        result.class = Classification::Unknown;
-        result.reason = "unknown_quota";
-    }
+    finish_uncertainty(&mut result, active, unknown, stale);
     result
+}
+
+/// v2 selection ranks the same validated targets as the legacy engine, with
+/// per-window allowance rules and a separate uncertainty fallback pass.
+pub(crate) fn select_effective(
+    policy: &Effective,
+    candidates: &[Candidate],
+    observations: &[QuotaSnapshot],
+    indices: impl Iterator<Item = usize>,
+    reservations: &Counts,
+    now: SystemTime,
+) -> RouteDecision {
+    let assessments: Vec<_> = candidates
+        .iter()
+        .zip(observations)
+        .zip(indices)
+        .map(|((candidate, snapshot), index)| {
+            assess_configured(policy, index, candidate, snapshot, reservations, now)
+        })
+        .collect();
+    use Classification::{Healthy, Paid, Tight, Unknown};
+    let choose = |fallback_only| {
+        let included = |a: &Assessment| {
+            a.fallback_only == fallback_only && matches!(a.class, Healthy | Tight | Unknown)
+        };
+        match policy.selection.strategy.value {
+            Strategy::Ordered => assessments.iter().position(included),
+            Strategy::QuotaRanked => [Healthy, Tight, Unknown].into_iter().find_map(|class| {
+                assessments
+                    .iter()
+                    .position(|a| included(a) && a.class == class)
+            }),
+        }
+    };
+    let selected = choose(false)
+        .or_else(|| choose(true))
+        .or_else(|| assessments.iter().position(|a| a.class == Paid));
+    RouteDecision {
+        selected,
+        assessments,
+        pool: vec![],
+    }
+}
+
+/// Evaluate an already resolved target, either at selection or immediately
+/// before its first send.
+pub(crate) fn assess_configured(
+    policy: &Effective,
+    index: usize,
+    candidate: &Candidate,
+    snapshot: &QuotaSnapshot,
+    reservations: &Counts,
+    now: SystemTime,
+) -> Assessment {
+    assess_effective(
+        candidate,
+        Some(snapshot),
+        reservations,
+        RouteMode::Intelligent,
+        now,
+        policy
+            .targets
+            .get(index)
+            .map(|rules| (rules, policy.selection.reserve_behavior.value)),
+    )
 }
 /// Input order is the applicable preferred or saving order. Pinned callers supply only the pinned target.
 pub fn select_route(
@@ -304,7 +550,8 @@ mod tests {
     use crate::quota::{
         Freshness, QuotaAccountKey, QuotaBucket, QuotaSnapshot, Scope, Units, Window,
     };
-    use crate::settings::{PolicyValues, RouteMode};
+    use crate::settings::{PolicyValues, RouteMode, Settings};
+    use serde_json::json;
     use std::time::{Duration, UNIX_EPOCH};
     fn candidate(name: &str) -> Candidate {
         Candidate {
@@ -346,6 +593,196 @@ mod tests {
                 freshness: Freshness::Fresh,
             }],
         }
+    }
+
+    fn configured_policy() -> Settings {
+        serde_json::from_value(json!({
+            "version": 2,
+            "provider_policies": {
+                "claude": {"reserves": {
+                    "weekly": {"kind": "per_day_remaining", "percent_per_day": 10},
+                    "five_hour": {"kind": "fixed", "percent": 15}
+                }},
+                "chatgpt": {"unknown_quota": "fallback_only"}
+            },
+            "connections": {
+                "claude": {"provider": "meridian", "profile": "work", "quota_policy": {
+                    "reserves": {"five_hour": {"kind": "fixed", "percent": 10}}
+                }},
+                "gpt": {"provider": "meridian", "profile": "gpt-seat"}
+            },
+            "routing_profiles": {
+                "mixed": {"preset": "pace_allowance", "provider_overrides": {
+                    "claude": {"reserves": {"five_hour": {"kind": "fixed", "percent": 12}}}
+                }}
+            },
+            "routes": {
+                "smart": {"routing_profile": "mixed", "targets": [
+                    {"connection": "claude", "model": "claude-opus-5-5", "reserve": 1},
+                    {"connection": "gpt", "model": "gpt-6.2-sol"}
+                ]},
+                "genius": {"routing_profile": "mixed", "provider_overrides": {
+                    "claude": {"reserves": {"weekly": {"kind": "fixed", "percent": 0}}}
+                }, "targets": [{"connection": "claude", "model": "claude-opus-5-5"}]},
+                "efficient": {"routing_profile": "mixed", "preset": "exhaust_in_order",
+                    "connection_overrides": {"gpt": {"unknown_quota": "allow"}},
+                    "targets": [
+                        {"connection": "gpt", "model": "gpt-6.2-sol"},
+                        {"connection": "claude", "model": "claude-opus-5-5"}
+                    ]
+                }
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn layered_reserves_report_protection_and_effective_sources() {
+        let settings = configured_policy();
+        let rules = Effective::resolve(&settings, "smart", RouteMode::Intelligent).unwrap();
+        assert_eq!(rules.preset_source.path, "/routing_profiles/mixed/preset");
+        let profile_floor = &rules.targets[0].reserves[&ReserveWindow::FiveHour];
+        assert_eq!(profile_floor.value, ReserveRule::Fixed { percent: 12.0 });
+        assert_eq!(
+            profile_floor.source.path,
+            "/routing_profiles/mixed/provider_overrides/claude/reserves/five_hour"
+        );
+        let mut claude = snapshot("claude", 28.0);
+        claude.buckets[0].reset_at = Some(UNIX_EPOCH + Duration::from_secs(216_000));
+        let mut gpt = snapshot("gpt", 80.0);
+        gpt.buckets.clear();
+        gpt.freshness = Freshness::Unavailable;
+        let mut counts = Counts::new();
+        counts.insert(("claude".into(), "week".into()), 2.0);
+        let candidates = [candidate("claude"), candidate("gpt")];
+        let observations = [claude, gpt];
+        let decision = select_effective(
+            &rules,
+            &candidates,
+            &observations,
+            0..2,
+            &counts,
+            UNIX_EPOCH,
+        );
+        assert_eq!(decision.selected, Some(1));
+        assert_eq!(decision.assessments[0].reason, "reserve_protected");
+        let assessment = &decision.assessments[0].reserve_windows[0];
+        assert_eq!(assessment.floor_percent, Some(25.0));
+        assert_eq!(assessment.projected_percent, 21.0);
+        assert_eq!(
+            assessment.rule.source.path,
+            "/provider_policies/claude/reserves/weekly"
+        );
+        assert_eq!(
+            decision.assessments[1]
+                .uncertainty
+                .as_ref()
+                .unwrap()
+                .source
+                .path,
+            "/provider_policies/chatgpt/unknown_quota"
+        );
+    }
+
+    #[test]
+    fn reserve_replacement_and_exhaustion_order_are_route_scoped() {
+        let settings = configured_policy();
+        let genius = Effective::resolve(&settings, "genius", RouteMode::Intelligent).unwrap();
+        assert_eq!(
+            genius.targets[0].reserves[&ReserveWindow::Weekly]
+                .source
+                .path,
+            "/routes/genius/provider_overrides/claude/reserves/weekly"
+        );
+        let decision = select_effective(
+            &genius,
+            &[candidate("claude")],
+            &[snapshot("claude", 2.0)],
+            0..1,
+            &Counts::new(),
+            UNIX_EPOCH,
+        );
+        assert_eq!(
+            decision.selected,
+            Some(0),
+            "zero reserve disables the floor"
+        );
+
+        let ordered = Effective::resolve(&settings, "efficient", RouteMode::Intelligent).unwrap();
+        let mut gpt = snapshot("gpt", 0.0);
+        gpt.buckets.clear();
+        gpt.freshness = Freshness::Unavailable;
+        let decide = |gpt| {
+            select_effective(
+                &ordered,
+                &[candidate("gpt"), candidate("claude")],
+                &[gpt, snapshot("claude", 50.0)],
+                0..2,
+                &Counts::new(),
+                UNIX_EPOCH,
+            )
+        };
+        assert_eq!(
+            decide(gpt).selected,
+            Some(0),
+            "unknown is allowed in configured order"
+        );
+        assert_eq!(decide(snapshot("gpt", 0.0)).selected, Some(1));
+        assert_eq!(
+            ordered.selection.switch_on.value,
+            [crate::settings::SwitchTrigger::ConfirmedExhaustion]
+        );
+        assert!(Effective::resolve(&settings, "smart", RouteMode::Default).is_none());
+    }
+
+    #[test]
+    fn send_time_recheck_excludes_its_own_grant_and_uses_the_new_snapshot() {
+        use crate::session_routes::{Reservation, SessionKey, SessionRoutes, Target};
+
+        let mut settings = configured_policy();
+        settings
+            .connections
+            .get_mut("claude")
+            .unwrap()
+            .quota_policy
+            .stale_quota = Some(Uncertainty::Exclude);
+        let rules = Effective::resolve(&settings, "smart", RouteMode::Intelligent).unwrap();
+        let mut quota = snapshot("claude", 32.0);
+        quota.buckets[0].reset_at = Some(UNIX_EPOCH + Duration::from_secs(216_000));
+        let candidate = candidate("claude");
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = SessionRoutes::open_at(dir.path().join("routes"), 1).unwrap();
+        let own = SessionKey::new("client", "new-session");
+        let other = SessionKey::new("client", "other-session");
+        for (key, allowance) in [(&own, 5.0), (&other, 2.0)] {
+            sessions
+                .begin_or_resume(key, "smart", "intelligent", false, 1, |_, _| {
+                    Some((
+                        Target::new("claude", "claude", "opus", "", "intelligent", "smart"),
+                        vec![Reservation {
+                            bucket: "week".into(),
+                            allowance,
+                            reset_at: None,
+                        }],
+                    ))
+                })
+                .unwrap();
+        }
+        let score = |quota: &QuotaSnapshot| {
+            sessions.preview_start(&own, 1, |counts| {
+                assess_configured(&rules, 0, &candidate, quota, counts, UNIX_EPOCH)
+            })
+        };
+        let choice = score(&quota);
+        assert_eq!(choice.class, Classification::Healthy);
+        assert_eq!(choice.reserve_windows[0].projected_percent, 25.0);
+        assert_eq!(choice.reserve_windows[0].reserved_percent, 2.0);
+
+        quota.buckets[0].remaining_percent = Some(31.0);
+        assert_eq!(score(&quota).reason, "reserve_protected");
+        quota.buckets[0].freshness = Freshness::Stale;
+        quota.freshness = Freshness::Stale;
+        assert_eq!(score(&quota).reason, "stale_quota_excluded");
     }
     #[test]
     fn threshold_and_priority() {

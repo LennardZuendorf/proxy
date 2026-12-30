@@ -18,6 +18,7 @@ export type QuotaReading = Usage & {
   blocked?: boolean
   resets_at_ms?: number | null
   serves?: NativeProvider[]
+  meridian_required?: boolean
   plans?: Partial<Record<NativeProvider, string>>
   windows: UsageWindow[]
 }
@@ -30,15 +31,30 @@ type Target = QuotaReading & {
 }
 export type ProviderQuota = { provider: string; connections: QuotaReading[] }
 export type ModelTarget = { provider: string; model: string; effort?: string }
+type PolicySource = "default" | "provider" | "connection" | "profile" | "route" | "target" | "unknown"
+type ForecastReason = "healthy" | "reserve_protected" | "tight" | "quota_unknown" | "ordered"
+  | "pinned" | "weighted" | "exhausted" | "unavailable" | "unknown"
+type ReserveSummary = {
+  provider: string
+  window: UsageWindow["kind"]
+  floor_percent: number
+  projected_percent: number
+  source: PolicySource
+}
 type ProfileRoute = {
   tier: string
   mode: string
+  ordinal?: number
+  preset?: "balanced" | "pace_allowance" | "exhaust_in_order"
+  preset_source?: PolicySource
+  forecast_reason?: ForecastReason
+  reserve?: ReserveSummary
   next: ModelTarget | null
   next_position?: number
   forecast_stale?: boolean
   targets: ModelTarget[]
 }
-export type RoutingProfile = { name: string; routes: ProfileRoute[] }
+export type RoutingProfile = { name: string; routes: ProfileRoute[]; ordinal?: number }
 export type Route = {
   alias: string
   provider: string
@@ -61,7 +77,7 @@ export type PanelView = {
     truncated: boolean
     targets: Target[]
   }
-  dashboard?: { providers: ProviderQuota[]; profiles: RoutingProfile[] } | null
+  dashboard?: { providers: ProviderQuota[]; profiles: RoutingProfile[]; truncated?: boolean } | null
   allowed_actions: Action[]
   pending: Action | null
   feedback?: { kind: "success" | "error"; message: string }

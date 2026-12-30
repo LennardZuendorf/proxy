@@ -86,6 +86,14 @@ if sys.argv[1:] != ["--version"]:
     assert not (home / "login").exists()
     run("login", "meridian")
     assert (home / "login").exists()
+    assert run("login", "meridian", "--chatgpt").stdout.strip() == (
+        "fixture Meridian profile add rproxy-chatgpt --chatgpt --headless"
+    )
+    assert run("login", "meridian", "--chatgpt", "work").stdout.strip() == (
+        "fixture Meridian profile add work --chatgpt --headless"
+    )
+    for invalid in ("--browser", "../work", "sk-fake"):
+        assert not run("login", "meridian", "--chatgpt", invalid, ok=False).stdout
     assert run("meridian", "profile", "list").stdout.strip() == "fixture Meridian profile list"
     assert (home / "installs").read_text().splitlines() == ["ci", "ci"]
 

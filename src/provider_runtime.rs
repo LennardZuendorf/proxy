@@ -492,6 +492,33 @@ impl MeridianUsage {
 /// Why the usage of a connection is not known: a reason name, and a sentence if it needs one.
 pub type Unread = (&'static str, Option<&'static str>);
 
+pub(crate) struct NativeStatusQuota {
+    pub account: QuotaAccountKey,
+    pub observation: Observation,
+    pub plan: Option<&'static str>,
+}
+
+fn native_window_profile<'a>(
+    usage: &'a MeridianUsage,
+    connection: &Connection,
+    chatgpt: bool,
+) -> Result<&'a ProfileUsage, Unread> {
+    let unknown = |message| ("unknown_quota", Some(message));
+    if connection.provider != ConnectionProvider::Meridian {
+        return Err(unknown(LOGIN));
+    }
+    if usage.read_at.is_none() {
+        return Err(unknown(usage.problem.unwrap_or(NOT_READ)));
+    }
+    match usage.candidates(connection, chatgpt).as_slice() {
+        [] => Err(unknown(NO_PROFILE)),
+        [profile] if profile.chatgpt != chatgpt => Err(unknown(WRONG_PROFILE)),
+        [profile] if profile.problem == Some(ODD_ID) => Err(unknown(ODD_ID)),
+        [profile] => Ok(*profile),
+        _ => Err(("profile_required", Some(SEVERAL_PROFILES))),
+    }
+}
+
 /// An opaque account for a profile, whose ID may be an e-mail address.
 pub fn meridian_account(profile: &str) -> QuotaAccountKey {
     let mut digest = Sha256::new();
@@ -601,32 +628,33 @@ impl ProviderRuntime {
     }
 
     /// Every window of the profile that serves a native connection's Claude or `chatgpt`
-    /// models, why there is no newer reading, and the optional verified plan label.
+    /// models and why there is no newer reading.
     pub fn native_windows(
         &self,
         connection: &Connection,
         chatgpt: bool,
         now: SystemTime,
-    ) -> Result<(Observation, Option<&'static str>, Option<&'static str>), Unread> {
-        let unknown = |usage| Err(("unknown_quota", Some(usage)));
-        if connection.provider != ConnectionProvider::Meridian {
-            return unknown(LOGIN);
-        }
+    ) -> Result<(Observation, Option<&'static str>), Unread> {
         let usage = self.meridian.read().unwrap();
-        if usage.read_at.is_none() {
-            return unknown(usage.problem.unwrap_or(NOT_READ));
-        }
-        match usage.candidates(connection, chatgpt).as_slice() {
-            [] => unknown(NO_PROFILE),
-            [profile] if profile.chatgpt != chatgpt => unknown(WRONG_PROFILE),
-            [profile] if profile.problem == Some(ODD_ID) => unknown(ODD_ID),
-            [profile] => {
-                let problem = usage.problem.or(profile.problem);
-                let plan = usage.plans.get(&profile.id, chatgpt);
-                Ok((profile.windows(now, |_| true), problem, plan))
-            }
-            _ => Err(("profile_required", Some(SEVERAL_PROFILES))),
-        }
+        let profile = native_window_profile(&usage, connection, chatgpt)?;
+        let problem = usage.problem.or(profile.problem);
+        Ok((profile.windows(now, |_| true), problem))
+    }
+
+    /// Return the identity and windows from the same cached seat snapshot.
+    pub(crate) fn dashboard_native_windows(
+        &self,
+        connection: &Connection,
+        chatgpt: bool,
+        now: SystemTime,
+    ) -> Result<NativeStatusQuota, Unread> {
+        let usage = self.meridian.read().unwrap();
+        let profile = native_window_profile(&usage, connection, chatgpt)?;
+        Ok(NativeStatusQuota {
+            account: meridian_account(&profile.id),
+            observation: profile.windows(now, |_| true),
+            plan: usage.plans.get(&profile.id, chatgpt),
+        })
     }
 
     /// The profile behind an account that `meridian_account` made, which serves `model`.

@@ -21,6 +21,27 @@ Expect `rproxy is running`. If a plugin still points at the old binary,
 [reinstall it](agents.md) and restart your agent. Stop Proxy before
 uninstalling it, too. Homebrew leaves settings and credentials in place.
 
+## Upgrade to settings version 2
+
+Existing settings keep working without any change. Use the Routing policies
+wizard to create a version 2 policy, or upgrade the format by itself:
+
+```sh
+rproxy settings migrate --to 2 --dry-run
+rproxy settings migrate --to 2
+```
+
+The version-only upgrade preserves routes and connections. Update any running
+worker that does not read version 2 before applying. For a 0.3.0 file, finish
+active requests and stop all servers using the file first. The same command
+applies the [tier-name migration](#tier-names) and backs up the old session store.
+
+The migration saves the previous file beside `settings.json` as
+`settings.v1.<time>.json` or `settings.v0.<time>.json`. To roll back, stop
+the server, preserve the current files, restore the backup, and start the
+matching older binary. The backup retains your previous routing targets and
+does not change any provider login.
+
 ## Tier names
 
 Proxy reads settings in the 0.3.0 format, which Proxy 0.3.0 and earlier wrote,

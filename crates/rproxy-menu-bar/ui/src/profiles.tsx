@@ -2,7 +2,7 @@ import { useId, useState } from "react"
 
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "@/components/ui/accordion"
 import { Card } from "@/components/ui/card"
-import { targetProviderLabel } from "@/labels"
+import { percent, providerLabel, targetProviderLabel, windowLabels } from "@/labels"
 import type { ModelTarget, PanelView, RoutingProfile } from "@/status"
 import "./profiles.css"
 
@@ -11,6 +11,43 @@ const profileLabels: Record<string, string> = {
   "claude-only": "Claude Only",
   "chatgpt-only": "ChatGPT Only",
   default: "Default",
+}
+
+const presetLabels = {
+  balanced: "Balanced",
+  pace_allowance: "Pace allowance",
+  exhaust_in_order: "Exhaust in order",
+}
+
+const sourceLabels = {
+  default: "Built-in default",
+  provider: "Provider default",
+  connection: "Connection override",
+  profile: "Profile override",
+  route: "Route override",
+  target: "Target override",
+  unknown: "Source unavailable",
+}
+
+const forecastReasons = {
+  healthy: "Quota is above the reserve.",
+  reserve_protected: "A preferred target would cross its reserve.",
+  tight: "Quota is close to its reserve.",
+  quota_unknown: "Quota is unknown.",
+  ordered: "Selected in the configured order.",
+  pinned: "Route is pinned to this model.",
+  weighted: "Selected by route weights.",
+  exhausted: "The allowance is exhausted.",
+  unavailable: "No eligible target is currently available.",
+  unknown: "Reason unavailable.",
+}
+
+function profileLabel({ name, ordinal }: RoutingProfile) {
+  return name === "custom" ? `Profile ${ordinal}` : profileLabels[name] ?? "Routing profile"
+}
+
+function profileKey({ name, ordinal }: RoutingProfile) {
+  return ordinal === undefined ? name : `${name}-${ordinal}`
 }
 
 function titleCase(value: string) {
@@ -22,7 +59,7 @@ function modelLabel({ model, effort }: ModelTarget) {
 }
 
 function TierRoute({
-  route: { tier, mode, next, targets, next_position, forecast_stale },
+  route: { tier, mode, next, targets, next_position, forecast_stale, ordinal, preset, preset_source, forecast_reason, reserve },
   forecastAvailable,
 }: {
   route: RoutingProfile["routes"][number]
@@ -38,14 +75,16 @@ function TierRoute({
     ? next_position ?? (displayMatches.length === 1 ? targets.indexOf(displayMatches[0]) : -1)
     : -1
   const alternatives = targets.filter((_, index) => index !== selectedTarget)
+  const tierLabel = tier === "custom" ? `Route ${ordinal}` : titleCase(tier)
+  const presetLabel = preset ? presetLabels[preset] : undefined
 
   return (
-    <AccordionItem value={tier}>
+    <AccordionItem value={tierLabel}>
       <AccordionTrigger className="row profile-route">
         <span className="profile-route-summary">
           <span>
-            <strong>{titleCase(tier)}</strong>
-            <small>{titleCase(mode)}</small>
+            <strong>{tierLabel}</strong>
+            <small>{presetLabel ?? titleCase(mode)}</small>
           </span>
           {forecast ? (
             <span>
@@ -61,6 +100,14 @@ function TierRoute({
         </span>
       </AccordionTrigger>
       <AccordionContent className="details">
+        {presetLabel && preset_source && <p>{presetLabel} · {sourceLabels[preset_source]}</p>}
+        {forecastAvailable && forecast_reason && <p>{forecastReasons[forecast_reason]}</p>}
+        {forecastAvailable && reserve && (
+          <p>
+            {providerLabel(reserve.provider)} · {windowLabels[reserve.window]} reserve {percent(reserve.floor_percent)}
+            {", "}{percent(reserve.projected_percent)} projected · {sourceLabels[reserve.source]}
+          </p>
+        )}
         {alternatives.length ? (
           <>
             <p>{selectedTarget >= 0 ? "Configured alternatives" : "Configured targets"}</p>
@@ -83,9 +130,10 @@ export function ProfileRoutes({ view }: { view: PanelView }) {
   const pickerName = useId()
   const profiles = view.dashboard?.profiles
   const fallback = profiles?.find(({ name }) => name === "mixed") ?? profiles?.[0]
-  const [selectedName, setSelectedName] = useState(fallback?.name)
-  const selected = profiles?.find(({ name }) => name === selectedName) ?? fallback
-  if (selectedName !== selected?.name) setSelectedName(selected?.name)
+  const [selectedKey, setSelectedKey] = useState(() => fallback && profileKey(fallback))
+  const selected = profiles?.find((profile) => profileKey(profile) === selectedKey) ?? fallback
+  const key = selected && profileKey(selected)
+  if (selectedKey !== key) setSelectedKey(key)
 
   const forecastAvailable = view.service === "running" && view.freshness === "fresh" && !view.last_known
   const forecastLabel = view.freshness === "stale"
@@ -93,7 +141,7 @@ export function ProfileRoutes({ view }: { view: PanelView }) {
     : view.last_known
       ? "Last known setup"
       : forecastAvailable
-        ? "Next coding session"
+        ? "Next identified coding session"
         : "Forecast unavailable"
 
   return (
@@ -102,32 +150,37 @@ export function ProfileRoutes({ view }: { view: PanelView }) {
         <h2 id={headingId}>Routing profiles</h2>
         {selected && <small>{forecastLabel}</small>}
       </div>
+      {view.dashboard?.truncated && <p className="profile-empty">Partial routing and quota details.</p>}
       {selected && profiles ? (
         <>
           {profiles.length > 1 ? (
             <fieldset className="profile-picker">
               <legend className="sr-only">Routing profile</legend>
-              {profiles.map(({ name }) => (
-                <label key={name}>
+              {profiles.map((profile) => (
+                <label key={profileKey(profile)}>
                   <input
                     className="sr-only"
                     type="radio"
                     name={pickerName}
-                    checked={selected.name === name}
-                    onChange={() => setSelectedName(name)}
+                    checked={key === profileKey(profile)}
+                    onChange={() => setSelectedKey(profileKey(profile))}
                   />
-                  {profileLabels[name] ?? name}
+                  {profileLabel(profile)}
                 </label>
               ))}
             </fieldset>
           ) : (
-            <h3 className="profile-name">{profileLabels[selected.name] ?? selected.name}</h3>
+            <h3 className="profile-name">{profileLabel(selected)}</h3>
           )}
-          <Accordion key={selected.name} type="multiple" className="profile-routes">
+          {!selected.routes.length && <p className="profile-empty">No routes configured in this profile.</p>}
+          <Accordion key={key} type="multiple" className="profile-routes">
             {selected.routes.map((route) => (
-              <TierRoute key={route.tier} route={route} forecastAvailable={forecastAvailable} />
+              <TierRoute key={`${route.tier}-${route.ordinal ?? ""}`} route={route} forecastAvailable={forecastAvailable} />
             ))}
           </Accordion>
+          {selected.routes.some(({ preset }) => preset) && (
+            <p className="profile-empty">Edit routing policies with <code>rproxy policy setup</code>.</p>
+          )}
         </>
       ) : (
         <p className="profile-empty">

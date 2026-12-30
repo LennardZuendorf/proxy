@@ -7,6 +7,12 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+mod policy;
+pub use policy::{
+    AllowancePolicy, ModelProvider, Preset, ReserveBehavior, ReserveRule, ReserveWindow,
+    RoutingProfile, SelectionPatch, Strategy, SwitchTrigger, Uncertainty,
+};
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
@@ -141,6 +147,10 @@ pub struct Connection {
     /// A soft cap on what an OpenRouter connection may spend in a month.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub monthly_budget_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_provider: Option<ModelProvider>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub quota_policy: AllowancePolicy,
 }
 impl Connection {
     pub fn new(provider: ConnectionProvider) -> Self {
@@ -152,8 +162,21 @@ impl Connection {
             included_only_confirmed: false,
             profile: None,
             monthly_budget_usd: None,
+            model_provider: None,
+            quota_policy: AllowancePolicy::default(),
         }
     }
+    pub fn logical_provider(&self, model: &str) -> ModelProvider {
+        match self.provider {
+            ConnectionProvider::Meridian if is_gpt(model) => ModelProvider::Chatgpt,
+            ConnectionProvider::Meridian => ModelProvider::Claude,
+            ConnectionProvider::Chatgpt => ModelProvider::Chatgpt,
+            ConnectionProvider::Ollama => ModelProvider::OllamaCloud,
+            ConnectionProvider::OpencodeGo => ModelProvider::OpencodeGo,
+            ConnectionProvider::Openrouter => ModelProvider::Openrouter,
+        }
+    }
+
     pub fn key_env(&self) -> Option<&str> {
         self.key_env.as_deref().or(match self.provider {
             ConnectionProvider::Ollama => Some("OLLAMA_API_KEY"),
@@ -267,6 +290,16 @@ pub struct RouteConfig {
     pub policy: PolicyValues,
     #[serde(default, skip_serializing_if = "is_default")]
     pub allow_paid: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<Preset>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub selection: SelectionPatch,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provider_overrides: BTreeMap<ModelProvider, AllowancePolicy>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub connection_overrides: BTreeMap<String, AllowancePolicy>,
 }
 impl RouteConfig {
     pub fn for_mode(&self, mode: RouteMode) -> &[RouteTarget] {
@@ -290,6 +323,10 @@ pub struct Settings {
     pub connections: BTreeMap<String, Connection>,
     #[serde(default = "unmapped_tiers")]
     pub routes: BTreeMap<String, RouteConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provider_policies: BTreeMap<ModelProvider, AllowancePolicy>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub routing_profiles: BTreeMap<String, RoutingProfile>,
     /// Set only by `settings_v0::to_engine`: the routes that were aliases in the
     /// 0.3.0 file. While it is set, the 0.3.0 rules for protocols, session
     /// headers and labels stay in force.
@@ -308,8 +345,12 @@ pub(crate) enum Shape {
     /// Also `null`.
     Optional(&'static Shape),
     Fields(&'static [Field]),
+    /// A v2 object with extra fields in addition to the v1 fields.
+    ExtendedFields(&'static [Field], &'static [Field]),
+    Tagged(&'static str, &'static [(&'static str, Shape)]),
     /// An object with names of the user's own.
     Entries(&'static Shape),
+    NamedEntries(&'static [&'static str], &'static Shape),
     List(&'static Shape),
 }
 pub(crate) struct Field {
@@ -351,41 +392,124 @@ const TARGETS: Shape = Shape::List(&Shape::Fields(&[
     field("weight", Shape::Whole),
     field("reserve", Shape::Optional(&Shape::Number)),
 ]));
-const SHAPE: Shape = Shape::Fields(&[
-    required("version", Shape::Whole),
-    field("mode", MODE),
-    field(
-        "connections",
-        Shape::Entries(&Shape::Fields(&[
-            required(
-                "provider",
-                Shape::Word(&[
-                    "meridian",
-                    "chatgpt",
-                    "ollama-cloud",
-                    "opencode-go",
-                    "openrouter",
-                ]),
-            ),
-            field("key_env", Shape::Optional(&Shape::Text)),
-            field("quota_group", Shape::Optional(&Shape::Text)),
-            field("allow_paid", Shape::Flag),
-            field("included_only_confirmed", Shape::Flag),
-            field("profile", Shape::Optional(&Shape::Text)),
-            field("monthly_budget_usd", Shape::Optional(&Shape::Number)),
-        ])),
+const CONNECTION_FIELDS: &[Field] = &[
+    required(
+        "provider",
+        Shape::Word(&[
+            "meridian",
+            "chatgpt",
+            "ollama-cloud",
+            "opencode-go",
+            "openrouter",
+        ]),
     ),
+    field("key_env", Shape::Optional(&Shape::Text)),
+    field("quota_group", Shape::Optional(&Shape::Text)),
+    field("allow_paid", Shape::Flag),
+    field("included_only_confirmed", Shape::Flag),
+    field("profile", Shape::Optional(&Shape::Text)),
+    field("monthly_budget_usd", Shape::Optional(&Shape::Number)),
+];
+const ROUTE_FIELDS: &[Field] = &[
+    required("targets", TARGETS),
+    field("saving", Shape::Optional(&TARGETS)),
+    field("mode", Shape::Optional(&MODE)),
+    field("policy", POLICY),
+    field("allow_paid", Shape::Flag),
+];
+const BASE_FIELDS: &[Field] = &[required("version", Shape::Whole), field("mode", MODE)];
+const SHAPE: Shape = Shape::ExtendedFields(
+    BASE_FIELDS,
+    &[
+        field(
+            "connections",
+            Shape::Entries(&Shape::Fields(CONNECTION_FIELDS)),
+        ),
+        field("routes", Shape::Entries(&Shape::Fields(ROUTE_FIELDS))),
+    ],
+);
+const RESERVE_RULE: Shape = Shape::Tagged(
+    "kind",
+    &[
+        (
+            "fixed",
+            Shape::Fields(&[
+                required("kind", Shape::Word(&["fixed"])),
+                required("percent", Shape::Number),
+            ]),
+        ),
+        (
+            "per_day_remaining",
+            Shape::Fields(&[
+                required("kind", Shape::Word(&["per_day_remaining"])),
+                required("percent_per_day", Shape::Number),
+                field("min_percent", Shape::Number),
+                field("max_percent", Shape::Number),
+            ]),
+        ),
+    ],
+);
+const ALLOWANCE: Shape = Shape::Fields(&[
     field(
-        "routes",
-        Shape::Entries(&Shape::Fields(&[
-            required("targets", TARGETS),
-            field("saving", Shape::Optional(&TARGETS)),
-            field("mode", Shape::Optional(&MODE)),
-            field("policy", POLICY),
-            field("allow_paid", Shape::Flag),
-        ])),
+        "reserves",
+        Shape::NamedEntries(ReserveWindow::WORDS, &RESERVE_RULE),
     ),
+    field("unknown_quota", Shape::Word(Uncertainty::WORDS)),
+    field("stale_quota", Shape::Word(Uncertainty::WORDS)),
 ]);
+const SELECTION: Shape = Shape::Fields(&[
+    field("strategy", Shape::Word(Strategy::WORDS)),
+    field("reserve_behavior", Shape::Word(ReserveBehavior::WORDS)),
+    field("switch_on", Shape::List(&Shape::Word(SwitchTrigger::WORDS))),
+]);
+const PROFILE_FIELDS: &[Field] = &[
+    field("preset", Shape::Word(Preset::WORDS)),
+    field("selection", SELECTION),
+    field(
+        "provider_overrides",
+        Shape::NamedEntries(ModelProvider::WORDS, &ALLOWANCE),
+    ),
+    field("connection_overrides", Shape::Entries(&ALLOWANCE)),
+];
+const SHAPE_V2: Shape = Shape::ExtendedFields(
+    BASE_FIELDS,
+    &[
+        field(
+            "connections",
+            Shape::Entries(&Shape::ExtendedFields(
+                CONNECTION_FIELDS,
+                &[
+                    field("model_provider", Shape::Word(ModelProvider::WORDS)),
+                    field("quota_policy", ALLOWANCE),
+                ],
+            )),
+        ),
+        field(
+            "routes",
+            Shape::Entries(&Shape::ExtendedFields(
+                ROUTE_FIELDS,
+                &[
+                    field("routing_profile", Shape::Text),
+                    field("preset", Shape::Word(Preset::WORDS)),
+                    field("selection", SELECTION),
+                    field(
+                        "provider_overrides",
+                        Shape::NamedEntries(ModelProvider::WORDS, &ALLOWANCE),
+                    ),
+                    field("connection_overrides", Shape::Entries(&ALLOWANCE)),
+                ],
+            )),
+        ),
+        field(
+            "provider_policies",
+            Shape::NamedEntries(ModelProvider::WORDS, &ALLOWANCE),
+        ),
+        field(
+            "routing_profiles",
+            Shape::Entries(&Shape::Fields(PROFILE_FIELDS)),
+        ),
+    ],
+);
 
 fn unmapped_tiers() -> BTreeMap<String, RouteConfig> {
     TIERS
@@ -401,6 +525,8 @@ impl Default for Settings {
             mode: RouteMode::Default,
             connections: BTreeMap::new(),
             routes: unmapped_tiers(),
+            provider_policies: BTreeMap::new(),
+            routing_profiles: BTreeMap::new(),
             v0_aliases: None,
         }
     }
@@ -612,17 +738,80 @@ impl Settings {
             .or_else(|| self.routes.get(route).and_then(|r| r.mode))
             .unwrap_or(self.mode)
     }
+    pub fn validate_policy_selection(path: &str, selection: &SelectionPatch) -> io::Result<()> {
+        if let Some(triggers) = &selection.switch_on {
+            let mut seen = BTreeSet::new();
+            for (index, trigger) in triggers.iter().enumerate() {
+                if !seen.insert(trigger) {
+                    return Err(invalid(format!(
+                        "{path}.switch_on[{index}]: duplicate trigger"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_overrides(
+        &self,
+        path: &str,
+        providers: &BTreeMap<ModelProvider, AllowancePolicy>,
+        connections: &BTreeMap<String, AllowancePolicy>,
+    ) -> io::Result<()> {
+        for (provider, policy) in providers {
+            policy.validate(&format!("{path}.provider_overrides.{}", provider.as_str()))?;
+        }
+        for (name, policy) in connections {
+            check_name(&format!("{path}.connection_overrides"), name)?;
+            let path = format!("{path}.connection_overrides.{name}");
+            if !self.connections.contains_key(name) {
+                return Err(invalid(format!("{path}: unknown connection")));
+            }
+            policy.validate(&path)?;
+        }
+        Ok(())
+    }
+
     /// Every error starts with the JSON path of the value to correct.
     pub fn validate(&self) -> io::Result<()> {
+        for (provider, policy) in &self.provider_policies {
+            policy.validate(&format!("provider_policies.{}", provider.as_str()))?;
+        }
         for (name, connection) in &self.connections {
             check_name("connections", name)?;
             connection.check().map_err(|(field, problem)| {
                 invalid(format!("connections.{name}.{field}: {problem}"))
             })?;
+            connection
+                .quota_policy
+                .validate(&format!("connections.{name}.quota_policy"))?;
+        }
+        for (name, profile) in &self.routing_profiles {
+            check_name("routing_profiles", name)?;
+            let path = format!("routing_profiles.{name}");
+            Self::validate_policy_selection(&format!("{path}.selection"), &profile.selection)?;
+            self.validate_overrides(
+                &path,
+                &profile.provider_overrides,
+                &profile.connection_overrides,
+            )?;
         }
         for (name, route) in &self.routes {
             check_name("routes", name)?;
             let path = format!("routes.{name}");
+            if let Some(profile) = &route.routing_profile {
+                let field = format!("{path}.routing_profile");
+                check_name(&field, profile)?;
+                if !self.routing_profiles.contains_key(profile) {
+                    return Err(invalid(format!("{field}: unknown routing profile")));
+                }
+            }
+            Self::validate_policy_selection(&format!("{path}.selection"), &route.selection)?;
+            self.validate_overrides(
+                &path,
+                &route.provider_overrides,
+                &route.connection_overrides,
+            )?;
             if route.targets.is_empty() && !TIERS.iter().any(|(tier, _)| tier == name) {
                 return Err(invalid(format!(
                     "{path}.targets: a custom route needs at least one target"
@@ -666,6 +855,15 @@ impl Settings {
             };
             if !valid_model(&target.model) {
                 return fail(".model", "expected a model ID without spaces".into());
+            }
+            if connection
+                .model_provider
+                .is_some_and(|provider| provider != connection.logical_provider(&target.model))
+            {
+                return fail(
+                    ".model",
+                    "does not match the connection's model provider".into(),
+                );
             }
             if target.model == "auto" && connection.provider == ConnectionProvider::Chatgpt {
                 return fail(".model", "auto works only on meridian".into());
@@ -717,6 +915,22 @@ impl Connection {
     /// The first invalid field and what is wrong with it.
     fn check(&self) -> Result<(), (&'static str, &'static str)> {
         use ConnectionProvider::{Chatgpt, Meridian, Openrouter};
+        if let Some(model_provider) = self.model_provider {
+            let matches = if self.provider == Meridian {
+                matches!(
+                    model_provider,
+                    ModelProvider::Claude | ModelProvider::Chatgpt
+                )
+            } else {
+                model_provider == self.logical_provider("")
+            };
+            if !matches {
+                return Err((
+                    "model_provider",
+                    "does not match the connection's transport",
+                ));
+            }
+        }
         if let Some(name) = &self.key_env {
             if matches!(self.provider, Meridian | Chatgpt) {
                 return Err(("key_env", "only cloud connections read a key"));
@@ -771,16 +985,31 @@ fn parse(data: &[u8]) -> io::Result<(Settings, Option<settings_v0::Settings>)> {
         let old = settings_v0::parse(data)?;
         return Ok((settings_v0::to_engine(&old), Some(old)));
     };
-    match version.as_u64() {
-        Some(1) => {}
-        Some(newer) if newer > 1 => {
+    let settings: Settings = match version.as_u64() {
+        Some(1) => {
+            // Let serde report duplicate fields from the original bytes before
+            // the diagnostic shape sees only their last value.
+            let settings = settings_shape::read_shaped(data, &SHAPE, &file)?;
+            // The shared types also know v2 fields, which are forbidden in v1.
+            if let Some(problem) = SHAPE.problem("", &file) {
+                return Err(invalid(problem));
+            }
+            settings
+        }
+        Some(2) => {
+            settings_shape::reject_duplicate_keys(data)?;
+            if let Some(problem) = SHAPE_V2.problem("", &file) {
+                return Err(invalid(problem));
+            }
+            serde_json::from_value(file).map_err(|_| invalid("invalid version 2 settings"))?
+        }
+        Some(newer) if newer > 2 => {
             return Err(invalid(
                 "This file was written by a newer rproxy. Upgrade rproxy to read it.",
             ));
         }
-        _ => return Err(invalid("version: expected 1")),
-    }
-    let settings: Settings = settings_shape::read(data, &SHAPE)?;
+        _ => return Err(invalid("version: expected 1 or 2")),
+    };
     settings.validate()?;
     Ok((settings, None))
 }
@@ -876,6 +1105,11 @@ impl Snapshot {
         self.check_writable()?;
         self.settings.validate()?;
         let mut bytes = serde_json::to_vec_pretty(&self.settings)?;
+        if self.settings.version == 1
+            && let Some(problem) = SHAPE.problem("", &settings_shape::value(&bytes)?)
+        {
+            return Err(invalid(problem));
+        }
         bytes.push(b'\n');
         replace_if_unchanged(&self.path, self.bytes(), &bytes)
     }
@@ -926,7 +1160,7 @@ mod tests {
     #[test]
     fn newer_version_is_explained() {
         // Fields this version does not know must not hide the reason.
-        for file in [json!({"version": 2}), json!({"version": 2, "future": true})] {
+        for file in [json!({"version": 3}), json!({"version": 3, "future": true})] {
             assert_eq!(
                 read(file).unwrap_err().to_string(),
                 "This file was written by a newer rproxy. Upgrade rproxy to read it."
@@ -934,8 +1168,95 @@ mod tests {
         }
         for version in [json!(0), json!("1"), json!(1.5)] {
             let error = read(json!({"version": version})).unwrap_err().to_string();
-            assert_eq!(error, "version: expected 1");
+            assert_eq!(error, "version: expected 1 or 2");
         }
+    }
+
+    #[test]
+    fn version_two_round_trips_policy_scopes_with_original_routes() {
+        let config = json!({
+            "version": 2,
+            "mode": "intelligent",
+            "provider_policies": {"claude": {"reserves": {
+                "weekly": {"kind": "per_day_remaining", "percent_per_day": 10, "max_percent": 60}
+            }}},
+            "connections": {
+                "claude-work": {"provider": "meridian", "model_provider": "claude", "profile": "personal",
+                    "quota_policy": {"stale_quota": "exclude"}},
+                "gpt-seat": {"provider": "meridian", "model_provider": "chatgpt", "profile": "coding"}
+            },
+            "routing_profiles": {"mixed": {
+                "preset": "pace_allowance",
+                "provider_overrides": {"chatgpt": {"unknown_quota": "fallback_only"}}
+            }},
+            "routes": {"smart": {
+                "routing_profile": "mixed",
+                "selection": {"switch_on": []},
+                "connection_overrides": {"claude-work": {"reserves": {"weekly": {"kind": "fixed", "percent": 0}}}},
+                "targets": [{"connection": "claude-work", "model": "claude-opus-5-5", "effort": "high"},
+                    {"connection": "gpt-seat", "model": "gpt-6.2-sol", "effort": "medium"}]
+            }}
+        });
+        let saved = read(config.clone()).unwrap();
+        assert_eq!(saved.routes["smart"].selection.switch_on, Some(vec![]));
+        let encoded = serde_json::to_value(&saved).unwrap();
+        assert_eq!(read(encoded).unwrap(), saved);
+
+        let mut old = config.clone();
+        old["version"] = json!(1);
+        assert!(read(old).unwrap_err().to_string().contains("unknown field"));
+    }
+
+    #[test]
+    fn version_two_rejects_bad_policy_values_and_redacts_duplicates() {
+        for (file, path) in [
+            (
+                json!({"version": 2, "routes": {"smart": {"targets": [], "routing_profile": "missing"}}}),
+                "routes.smart.routing_profile: unknown routing profile",
+            ),
+            (
+                json!({"version": 2, "routing_profiles": {"mixed": {
+                    "selection": {"switch_on": ["rate_limited", "rate_limited"]}
+                }}}),
+                "routing_profiles.mixed.selection.switch_on[1]: duplicate trigger",
+            ),
+            (
+                json!({"version": 2, "provider_policies": {"private": {}}}),
+                "provider_policies.private: unknown key",
+            ),
+            (
+                json!({"version": 2, "provider_policies": {"claude": {
+                    "reserves": {"weekly": {"kind": "per_day_remaining", "percent_per_day": 10,
+                        "min_percent": 70, "max_percent": 50}}
+                }}}),
+                "provider_policies.claude.reserves.weekly.min_percent: must not exceed max_percent",
+            ),
+            (
+                json!({"version": 2, "connections": {"chatgpt": {"provider": "chatgpt", "model_provider": "claude"}}}),
+                "connections.chatgpt.model_provider: does not match the connection's transport",
+            ),
+            (
+                json!({"version": 2, "connections": {"claude": {"provider": "meridian", "model_provider": "claude"}},
+                "routes": {"smart": {"targets": [{"connection": "claude", "model": "gpt-6.2-sol"}]}}}),
+                "routes.smart.targets[0].model: does not match the connection's model provider",
+            ),
+        ] {
+            let error = read(file).unwrap_err().to_string();
+            assert!(error.contains(path), "{error}");
+        }
+
+        let error = parse(
+            br#"{"version":2,"routing_profiles":{
+            "sk-SYNTHETIC":{},"sk-SYNTHETIC":{}
+        }}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("routing_profiles.(name not shown): duplicate key"),
+            "{error}"
+        );
+        assert!(!error.contains("SYNTHETIC"));
     }
 
     #[test]

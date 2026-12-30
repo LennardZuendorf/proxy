@@ -706,7 +706,7 @@ mod tests {
                     assert_eq!(route.provider, "meridian");
                     assert_eq!(route.model, "claude-opus-5-6");
                     assert_eq!(route.reason, "Pinned target");
-                    assert_eq!(dashboard.providers[0].provider, "meridian");
+                    assert_eq!(dashboard.providers[0].provider, "claude");
                     assert!(
                         dashboard.providers[0].connections[0]
                             .windows

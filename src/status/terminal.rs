@@ -113,10 +113,14 @@ impl Terminal {
             ("restart", "Stop and start the server."),
             ("route", "List, edit or explain routes and targets."),
             ("mode", "Show or set the routing mode."),
+            ("policy", "Set up Intelligent routing profiles and rules."),
             ("quota", "Show remaining usage per connection."),
             ("connection", "Manage provider accounts."),
             ("provider", "Connect a provider to a route."),
-            ("login", "Connect your ChatGPT account."),
+            (
+                "login",
+                "Sign in to Claude or ChatGPT, including headless Meridian ChatGPT setup.",
+            ),
             (
                 "aliases",
                 "List mappings or use --catalog for client models.",
@@ -160,7 +164,7 @@ impl Terminal {
         }
         writeln!(out, "\n{}", self.bold("Examples")).unwrap();
         out.push_str(
-            "  rproxy\n  rproxy status --json\n  rproxy login meridian\n  rproxy login chatgpt",
+            "  rproxy\n  rproxy status --json\n  rproxy login meridian\n  rproxy login meridian --chatgpt",
         );
         if self.width >= 60 {
             out.push_str("\n  rproxy route explain smart\n\nRun without arguments to serve in the foreground.");

@@ -1,4 +1,5 @@
 """`rproxy settings migrate`: preview, backup, restart, and nothing lost when it stops halfway."""
+import fcntl
 import http.client
 import json
 import os
@@ -16,6 +17,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from loopback import LoopbackServer
 
+from background_control import owner_lock
 from meridian_lifecycle import alive, unused_ports
 from settings_v0_compat import Upstream
 
@@ -193,7 +195,7 @@ def refusals(s):
     refused(json.dumps({**OLD, 'mode': 'pinned', 'routes': {'x': {'preferred': two}}}), 'routes.x', 'pinned')
     refused('{"aliases": ', str(s.path))
     refused(json.dumps({'alias': {}}), 'unknown field', str(s.path))
-    refused(json.dumps({'version': 2}), 'newer rproxy')
+    refused(json.dumps({'version': 3}), 'newer rproxy')
 
 
 def running_server(s):
@@ -362,8 +364,61 @@ def failed_start(s):
     s.serves_old()
 
 
+def version_two_preserves_version_one(s):
+    v1 = {
+        'version': 1,
+        'mode': 'default',
+        'connections': {'claude': {'provider': 'meridian', 'profile': 'personal'}},
+        'routes': {
+            'smart': {'targets': [{'connection': 'claude', 'model': MID, 'effort': 'high'}],
+                      'saving': [{'connection': 'claude', 'model': TOP}], 'allow_paid': True}
+        }
+    }
+    s.path.write_text(json.dumps(v1))
+    original = s.path.read_bytes()
+    assert 'version 2' in s.migrate('--to', '2', '--dry-run')
+    assert s.path.read_bytes() == original and s.files() == {'settings.json'}
+    with s.foreground() as proc:
+        assert 'version 1' in s.migrate('--dry-run')
+        assert 'version 2' not in s.migrate('--dry-run')
+        assert 'settings.v1.' in s.migrate('--to', '2', '--yes')
+        assert proc.poll() is None
+        assert s.model('smart') == MID
+    assert json.loads(s.path.read_text()) == {**v1, 'version': 2}
+    assert json.loads(s.cli('settings', 'validate', '--json').stdout)['format'] == 2
+    [backup] = s.path.parent.glob('settings.v1.*.json')
+    assert backup.read_bytes() == original
+    assert backup.stat().st_mode & 0o777 == 0o640
+
+
+def version_two_refuses_unverified_worker(s):
+    s.path.write_bytes(b'{"version":1}\n')
+    s.original = s.path.read_bytes()
+    owner = owner_lock(s.env)
+    owner.parent.mkdir(mode=0o700, exist_ok=True)
+    with owner.open('wb') as lock:
+        owner.chmod(0o600)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assert 'running worker must be stopped' in s.migrate('--to', '2', '--yes', ok=False)
+        s.untouched()
+
+
+def version_two_preserves_legacy_conversion(s):
+    preview = s.migrate('--to', '2', '--dry-run')
+    assert 'to version 2' in preview and 'genius (from ultra)' in preview
+    s.untouched()
+    s.migrate('--to', '2', '--yes')
+    written = json.loads(s.path.read_text())
+    assert written['version'] == 2
+    assert written['routes']['smart']['targets'][0]['model'] == MID
+    assert written['routes']['genius']['targets'][0]['model'] == TOP
+    s.backup()
+
+
 def main(binary):
-    cases = [without_server, refusals, running_server, closed_stdout, interrupted, failed_save, failed_start]
+    cases = [without_server, refusals, running_server, closed_stdout, interrupted, failed_save, failed_start,
+             version_two_preserves_version_one, version_two_preserves_legacy_conversion,
+             version_two_refuses_unverified_worker]
     if os.geteuid() != 0:
         cases.append(read_only_directory)
     with LoopbackServer(('127.0.0.1', 0), Upstream) as upstream:

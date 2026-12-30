@@ -146,6 +146,44 @@ a weight-1 peer in the same `spread` group.
 Read the [spending rules](providers.md#spending-controls) before enabling
 paid use or mixing subscriptions and metered keys.
 
+## Intelligent presets
+
+Run `rproxy policy setup --dry-run` to preview a profile and its tier routes.
+Version 2 settings support the following presets on Intelligent routes:
+
+| Preset | Selection for a new identified session |
+| --- | --- |
+| Balanced | Prefer healthy allowance, then tight or unknown allowance. Keep target order within each class. |
+| Pace allowance | Skip a target when the next session would cross a protected reserve. |
+| Exhaust in order | Use the first eligible target. Try another after the provider confirms exhaustion. |
+
+A preset supplies selection defaults for a profile. Individual routes can
+choose a different preset or override its selection and first-turn retry
+rules. Confirmed exhaustion, temporary rate limits, and retryable outages are
+separate retry triggers. Paid permissions, account checks, and existing session
+bindings still apply.
+
+Set allowance rules by model provider or connection. Profile overrides apply
+after global rules, and route overrides apply after profile rules. Within
+each of those scopes, a connection override wins over its provider override.
+A reserve can be fixed or change with time until reset. With 2½ days left
+and 10 percentage points reserved per day, the weekly reserve is 25%.
+The router compares that amount with the projected balance after existing
+reservations and the expected usage of the new session.
+
+```sh
+rproxy route explain smart --protocol responses --tools
+rproxy route explain smart --protocol responses --tools --json
+```
+
+For a configured policy, explain reads the running daemon's cached usage.
+It shows each effective rule's origin, the quota and reservations used in
+the decision, and the next target for a new identified session. It neither
+uses provider allowance nor changes the selected target of a bound session.
+
+See the [version 2 settings schema](settings-v2.schema.json) for the JSON
+controls and [provider setup](providers.md) for Meridian account pins.
+
 ## Sessions and fallback
 
 A binding records which target answered a session. Check [which agents

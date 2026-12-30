@@ -321,6 +321,8 @@ impl StatusState {
                         route.next = None;
                         route.next_position = None;
                         route.forecast_stale = false;
+                        route.forecast_reason = None;
+                        route.reserve = None;
                     }
                 }
             }

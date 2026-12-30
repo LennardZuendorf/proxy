@@ -19,6 +19,7 @@ class Fixture(BaseHTTPRequestHandler):
     calls = []
     go_exhausted = True
     cloud_exhausted = False
+    go_failure = None
 
     def log_message(self, *args):
         pass
@@ -50,6 +51,10 @@ class Fixture(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         self.calls.append(('POST', self.path, body, dict(self.headers)))
+        if self.path.startswith('/inference/go') and self.go_failure:
+            code, status = self.go_failure
+            self.reply({'error': {'code': code}}, status)
+            return
         if (self.path.startswith('/inference/go') and self.go_exhausted) or (body['model'] == 'cloud-fixture' and self.cloud_exhausted):
             self.reply({'error': 'fixture'}, 429)
             return
@@ -231,6 +236,51 @@ def spread_turns(binary):
         expect('cloud-fixture', 'three')
 
 
+def version_2_presets(binary):
+    settings = {'version': 2, 'mode': 'intelligent', 'connections': CONNECTIONS,
+                'provider_policies': {'ollama-cloud': {'reserves': {
+                    'weekly': {'kind': 'per_day_remaining', 'percent_per_day': 100}}}},
+                'routing_profiles': {'mixed': {'preset': 'pace_allowance'}},
+                'routes': {
+                    'paced': {'routing_profile': 'mixed', 'targets': [CLOUD, GO]},
+                    'ordered': {'routing_profile': 'mixed', 'preset': 'exhaust_in_order',
+                                'targets': [GO, CLOUD]},
+                }}
+    old_exhausted = Fixture.go_exhausted
+    Fixture.go_exhausted = False
+    try:
+        with proxy(binary, settings) as request:
+            forecast = ready(request, 'paced', ['excluded', 'healthy'])
+            assert forecast['decision']['model'] == 'go-fixture', forecast
+            context = forecast['policy_context']
+            assert context['preset'] == 'pace_allowance', context
+            assert context['selection']['reserve_behavior']['source']['path'] == '/routing_profiles/mixed/preset', context
+            target = forecast['candidates'][0]
+            assert target['reason'] == 'reserve_protected', target
+            assert any(row['crossed'] and row['rule']['source']['path']
+                       == '/provider_policies/ollama-cloud/reserves/weekly'
+                       for row in target['reserve_windows']), target
+            check_sent(send(request, 'paced', 'paced-first'), 'go-fixture')
+            check_sent(send(request, 'paced'), 'cloud-fixture')
+            ordered = ready(request, 'ordered', ['healthy', 'healthy'])
+            assert ordered['decision']['model'] == 'go-fixture', ordered
+            assert ordered['policy_context']['preset'] == 'exhaust_in_order', ordered
+
+            Fixture.go_failure = ('temporary_throttle', 429)
+            status, _, _, sent = send(request, 'ordered', 'temporary')
+            assert (status, sent) == (429, ['go-fixture']), (status, sent)
+            Fixture.go_failure = ('upstream_error', 503)
+            status, _, _, sent = send(request, 'ordered', 'retryable-outage')
+            assert (status, sent) == (503, ['go-fixture']), (status, sent)
+            Fixture.go_failure = ('go_usage_limit', 429)
+            status, _, _, sent = send(request, 'ordered', 'confirmed')
+            assert (status, sent) == (200, ['go-fixture', 'cloud-fixture']), (status, sent)
+            check_sent(send(request, 'ordered', 'confirmed', state='continue'), 'cloud-fixture')
+    finally:
+        Fixture.go_failure = None
+        Fixture.go_exhausted = old_exhausted
+
+
 def check_sent(result, model):
     status, data, _, sent = result
     assert (status, sent) == (200, [model]), (status, data, sent)
@@ -306,4 +356,5 @@ if __name__ == '__main__':
     all_exhausted(binary)
     spread_turns(binary)
     version_1_targets(binary)
+    version_2_presets(binary)
     print('smart quota routing fixtures passed')
