@@ -1,6 +1,6 @@
 {
   "productName": "rproxy",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "identifier": "com.rproxy.menubar",
   "build": {
     "beforeBuildCommand": "npm run build",

@@ -130,14 +130,19 @@ you started yourself keeps running.
 
 ## Model providers
 
-| Provider | Sign in with |
+Use Meridian for ChatGPT and Claude subscriptions. For other providers, rproxy uses
+[Rust adapters built on Rig](docs/providers.md#other-providers), including OpenRouter
+for models from multiple vendors.
+
+| Account or service | Set up with |
 | --- | --- |
+| [ChatGPT via Meridian](docs/providers.md#chatgpt-via-meridian) | `rproxy login meridian --chatgpt` |
 | [Claude via Meridian](docs/providers.md#claude-via-meridian) | `rproxy login meridian` |
-| [ChatGPT via Meridian](docs/providers.md#chatgpt-via-meridian) | A Meridian ChatGPT profile |
-| [ChatGPT, built in](docs/providers.md#built-in-chatgpt-login) | `rproxy login chatgpt` on macOS, `CHATGPT_ACCESS_TOKEN` on Linux |
 | [Ollama Cloud](docs/providers.md#ollama-cloud-and-opencode-go) | `OLLAMA_API_KEY` |
 | [OpenCode Go](docs/providers.md#ollama-cloud-and-opencode-go) | `OPENCODE_API_KEY` |
 | [OpenRouter](docs/providers.md#openrouter) | `OPENROUTER_API_KEY` |
+
+Existing ChatGPT connections can still use the [built-in login](docs/providers.md#built-in-chatgpt-login).
 
 Set keys in the shell that starts Proxy, never in its settings. After you change a key, run
 `rproxy restart` from that shell. OpenCode Go is a subscription, separate from the OpenCode
