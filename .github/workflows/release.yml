@@ -55,8 +55,6 @@ jobs:
         include:
           - os: macos-15
             target: aarch64-apple-darwin
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
           - os: ubuntu-24.04-arm
@@ -158,21 +156,13 @@ jobs:
           if-no-files-found: error
 
   brew-candidate:
-    name: Homebrew candidate (${{ matrix.target }})
+    name: Homebrew candidate (aarch64-apple-darwin)
     needs: [plan, assemble]
     timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-15
-            target: aarch64-apple-darwin
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-    runs-on: ${{ matrix.os }}
+    runs-on: macos-15
     env:
       VERSION: ${{ needs.plan.outputs.version }}
-      TARGET: ${{ matrix.target }}
+      TARGET: aarch64-apple-darwin
       HOMEBREW_NO_AUTO_UPDATE: '1'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
