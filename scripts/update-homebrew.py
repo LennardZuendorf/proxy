@@ -9,17 +9,15 @@ from pathlib import Path
 import re
 import sys
 
-TARGETS = (
-    'aarch64-apple-darwin', 'x86_64-apple-darwin',
-    'aarch64-unknown-linux-gnu', 'x86_64-unknown-linux-gnu',
-)
+MAC_TARGET = 'aarch64-apple-darwin'
+LINUX_TARGETS = ('aarch64-unknown-linux-gnu', 'x86_64-unknown-linux-gnu')
 OWNER = 'LennardZuendorf/proxy'
 VERSION = re.compile(r'(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z')
 
 
 def checksums(path, version):
-    expected = {f'rproxy-{version}-{target}.tar.gz' for target in TARGETS}
-    expected.update(f'rproxy-ui-{version}-{target}.dmg' for target in TARGETS[:2])
+    expected = {f'rproxy-{version}-{target}.tar.gz' for target in (MAC_TARGET, *LINUX_TARGETS)}
+    expected.add(f'rproxy-ui-{version}-{MAC_TARGET}.dmg')
     found = {}
     for line in path.read_text().splitlines():
         match = re.fullmatch(r'([0-9a-f]{64})  ([^/]+)', line)
@@ -32,32 +30,27 @@ def checksums(path, version):
 
 
 def formula(version, sums, base):
-    def block(target):
+    def block(target, indent):
         asset = f'rproxy-{version}-{target}.tar.gz'
-        return f'      url "{base}/{asset}"\n      sha256 "{sums[asset]}"'
+        return f'{indent}url "{base}/{asset}"\n{indent}sha256 "{sums[asset]}"'
     return f'''class Rproxy < Formula
   desc "Local proxy for AI providers"
   homepage "https://github.com/{OWNER}"
+{block(MAC_TARGET, '  ')}
   license "Apache-2.0"
 
   depends_on "node"
 
   on_macos do
+    depends_on arch: :arm64
     depends_on macos: :sequoia
-
-    on_arm do
-{block(TARGETS[0])}
-    end
-    on_intel do
-{block(TARGETS[1])}
-    end
   end
   on_linux do
     on_arm do
-{block(TARGETS[2])}
+{block(LINUX_TARGETS[0], '      ')}
     end
     on_intel do
-{block(TARGETS[3])}
+{block(LINUX_TARGETS[1], '      ')}
     end
   end
 
@@ -74,19 +67,17 @@ end
 
 
 def cask(version, sums, base):
-    arm, intel = (sums[f'rproxy-ui-{version}-{target}.dmg'] for target in TARGETS[:2])
+    digest = sums[f'rproxy-ui-{version}-{MAC_TARGET}.dmg']
     return f'''cask "rproxy-ui" do
-  arch arm: "aarch64-apple-darwin", intel: "x86_64-apple-darwin"
-
   version "{version}"
-  sha256 arm:   "{arm}",
-         intel: "{intel}"
+  sha256 "{digest}"
 
-  url "{base}/rproxy-ui-#{{version}}-#{{arch}}.dmg"
+  url "{base}/rproxy-ui-#{{version}}-{MAC_TARGET}.dmg"
   name "rproxy"
   desc "Menu bar controls and status for the rproxy service"
   homepage "https://github.com/{OWNER}"
 
+  depends_on arch: :arm64
   depends_on formula: "LennardZuendorf/tap/rproxy"
   depends_on macos: :sequoia
 

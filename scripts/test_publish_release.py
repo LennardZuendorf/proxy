@@ -25,10 +25,9 @@ class ReleaseTest(unittest.TestCase):
         binary = self.path / 'binary'
         binary.write_text('#!/bin/sh\necho rproxy 1.2.3\n')
         binary.chmod(0o755)
-        for target in ('aarch64-apple-darwin', 'x86_64-apple-darwin', 'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu'):
+        for target in ('aarch64-apple-darwin', 'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu'):
             subprocess.run(['python3', str(ROOT / 'scripts/package-release.py'), 'package', '1.2.3', target, str(binary), __file__, __file__, str(self.dist)], check=True)
-        for target in ('aarch64-apple-darwin', 'x86_64-apple-darwin'):
-            (self.dist / f'rproxy-ui-1.2.3-{target}.dmg').write_bytes(b'image' + b'koly' + bytes(508))
+        (self.dist / 'rproxy-ui-1.2.3-aarch64-apple-darwin.dmg').write_bytes(b'image' + b'koly' + bytes(508))
         subprocess.run(['python3', str(ROOT / 'scripts/package-release.py'), 'checksums', '1.2.3', str(self.dist)], check=True)
         self.draft = True
         self.edits = 0
