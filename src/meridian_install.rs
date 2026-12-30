@@ -124,6 +124,17 @@ pub(crate) async fn login() -> Result<()> {
     run(command.args(["auth", "login"]), "Claude Code sign-in").await
 }
 
+pub(crate) async fn login_chatgpt(profile: &str) -> Result<()> {
+    if !crate::settings::safe_name(profile)
+        || crate::settings_shape::looks_like_key(profile)
+        || profile.starts_with('-')
+        || matches!(profile, "." | "..")
+    {
+        return Err("Invalid Meridian profile name.".into());
+    }
+    command(["profile", "add", profile, "--chatgpt", "--headless"].map(OsString::from)).await
+}
+
 pub(crate) async fn command(args: impl IntoIterator<Item = OsString>) -> Result<()> {
     let executable = ensure_installed().await?;
     let mut command = Command::new(&executable);

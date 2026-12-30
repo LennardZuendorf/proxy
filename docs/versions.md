@@ -63,3 +63,11 @@ rproxy connection add gpt chatgpt
 rproxy route set genius --target claude/opus
 rproxy route set smart --target claude/sonnet --target gpt/gpt-6.2-sol
 ```
+
+## Settings formats
+
+Version 1 settings retain their existing policy and route behavior. Version 2
+adds routing profiles, reserves by provider and connection, and per-route
+selection rules for Intelligent mode. See the [version 2 JSON Schema](settings-v2.schema.json)
+and [settings migration](upgrade.md#upgrade-to-settings-version-2). The settings
+format and the status JSON contract have independent versions.

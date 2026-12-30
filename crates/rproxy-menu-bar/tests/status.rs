@@ -95,6 +95,10 @@ fn dashboard_retains_configuration_and_expires_live_data() {
             "name": "mixed",
             "routes": [{
                 "tier": "smart", "mode": "intelligent",
+                "preset": "pace_allowance", "preset_source": "profile",
+                "forecast_reason": "reserve_protected",
+                "reserve": {"provider": "claude", "window": "weekly", "floor_percent": 20,
+                            "projected_percent": 15, "source": "route"},
                 "next": {"provider": "meridian", "model": "claude-opus-5-5", "effort": "high"},
                 "forecast_stale": true,
                 "next_position": 9,
@@ -111,6 +115,9 @@ fn dashboard_retains_configuration_and_expires_live_data() {
     assert_eq!(connection["blocked"], true);
     assert_eq!(route["forecast_stale"], true);
     assert_eq!(route["next_position"], 9);
+    assert_eq!(route["preset_source"], "profile");
+    assert_eq!(route["forecast_reason"], "reserve_protected");
+    assert_eq!(route["reserve"]["source"], "route");
     assert_eq!(
         live.pointer("/dashboard/profiles/0/routes/0/next/effort")
             .unwrap(),
@@ -143,6 +150,10 @@ fn dashboard_retains_configuration_and_expires_live_data() {
         "stale"
     );
     let stale = dashboard_at(NOW + 10_001);
+    let stale_route = &stale["dashboard"]["profiles"][0]["routes"][0];
+    assert_eq!(stale_route["preset"], "pace_allowance");
+    assert!(stale_route.get("forecast_reason").is_none());
+    assert!(stale_route.get("reserve").is_none());
     assert!(
         stale["dashboard"]["profiles"][0]["routes"][0]
             .get("next_position")
@@ -160,6 +171,38 @@ fn dashboard_retains_configuration_and_expires_live_data() {
             .unwrap(),
         "claude-opus-5-5"
     );
+}
+
+#[test]
+fn dashboard_drops_private_policy_paths_and_keeps_numbered_profiles() {
+    let mut input = snapshot_with("running", NOW);
+    input["dashboard"] = json!({
+        "providers": [],
+        "profiles": [
+            {"name": "private-profile-title", "ordinal": 1, "routes": []},
+            {"name": "custom", "ordinal": 2, "routes": [
+                {"tier": "private-route-name", "ordinal": 1,
+                 "mode": "intelligent", "next": null, "targets": []},
+                {"tier": "custom", "ordinal": 2, "mode": "intelligent", "next": null, "targets": [],
+                 "preset": "private-preset-name", "preset_source": "/private/source",
+                 "forecast_reason": "/private/reason",
+                 "reserve": {"provider": "private-provider", "window": "private-window",
+                             "floor_percent": 20, "projected_percent": 15, "source": "/private/override"}}
+            ]}
+        ]
+    });
+    let view = serde_json::to_value(project(input, NOW)).unwrap();
+    let profiles = view["dashboard"]["profiles"].as_array().unwrap();
+    assert_eq!(profiles.len(), 1);
+    assert_eq!(profiles[0]["ordinal"], 2);
+    let routes = profiles[0]["routes"].as_array().unwrap();
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0]["ordinal"], 2);
+    assert!(routes[0].get("preset").is_none());
+    assert!(routes[0].get("preset_source").is_none());
+    assert_eq!(routes[0]["forecast_reason"], "unknown");
+    assert_eq!(routes[0]["reserve"]["source"], "unknown");
+    assert!(!view.to_string().contains("private"));
 }
 
 #[test]

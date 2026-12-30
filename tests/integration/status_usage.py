@@ -6,7 +6,7 @@ import sys
 import threading
 import time
 
-from live_usage import CLAUDE, CONNECTIONS, GPT, KEY, MERIDIAN, OLLAMA, Upstream, key, router, targets, usage
+from live_usage import CLAUDE, CONNECTIONS, GPT, KEY, MERIDIAN, OLLAMA, Upstream, key, profile, router, targets, usage
 
 
 def status(daemon, section='quota'):
@@ -131,16 +131,22 @@ def grouped_dashboard_uses_cached_quota_and_previews_new_sessions(binary):
         env = dict(daemon.env(), PATH=root, XDG_CACHE_HOME=root, XDG_DATA_HOME=root, XDG_STATE_HOME=root)
         daemon.env = lambda: env
         daemon.start()
-        report = wait_for(daemon, lambda d: d and d['providers'][1]['connections'][0].get('plans'), 'dashboard')
-        assert [p['provider'] for p in report['providers']] == ['chatgpt', 'meridian']
-        assert report['providers'][0]['connections'] == [
-            {'freshness': 'unavailable', 'observed_at_ms': None, 'windows': []}
-        ]
-        meridian = report['providers'][1]['connections']
-        assert len(meridian) == 2 and all(c['freshness'] == 'fresh' for c in meridian)
-        assert [round(c['windows'][0]['remaining_percent'], 1) for c in meridian] == [.5, 90]
-        assert [{w['serves'] for w in c['windows']} for c in meridian] == [{'claude'}, {'chatgpt'}]
-        assert [c['plans'] for c in meridian] == [{'claude': 'Max 5x'}, {'chatgpt': 'Plus'}]
+        def loaded(report):
+            return (report and len(report['providers']) == 2
+                    and all(p['connections'][0].get('plans') for p in report['providers']))
+
+        report = wait_for(daemon, loaded, 'dashboard')
+        assert [p['provider'] for p in report['providers']] == ['chatgpt', 'claude']
+        groups = [p['connections'] for p in report['providers']]
+        assert all(len(group) == 1 for group in groups)
+        chatgpt, claude = (group[0] for group in groups)
+        assert all(c['freshness'] == 'fresh' for c in (chatgpt, claude))
+        assert round(claude['windows'][0]['remaining_percent'], 1) == .5
+        assert chatgpt['windows'][0]['remaining_percent'] == 90
+        assert {w['serves'] for w in claude['windows']} == {'claude'}
+        assert {w['serves'] for w in chatgpt['windows']} == {'chatgpt'}
+        assert claude['plans'] == {'claude': 'Max 5x'}
+        assert chatgpt['plans'] == {'chatgpt': 'Plus'}
         profiles = {p['name']: p['routes'] for p in report['profiles']}
         assert set(profiles) == {'mixed', 'claude-only', 'chatgpt-only'}
         assert profiles['mixed'] == [{
@@ -161,8 +167,79 @@ def grouped_dashboard_uses_cached_quota_and_previews_new_sessions(binary):
         assert report['profiles'][0]['routes'][0]['tier'] == 'smart'
 
 
+def configured_profiles_share_only_verified_seats(binary):
+    settings = {
+        'version': 2,
+        'mode': 'intelligent',
+        'connections': {
+            'claude': {'provider': 'meridian', 'model_provider': 'claude', 'profile': 'private-default'},
+            'claude-copy': {'provider': 'meridian', 'model_provider': 'claude', 'profile': 'private-default'},
+            'claude-other': {'provider': 'meridian', 'model_provider': 'claude', 'profile': 'private-office'},
+            'gpt': {'provider': 'meridian', 'model_provider': 'chatgpt', 'profile': 'grace'},
+            'login': CONNECTIONS['login'],
+        },
+        'provider_policies': {'claude': {'reserves': {'weekly': {'kind': 'fixed', 'percent': 15}}}},
+        'routing_profiles': {'mixed': {'preset': 'pace_allowance'},
+                             'private-project': {'preset': 'exhaust_in_order'}},
+        'routes': {
+            'smart': {'routing_profile': 'mixed', 'targets': targets('claude', 'gpt')},
+            'private-code': {'routing_profile': 'private-project',
+                             'targets': [{'connection': 'claude-copy', 'model': CLAUDE}]},
+            'private-run': {'routing_profile': 'private-project',
+                            'targets': [{'connection': 'claude-other', 'model': CLAUDE}]},
+        },
+    }
+    answers = usage(claude=.82)
+    answers[MERIDIAN]['profiles'][0]['id'] = 'private-default'
+    answers[MERIDIAN]['profiles'].append(profile('private-office', used=.23))
+    with router(binary, settings, answers, start=False) as daemon:
+        root = str(daemon.home)
+        env = dict(daemon.env(), PATH=root, XDG_CACHE_HOME=root, XDG_DATA_HOME=root, XDG_STATE_HOME=root)
+        daemon.env = lambda: env
+        daemon.start()
+        report = wait_for(
+            daemon,
+            lambda d: d and d['profiles'][0]['routes'][0]['next'] == {'provider': 'chatgpt', 'model': GPT},
+            'dashboard',
+        )
+        groups = {p['provider']: p['connections'] for p in report['providers']}
+        assert list(groups) == ['chatgpt', 'claude']
+        assert len(groups['chatgpt']) == 1 and len(groups['claude']) == 2
+        assert [round(c['windows'][0]['remaining_percent']) for c in groups['claude']] == [18, 77]
+        mixed, custom = report['profiles']
+        assert mixed['name'] == 'mixed' and mixed['routes'][0]['tier'] == 'smart'
+        assert mixed['routes'][0]['preset'] == 'pace_allowance'
+        assert mixed['routes'][0]['preset_source'] == 'profile'
+        assert mixed['routes'][0]['reserve']['source'] == 'provider'
+        assert mixed['routes'][0]['reserve']['floor_percent'] == 15
+        assert custom['name'] == 'custom' and custom['ordinal'] == 2
+        assert [(r['tier'], r['ordinal']) for r in custom['routes']] == [('custom', 1), ('custom', 2)]
+        for _ in range(4):
+            assert status(daemon, 'dashboard') == report
+        assert daemon.state['gets'].count(MERIDIAN) == 1
+        assert daemon.state['posts'] == []
+
+
+def legacy_toolkit_quota_explains_the_cutover(binary):
+    settings = {'connections': {'login': CONNECTIONS['login']},
+                'routes': {'smart': {'targets': [{'connection': 'login', 'model': GPT}]}}}
+    with router(binary, settings, usage(), start=False) as daemon:
+        root = str(daemon.home)
+        env = dict(daemon.env(), PATH=root, XDG_CACHE_HOME=root, XDG_DATA_HOME=root, XDG_STATE_HOME=root)
+        daemon.env = lambda: env
+        daemon.start()
+        report = wait_for(daemon, lambda d: d and d['providers'], 'dashboard')
+        assert report['providers'] == [{'provider': 'chatgpt', 'connections': [
+            {'freshness': 'unavailable', 'observed_at_ms': None, 'windows': [], 'meridian_required': True}
+        ]}]
+        assert daemon.state['gets'].count(MERIDIAN) == 0
+        assert daemon.state['posts'] == []
+
+
 if __name__ == '__main__':
     candidate = str(Path(sys.argv[1]).resolve(strict=True))
     waiting_is_not_stopped(candidate)
     cold_meridian_waits_for_safe_usage(candidate)
     grouped_dashboard_uses_cached_quota_and_previews_new_sessions(candidate)
+    configured_profiles_share_only_verified_seats(candidate)
+    legacy_toolkit_quota_explains_the_cutover(candidate)

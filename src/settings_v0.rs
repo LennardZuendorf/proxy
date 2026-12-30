@@ -291,6 +291,7 @@ pub fn to_engine(old: &Settings) -> settings::Settings {
                 mode: route.mode,
                 policy: route.policy.clone(),
                 allow_paid: route.allow_paid,
+                ..Default::default()
             };
             (name.clone(), route)
         })

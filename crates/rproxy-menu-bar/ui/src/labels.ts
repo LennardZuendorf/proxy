@@ -1,3 +1,5 @@
+import type { UsageWindow } from "@/status"
+
 const providerLabels: Record<string, string> = {
   claude: "Claude",
   chatgpt: "ChatGPT",
@@ -5,6 +7,23 @@ const providerLabels: Record<string, string> = {
   "ollama-cloud": "Ollama Cloud",
   "opencode-go": "OpenCode Go",
   openrouter: "OpenRouter",
+}
+
+export const windowLabels: Record<UsageWindow["kind"], string> = {
+  five_hour: "Five hours",
+  weekly: "Weekly",
+  weekly_family: "Weekly model family",
+  monthly: "Monthly",
+  key_limit: "Provider key limit",
+  budget: "Local budget estimate",
+  session: "Session",
+  rolling: "Rolling",
+  balance: "Balance",
+  unknown: "Unknown window",
+}
+
+export function percent(remaining: number) {
+  return remaining.toLocaleString(undefined, { maximumFractionDigits: 2 }) + "%"
 }
 
 export function providerLabel(provider: string) {

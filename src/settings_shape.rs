@@ -2,9 +2,9 @@
 //! never repeat what the file holds. A user can paste an API key anywhere, and serde's
 //! own messages quote values and names.
 use crate::settings::{Shape, invalid, safe_name};
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, DeserializeSeed, Error as _, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
-use std::io;
+use std::{collections::BTreeSet, fmt, io};
 
 const HIDDEN: &str = "(name not shown)";
 
@@ -57,6 +57,14 @@ pub(crate) fn redact_targets(value: &mut Value) {
 /// Read a file of this shape. `shape` must describe what `T` accepts.
 pub(crate) fn read<T: DeserializeOwned>(data: &[u8], shape: &Shape) -> io::Result<T> {
     let value = value(data)?;
+    read_shaped(data, shape, &value)
+}
+
+pub(crate) fn read_shaped<T: DeserializeOwned>(
+    data: &[u8],
+    shape: &Shape,
+    value: &Value,
+) -> io::Result<T> {
     serde_json::from_slice(data).map_err(|error| {
         let place = format!("at line {} column {}", error.line(), error.column());
         let text = error.to_string();
@@ -69,7 +77,7 @@ pub(crate) fn read<T: DeserializeOwned>(data: &[u8], shape: &Shape) -> io::Resul
         }
         invalid(
             shape
-                .problem("", &value)
+                .problem("", value)
                 .unwrap_or_else(|| format!("not a valid settings file {place}")),
         )
     })
@@ -100,6 +108,78 @@ fn found(value: &Value) -> &'static str {
     }
 }
 
+/// Version 2 rejects duplicate keys even in maps whose names are user-defined.
+/// Serde's regular map deserializer would silently take the last value.
+pub(crate) fn reject_duplicate_keys(data: &[u8]) -> io::Result<()> {
+    UniqueKeys(String::new())
+        .deserialize(&mut serde_json::Deserializer::from_slice(data))
+        .map_err(|error| invalid(error.to_string()))
+}
+
+struct UniqueKeys(String);
+
+impl<'de> DeserializeSeed<'de> for UniqueKeys {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for UniqueKeys {
+    type Value = ();
+
+    fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str("a JSON value")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+        let mut keys = BTreeSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let path = if self.0.is_empty() {
+                shown(&key).to_owned()
+            } else {
+                format!("{}.{}", self.0, shown(&key))
+            };
+            if !keys.insert(key) {
+                return Err(M::Error::custom(format!("{path}: duplicate key")));
+            }
+            map.next_value_seed(UniqueKeys(path))?;
+        }
+        Ok(())
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<(), S::Error> {
+        let mut index = 0;
+        while seq
+            .next_element_seed(UniqueKeys(format!("{}[{index}]", self.0)))?
+            .is_some()
+        {
+            index += 1;
+        }
+        Ok(())
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+}
+
 impl Shape {
     /// The path of the first value that does not fit, what was expected and what was found.
     pub(crate) fn problem(&self, path: &str, value: &Value) -> Option<String> {
@@ -121,22 +201,28 @@ impl Shape {
         let (expected, fits) = match (self, value) {
             (Self::Optional(_), Value::Null) => return None,
             (Self::Optional(shape), _) => return shape.problem(path, value),
-            (Self::Fields(fields), Value::Object(object)) => {
-                let find = |name: &str| fields.iter().find(|field| field.name == name);
+            (Self::Fields(_) | Self::ExtendedFields(_, _), Value::Object(object)) => {
+                let (base, extra) = match self {
+                    Self::Fields(fields) => (*fields, &[][..]),
+                    Self::ExtendedFields(base, extra) => (*base, *extra),
+                    _ => unreachable!(),
+                };
+                let fields = || base.iter().chain(extra);
+                let find = |name: &str| fields().find(|field| field.name == name);
                 if let Some(name) = object.keys().find(|name| find(name).is_none()) {
                     let name = if harmless(name) {
                         format!("`{name}`")
                     } else {
                         HIDDEN.into()
                     };
-                    let known: Vec<_> = fields.iter().map(|f| format!("`{}`", f.name)).collect();
+                    let known: Vec<_> = fields().map(|f| format!("`{}`", f.name)).collect();
                     return at(format!(
                         "unknown field {name}, expected one of {}",
                         known.join(", ")
                     ));
                 }
                 if let Some(field) =
-                    (fields.iter()).find(|field| field.required && !object.contains_key(field.name))
+                    fields().find(|field| field.required && !object.contains_key(field.name))
                 {
                     return at(format!("missing field `{}`", field.name));
                 }
@@ -147,6 +233,33 @@ impl Shape {
             (Self::Entries(shape), Value::Object(object)) => {
                 return (object.iter())
                     .find_map(|(name, value)| shape.problem(&below(name), value));
+            }
+            (Self::NamedEntries(words, shape), Value::Object(object)) => {
+                return object.iter().find_map(|(name, value)| {
+                    if words.contains(&name.as_str()) {
+                        shape.problem(&below(name), value)
+                    } else {
+                        Some(format!(
+                            "{}: unknown key, expected one of {}",
+                            below(name),
+                            words.join(", ")
+                        ))
+                    }
+                });
+            }
+            (Self::Tagged(tag, variants), Value::Object(object)) => {
+                let variant = object.get(*tag).and_then(Value::as_str);
+                return match variants.iter().find(|(name, _)| Some(*name) == variant) {
+                    Some((_, shape)) => shape.problem(path, value),
+                    None => {
+                        let known: Vec<_> = variants.iter().map(|(name, _)| *name).collect();
+                        Some(format!(
+                            "{}: expected one of {}",
+                            below(tag),
+                            known.join(", ")
+                        ))
+                    }
+                };
             }
             (Self::List(shape), Value::Array(list)) => {
                 return (list.iter().enumerate())
@@ -168,7 +281,14 @@ impl Shape {
                     found(value)
                 ));
             }
-            (Self::Fields(_) | Self::Entries(_), _) => ("an object", false),
+            (
+                Self::Fields(_)
+                | Self::ExtendedFields(_, _)
+                | Self::Entries(_)
+                | Self::NamedEntries(_, _)
+                | Self::Tagged(_, _),
+                _,
+            ) => ("an object", false),
             (Self::List(_), _) => ("an array", false),
             (Self::Text, _) => ("a string", value.is_string()),
             (Self::Flag, _) => ("true or false", value.is_boolean()),

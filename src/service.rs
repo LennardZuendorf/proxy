@@ -322,6 +322,11 @@ mod unix {
                             .await;
                         }
                     }
+                    b'2' => {
+                        if self.ready.load(Ordering::Acquire) {
+                            let _ = client.write_u8(b'2').await;
+                        }
+                    }
                     b'?' => {
                         let state = if self.ready.load(Ordering::Acquire) {
                             b'R'
@@ -682,6 +687,37 @@ mod unix {
         }
     }
 
+    pub(crate) struct SettingsV2Guard {
+        _operations: File,
+        _owner: Option<File>,
+        _worker: Option<File>,
+    }
+
+    /// Keep a lifecycle operation from racing the first v2 write. A worker
+    /// that supports the new file acknowledges it on the private control socket.
+    pub(crate) fn settings_v2_guard(stopped_only: bool) -> io::Result<SettingsV2Guard> {
+        let paths = Paths::new()?;
+        let operations = lock_file(&paths.operations)?;
+        if !try_lock(&operations)? {
+            return Err(io::Error::other(
+                "Another rproxy control command is still running. Try again after it completes.",
+            ));
+        }
+        let owner = lock_file(&paths.owner)?;
+        let worker = lock_file(&paths.clone().for_worker().owner)?;
+        let offline = try_lock(&owner)? && try_lock(&worker)?;
+        if !offline && (stopped_only || query(&paths, b'2')? != Some(b'2')) {
+            return Err(io::Error::other(
+                "The running worker must be stopped before this settings upgrade. Finish active requests, run rproxy stop, then try again.",
+            ));
+        }
+        Ok(SettingsV2Guard {
+            _operations: operations,
+            _owner: offline.then_some(owner),
+            _worker: offline.then_some(worker),
+        })
+    }
+
     /// Whether a server of this profile runs, starts or stops, in the background
     /// or in a terminal.
     pub fn running() -> io::Result<bool> {
@@ -742,6 +778,14 @@ mod unix {
 pub use unix::{
     Control, command, count_active, ensure_meridian, hold_signals, paid_marker, running,
 };
+
+#[cfg(unix)]
+pub(crate) use unix::settings_v2_guard;
+
+#[cfg(not(unix))]
+pub(crate) fn settings_v2_guard(_: bool) -> std::io::Result<()> {
+    running().map(|_| ())
+}
 
 #[cfg(not(unix))]
 pub fn paid_marker() -> Option<(std::path::PathBuf, String)> {

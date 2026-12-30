@@ -13,6 +13,22 @@ const RETENTION: u64 = 30 * 24 * 60 * 60;
 /// does not expire after a restart. What is on disk is at most this much older.
 const REFRESH: u64 = 60 * 60;
 
+/// Meridian uses separate Claude and ChatGPT seat namespaces. The saved
+/// account label predates that split, so scope reservation accounting by the
+/// serving model without changing the saved binding identity.
+pub(crate) fn reservation_key(account: &str, model: &str) -> String {
+    if account.starts_with("meridian-v1-") {
+        let provider = if crate::settings::is_gpt(model) {
+            "chatgpt"
+        } else {
+            "claude"
+        };
+        format!("{account}:{provider}")
+    } else {
+        account.to_owned()
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct SessionKey {
     pub namespace: String,
@@ -323,12 +339,13 @@ impl SessionRoutes {
             {
                 continue;
             }
+            let account = reservation_key(&b.target.account, &b.target.model);
             for reservation in &b.reservations {
                 if reservation.reset_at.is_some_and(|t| t <= now) {
                     continue;
                 }
                 *counts
-                    .entry((b.target.account.clone(), reservation.bucket.clone()))
+                    .entry((account.clone(), reservation.bucket.clone()))
                     .or_default() += reservation.allowance;
             }
         }
@@ -337,6 +354,17 @@ impl SessionRoutes {
     pub fn preview<T>(&self, now: u64, choose: impl FnOnce(&Counts) -> T) -> T {
         let state = self.state.lock().unwrap();
         choose(&Self::counts(&state, now, None))
+    }
+
+    /// Recheck a tentative send without charging its own grant twice.
+    pub fn preview_start<T>(
+        &self,
+        key: &SessionKey,
+        now: u64,
+        choose: impl FnOnce(&Counts) -> T,
+    ) -> T {
+        let state = self.state.lock().unwrap();
+        choose(&Self::counts(&state, now, Some(key)))
     }
     /// The chooser validates the old target and supplies current bucket grants. It may
     /// choose another target than an observed or uncommitted one, but not than a
@@ -534,6 +562,33 @@ mod tests {
                 reset_at: Some(10000),
             },
         ]
+    }
+
+    #[test]
+    fn meridian_reservations_follow_the_provider_namespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("routes");
+        let routes = SessionRoutes::open_at(path.clone(), 1).unwrap();
+        let account = "meridian-v1-shared-seat";
+        for (alias, model) in [
+            ("genius", "claude-opus-5-5"),
+            ("smart", "claude-opus-5-5"),
+            ("efficient", "gpt-6.1-terra"),
+        ] {
+            let key = SessionKey::new("client", alias);
+            let target = Target::new(alias, account, model, "", "intelligent", alias);
+            routes
+                .begin_or_resume(&key, alias, "intelligent", false, 1, |_, _| {
+                    Some((target, grants()))
+                })
+                .unwrap();
+        }
+        let routes = SessionRoutes::open_at(path, 2).unwrap();
+        routes.preview(2, |counts| {
+            let weekly = |model| counts[&(reservation_key(account, model), "weekly".into())];
+            assert_eq!(weekly("claude-opus-5-5"), 1.0);
+            assert_eq!(weekly("gpt-6.1-terra"), 0.5);
+        });
     }
     #[test]
     fn separate_bucket_resets_and_restart() {

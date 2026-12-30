@@ -302,6 +302,20 @@ def route_commands_start_the_server(binary):
         ok(cmd("stop"))
         refused = cmd("route", "explain", "genius")
         assert refused.returncode != 0 and "rproxy was stopped" in refused.stderr, refused
+    with profile(binary) as (state, env, cmd, port):
+        config = state / "rproxy" / "settings.json"
+        config.write_text(json.dumps({
+            "version": 2,
+            "mode": "intelligent",
+            "connections": {"claude": {"provider": "meridian", "profile": "work"}},
+            "routes": {"genius": {"preset": "pace_allowance", "targets": [
+                {"connection": "claude", "model": MODEL},
+            ]}},
+        }))
+        refused = cmd("route", "explain", "genius")
+        assert refused.returncode != 0 and "daemon is not reachable" in refused.stderr, refused
+        assert service(cmd)["state"] == "stopped"
+        assert not pids(state)
 
 
 def setup_starts_meridian(binary):

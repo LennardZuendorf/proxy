@@ -41,6 +41,24 @@ impl Command {
             None => url.path().to_owned(),
         }
     }
+
+    fn passive_forecast(&self) -> bool {
+        let Some(alias) = self.alias.as_deref() else {
+            return false;
+        };
+        let Ok(settings) = crate::settings::load() else {
+            return false;
+        };
+        let Some((alias, _)) = settings.resolve(alias) else {
+            return false;
+        };
+        let requested = self
+            .mode
+            .as_deref()
+            .and_then(crate::named_routes::mode_from);
+        let mode = settings.effective_mode(alias, requested);
+        crate::route_policy::resolved::Effective::resolve(&settings, alias, mode).is_some()
+    }
 }
 
 fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, Box<dyn Error>> {
@@ -107,8 +125,9 @@ pub async fn command(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn
         return crate::config_cli::command(args).await;
     }
     let cmd = parse(args.into_iter())?;
-    // Without a server there is nothing to ask, and `ensure` says why there is none.
-    if cfg!(unix) {
+    // Keep the legacy startup behavior. An explicit policy forecast only reads
+    // the running daemon's cached state.
+    if cfg!(unix) && !cmd.passive_forecast() {
         crate::service::command("ensure").await?;
     }
     let mut value = ask(
@@ -196,10 +215,37 @@ fn explain(value: &Value) -> Result<(), Box<dyn Error>> {
         .into());
     }
     say(format!("Route {name}, mode {}", text(&value["mode"])));
+    let policy = value.get("policy_context");
     say(match &value["decision"] {
+        Value::Null if policy.is_some() => "Next identified session: no target can be used".into(),
+        decision if policy.is_some() => format!("Next identified session: {}", target(decision)),
         Value::Null => "Next session: no target can be used".into(),
         decision => format!("Next session: {}", target(decision)),
     });
+    if let Some(policy) = policy {
+        let label = match policy["preset"].as_str() {
+            Some("balanced") => "Balanced",
+            Some("pace_allowance") => "Pace allowance",
+            Some("exhaust_in_order") => "Exhaust in order",
+            _ => "Custom policy",
+        };
+        let profile = policy["routing_profile"].as_str().unwrap_or(&name);
+        say(format!(
+            "{profile} uses {label} [{}]",
+            text(&policy["preset_source"]["path"])
+        ));
+        for field in ["strategy", "reserve_behavior", "switch_on"] {
+            let rule = &policy["selection"][field];
+            let Some(setting) = rule.get("value") else {
+                continue;
+            };
+            say(format!(
+                "  {field}: {} [{}]",
+                setting,
+                text(&rule["source"]["path"])
+            ));
+        }
+    }
     let rows = value["candidates"]
         .as_array()
         .map_or(&[][..], Vec::as_slice);
@@ -225,6 +271,39 @@ fn explain(value: &Value) -> Result<(), Box<dyn Error>> {
             line += &format!(". {note}");
         }
         say(line);
+        if let Some(rule) = row.get("uncertainty_policy") {
+            say(format!(
+                "     Quota uncertainty: {} [{}]",
+                text(&rule["value"]),
+                text(&rule["source"]["path"])
+            ));
+        }
+        for window in row["reserve_windows"].as_array().into_iter().flatten() {
+            let remaining = window["remaining_percent"].as_f64().unwrap_or_default();
+            let reserved = window["reserved_percent"].as_f64().unwrap_or_default();
+            let expected = window["expected_percent"].as_f64().unwrap_or_default();
+            let projected = window["projected_percent"].as_f64().unwrap_or_default();
+            let floor = window["floor_percent"]
+                .as_f64()
+                .map_or_else(|| "unknown".into(), |floor| format!("{floor:.2}%"));
+            let crossed = if window["crossed"] == true {
+                ", crossed"
+            } else {
+                ""
+            };
+            say(format!(
+                "     {}: {remaining:.2}% − {reserved:.2} pp reserved − {expected:.2} pp estimated = {projected:.2}%",
+                text(&window["window"]),
+            ));
+            say(format!(
+                "     Reserve {floor}{crossed} [{}]",
+                text(&window["rule"]["source"]["path"])
+            ));
+            say(format!(
+                "     Session estimate [{}]",
+                text(&window["expected_source"]["path"])
+            ));
+        }
     }
     if !rows.is_empty() {
         if value["connections"]

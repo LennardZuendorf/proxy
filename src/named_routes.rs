@@ -9,13 +9,18 @@ use crate::{
         unavailable,
     },
     quota::{Freshness, QuotaAccountKey, QuotaBucket, QuotaSnapshot, Units},
-    route_policy::{self, BillingEligibility, Candidate, Classification, RouteDecision},
+    route_policy::{
+        self, BillingEligibility, Candidate, Classification, RouteDecision, resolved::Effective,
+    },
     session_routes::{
         Binding, Identity, Reservation, RouteError, SessionKey, SessionRoutes, SessionState,
         StartGuard, Target,
     },
-    settings::{Connection, ConnectionProvider, RouteConfig, RouteMode, RouteTarget, Settings},
-    status::{dashboard, labels, labels::reasons::DecisionCause, provider_name},
+    settings::{
+        Connection, ConnectionProvider, RouteConfig, RouteMode, RouteTarget, Settings,
+        SwitchTrigger,
+    },
+    status::labels::reasons::DecisionCause,
 };
 use axum::{
     Json,
@@ -26,7 +31,7 @@ use axum::{
 };
 use futures_util::StreamExt;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -104,7 +109,7 @@ fn mode_name(mode: RouteMode) -> &'static str {
         RouteMode::Spread => "spread",
     }
 }
-fn mode_from(name: &str) -> Option<RouteMode> {
+pub(crate) fn mode_from(name: &str) -> Option<RouteMode> {
     match name {
         "default" => Some(RouteMode::Default),
         "pinned" => Some(RouteMode::Pinned),
@@ -190,6 +195,9 @@ pub(crate) fn native_reading(
     now: SystemTime,
 ) -> (QuotaSnapshot, CreditRisk) {
     let (mut snapshot, spends, verified) = match usage {
+        NativeUsage::Known {
+            snapshot, spends, ..
+        } if snapshot.account != *account => (unavailable(account.clone(), 0), spends, false),
         NativeUsage::Known {
             snapshot,
             spends,
@@ -320,6 +328,7 @@ pub(crate) fn check_spending(
 fn assessable(
     proxy: &Proxy,
     items: &[OptionTarget],
+    effective: Option<&Effective>,
 ) -> (Vec<Candidate>, Vec<QuotaSnapshot>, SystemTime) {
     let now = SystemTime::now();
     let (candidates, snapshots) = items
@@ -333,12 +342,36 @@ fn assessable(
             if let Err(Refusal::Unread(_)) = refusal {
                 candidate.billing = BillingEligibility::Excluded;
             }
+            if effective.is_some() {
+                mark_stale_native_quota(proxy, item, &item.spec.model, &mut snapshot, now);
+            }
             candidate.account.workspace = Some(i.to_string());
             snapshot.account = candidate.account.clone();
             (candidate, snapshot)
         })
         .unzip();
     (candidates, snapshots, now)
+}
+
+fn mark_stale_native_quota(
+    proxy: &Proxy,
+    item: &OptionTarget,
+    model: &str,
+    snapshot: &mut QuotaSnapshot,
+    now: SystemTime,
+) {
+    if snapshot.freshness == Freshness::Unavailable
+        && let Transport::Native { connection, .. } = &item.transport
+        && connection.provider == ConnectionProvider::Meridian
+        && connection.profile.is_some()
+        && proxy
+            .providers
+            .native_windows(connection, crate::settings::is_gpt(model), now)
+            .is_ok_and(|(reading, _)| reading.freshness == Freshness::Stale)
+    {
+        // A stale reading can affect eligibility but never authorize spending.
+        snapshot.freshness = Freshness::Stale;
+    }
 }
 /// Whether this item asks for the same as one of `tried`.
 fn repeats(items: &[OptionTarget], tried: &[usize], item: &OptionTarget) -> bool {
@@ -354,15 +387,48 @@ fn decide(
     items: &[OptionTarget],
     mode: RouteMode,
     counts: &crate::session_routes::Counts,
+    may: impl FnMut(&OptionTarget) -> bool,
+) -> RouteDecision {
+    decide_effective(proxy, items, mode, counts, None, may)
+}
+
+fn decide_effective(
+    proxy: &Proxy,
+    items: &[OptionTarget],
+    mode: RouteMode,
+    counts: &crate::session_routes::Counts,
+    effective: Option<&Effective>,
     mut may: impl FnMut(&OptionTarget) -> bool,
 ) -> RouteDecision {
-    let (mut candidates, snapshots, at) = assessable(proxy, items);
+    let (mut candidates, snapshots, at) = assessable(proxy, items, effective);
     for (item, candidate) in items.iter().zip(&mut candidates) {
         if !may(item) {
             candidate.billing = BillingEligibility::Excluded;
         }
     }
-    route_policy::select_route(mode, &candidates, &snapshots, counts, at)
+    select(mode, items, &candidates, &snapshots, counts, at, effective)
+}
+
+fn select(
+    mode: RouteMode,
+    items: &[OptionTarget],
+    candidates: &[Candidate],
+    snapshots: &[QuotaSnapshot],
+    counts: &crate::session_routes::Counts,
+    at: SystemTime,
+    effective: Option<&Effective>,
+) -> RouteDecision {
+    match effective {
+        Some(policy) => route_policy::select_effective(
+            policy,
+            candidates,
+            snapshots,
+            items.iter().map(|item| item.index),
+            counts,
+            at,
+        ),
+        None => route_policy::select_route(mode, candidates, snapshots, counts, at),
+    }
 }
 /// The target whose turn it is in `spread` mode, else the decision's choice.
 fn spread_choice(
@@ -452,6 +518,7 @@ struct Prepared<'a> {
     excluded: Vec<(usize, &'a RouteTarget, &'static str)>,
     /// Why each target that cannot carry the request refuses it, for the client.
     refused: Vec<&'static str>,
+    policy: Option<Effective>,
 }
 
 fn prepare<'a>(
@@ -465,6 +532,7 @@ fn prepare<'a>(
         items: vec![],
         excluded: vec![],
         refused: vec![],
+        policy: Effective::resolve(settings, name, mode),
     };
     let Some(route) = settings.routes.get(name) else {
         return prepared;
@@ -515,6 +583,12 @@ impl DecisionCause {
             // List position does not explain a weighted turn.
             RouteMode::Spread => Self::Weighted,
             _ if skipped_content => Self::Content,
+            _ if decision.assessments[..i]
+                .iter()
+                .any(|a| a.reason == "reserve_protected") =>
+            {
+                Self::ReserveProtected
+            }
             _ if decision.assessments[..i]
                 .iter()
                 .any(|a| a.class == Classification::Exhausted) =>
@@ -751,6 +825,16 @@ fn native_account(
 pub(crate) fn retry_status(status: u16) -> bool {
     matches!(status, 429 | 500 | 502 | 503 | 504 | 529)
 }
+#[derive(Clone)]
+struct ConfirmedExhaustion;
+
+/// The choice stopped being eligible before it was sent. Initial eligibility
+/// rules govern re-selection, rather than retry triggers for upstream errors.
+#[derive(Clone)]
+struct FreshPolicyRejection {
+    reserve: bool,
+}
+
 fn upstream_error(err: HostedError) -> Response {
     // Credential, configuration and unreadable-response failures must not move
     // the request, even where they are reported to the client as a 502.
@@ -785,10 +869,57 @@ fn upstream_error(err: HostedError) -> Response {
     };
     let mut response = error(status, message);
     retry_after(&mut response, retry_at, SystemTime::now());
+    if matches!(err, HostedError::Exhausted { .. }) {
+        response.extensions_mut().insert(ConfirmedExhaustion);
+    }
     if no_fallback {
         response.extensions_mut().insert(crate::routing::NoFallback);
     }
     response
+}
+
+fn can_switch(
+    proxy: &Proxy,
+    item: &OptionTarget,
+    response: &Response,
+    policy: Option<&Effective>,
+) -> bool {
+    if response
+        .extensions()
+        .get::<FreshPolicyRejection>()
+        .is_some()
+    {
+        return true;
+    }
+    if !crate::routing::retryable(response) {
+        return false;
+    }
+    let Some(policy) = policy else {
+        return true;
+    };
+    let trigger = if response.status() == StatusCode::TOO_MANY_REQUESTS {
+        let now = SystemTime::now();
+        let usage = current(proxy, item, &item.spec.model, now);
+        if response.extensions().get::<ConfirmedExhaustion>().is_some()
+            || matches!(permits(item, &usage, now), Err(Refusal::Spent))
+            || route_policy::assess(
+                &item.candidate,
+                Some(&usage.0),
+                &Default::default(),
+                RouteMode::Default,
+                now,
+            )
+            .class
+                == Classification::Exhausted
+        {
+            SwitchTrigger::ConfirmedExhaustion
+        } else {
+            SwitchTrigger::RateLimited
+        }
+    } else {
+        SwitchTrigger::RetryableOutage
+    };
+    policy.selection.switch_on.value.contains(&trigger)
 }
 fn session_identity(headers: &HeaderMap) -> Result<SessionKey, ()> {
     if headers.get_all("x-rproxy-session").iter().count() != 1
@@ -1134,6 +1265,18 @@ fn native_rejection(response: &Response) -> bool {
             .get::<crate::routing::NoFallback>()
             .is_some()
 }
+
+#[derive(Clone, Copy)]
+enum FirstSend<'a> {
+    Legacy,
+    Saving,
+    Intelligent {
+        policy: &'a Effective,
+        sessions: &'a SessionRoutes,
+        key: &'a SessionKey,
+    },
+}
+
 /// The response for the client, and whether it is a definitive rejection. `None`
 /// when a native target resolves to a model already tried on this account.
 async fn dispatch(
@@ -1143,7 +1286,7 @@ async fn dispatch(
     headers: &HeaderMap,
     payload: Map<String, Value>,
     attempts: &mut HashMap<String, Vec<String>>,
-    new_saving: bool,
+    first_send: FirstSend<'_>,
 ) -> Option<(Response, bool)> {
     let account = &item.candidate.reservation_account;
     let mut model = item.spec.model.clone();
@@ -1221,24 +1364,63 @@ async fn dispatch(
         }
     }
     let now = SystemTime::now();
-    let usage = current(proxy, item, &model, now);
+    let mut usage = current(proxy, item, &model, now);
     if let Err(refusal) = permits(item, &usage, now) {
-        return Some((refused_by(proxy, item, RouteMode::Default, refusal), true));
+        let mut response = refused_by(proxy, item, RouteMode::Default, refusal);
+        if matches!(first_send, FirstSend::Intelligent { .. }) {
+            response
+                .extensions_mut()
+                .insert(FreshPolicyRejection { reserve: false });
+        }
+        return Some((response, true));
     }
-    // A readiness probe can outlast the remaining included allowance. Only
-    // a new identified saving session requires a healthy target at send time.
-    if new_saving {
-        let mut candidate = item.candidate.clone();
-        candidate.model.clone_from(&model);
-        let state = route_policy::assess(
-            &candidate,
-            Some(&usage.0),
-            &Default::default(),
-            RouteMode::Saving,
-            now,
-        );
-        if state.class != Classification::Healthy {
-            return Some((target_not_ready(), true));
+    // Readiness and auto-model resolution may have outlasted the quota sample.
+    // The chosen target already holds a reservation. Exclude its own grant
+    // because the assessor estimates this session's usage separately.
+    match first_send {
+        FirstSend::Legacy => {}
+        FirstSend::Saving => {
+            let mut candidate = item.candidate.clone();
+            candidate.model.clone_from(&model);
+            let state = route_policy::assess(
+                &candidate,
+                Some(&usage.0),
+                &Default::default(),
+                RouteMode::Saving,
+                now,
+            );
+            if state.class != Classification::Healthy {
+                return Some((target_not_ready(), true));
+            }
+        }
+        FirstSend::Intelligent {
+            policy,
+            sessions,
+            key,
+        } => {
+            mark_stale_native_quota(proxy, item, &model, &mut usage.0, now);
+            let mut candidate = item.candidate.clone();
+            candidate.model.clone_from(&model);
+            let at = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+            let state = sessions.preview_start(key, at, |counts| {
+                route_policy::assess_configured(
+                    policy, item.index, &candidate, &usage.0, counts, now,
+                )
+            });
+            if matches!(
+                state.class,
+                Classification::Excluded | Classification::Exhausted
+            ) {
+                let mut response = if state.class == Classification::Exhausted {
+                    refused_by(proxy, item, RouteMode::Intelligent, Refusal::Spent)
+                } else {
+                    no_eligible_route()
+                };
+                response.extensions_mut().insert(FreshPolicyRejection {
+                    reserve: state.reason == "reserve_protected",
+                });
+                return Some((response, true));
+            }
         }
     }
     if item.provider == ConnectionProvider::Meridian {
@@ -1290,10 +1472,11 @@ fn next_target(
     mode: RouteMode,
     counts: &crate::session_routes::Counts,
     tried: &[usize],
+    effective: Option<&Effective>,
     may: impl Fn(&OptionTarget) -> bool,
 ) -> Option<usize> {
     let left = |item: &OptionTarget| !repeats(items, tried, item) && may(item);
-    decide(proxy, items, mode, counts, left).selected
+    decide_effective(proxy, items, mode, counts, effective, left).selected
 }
 /// Where the history of an unbound request may be sent.
 struct History<'a> {
@@ -1567,8 +1750,8 @@ pub async fn inference(
     let mut content_skip = None;
     // Targets left out only for now, as (position, provider).
     let mut waiting: Vec<(usize, ConnectionProvider)> = vec![];
-    let (mode, mut items) = match bound_to {
-        Some((mode, item)) if holds => (mode, vec![item]),
+    let (mode, mut items, effective) = match bound_to {
+        Some((mode, item)) if holds => (mode, vec![item], None),
         observed => {
             let mode = if session.is_some() {
                 configured_mode
@@ -1599,7 +1782,7 @@ pub async fn inference(
                     items.push(item);
                 }
             }
-            (mode, items)
+            (mode, items, prepared.policy)
         }
     };
     let configured = settings
@@ -1619,7 +1802,17 @@ pub async fn inference(
     }
     let chosen = |decision: &RouteDecision, i, item: &OptionTarget| {
         let skipped = content_skip.is_some_and(|index| index < item.index);
-        DecisionCause::selected(mode, decision, i, skipped)
+        let cause = DecisionCause::selected(mode, decision, i, skipped);
+        if matches!(
+            cause,
+            DecisionCause::Healthy | DecisionCause::Tight | DecisionCause::Unknown
+        ) && effective.as_ref().is_some_and(|policy| {
+            policy.selection.strategy.value == crate::settings::Strategy::Ordered
+        }) {
+            DecisionCause::Ordered
+        } else {
+            cause
+        }
     };
     let mut attempts = HashMap::new();
     let Some(session) = session else {
@@ -1705,12 +1898,12 @@ pub async fn inference(
             headers,
             payload.clone(),
             &mut attempts,
-            false,
+            FirstSend::Legacy,
         )
         .await
         .expect("first attempt");
         while !pinned && crate::routing::retryable(&response) {
-            let Some(next) = next_target(proxy, &items, mode, &none, &tried, may) else {
+            let Some(next) = next_target(proxy, &items, mode, &none, &tried, None, may) else {
                 break;
             };
             tried.push(next);
@@ -1721,7 +1914,7 @@ pub async fn inference(
                 headers,
                 payload.clone(),
                 &mut attempts,
-                false,
+                FirstSend::Legacy,
             )
             .await
             {
@@ -1794,7 +1987,8 @@ pub async fn inference(
             }
             created = true;
             let listed = |item: &OptionTarget| !repeats(&items, &unlisted, item);
-            let decision = decide(proxy, &items, mode, counts, listed);
+            let decision =
+                decide_effective(proxy, &items, mode, counts, effective.as_ref(), listed);
             let i = spread_choice(&items, &decision, |pool| proxy.spread.pick(name, pool));
             none_usable = i.is_none();
             let i = i?;
@@ -1817,7 +2011,19 @@ pub async fn inference(
     let _guard = (!binding.committed).then_some(guard);
     let mut tried = unlisted;
     tried.push(i);
-    let new_saving = created && mode == RouteMode::Saving;
+    let first_send = if !created {
+        FirstSend::Legacy
+    } else if let Some(policy) = effective.as_ref() {
+        FirstSend::Intelligent {
+            policy,
+            sessions,
+            key: &key,
+        }
+    } else if mode == RouteMode::Saving {
+        FirstSend::Saving
+    } else {
+        FirstSend::Legacy
+    };
     let (mut response, mut rejected) = dispatch(
         proxy,
         &items[i],
@@ -1825,19 +2031,22 @@ pub async fn inference(
         headers,
         payload.clone(),
         &mut attempts,
-        new_saving,
+        first_send,
     )
     .await
     .expect("first attempt");
     // Only the request that created the binding may move it, and only before
     // any output reaches the client.
-    while created && mode != RouteMode::Pinned && crate::routing::retryable(&response) {
+    while created
+        && mode != RouteMode::Pinned
+        && can_switch(proxy, &items[i], &response, effective.as_ref())
+    {
         let mut next = None;
         let replaced = sessions.replace_failed_start(&key, now(), |counts| {
             let may = |item: &OptionTarget| {
                 portability::portable(payload, item.provider == items[i].provider)
             };
-            let n = next_target(proxy, &items, mode, counts, &tried, may)?;
+            let n = next_target(proxy, &items, mode, counts, &tried, effective.as_ref(), may)?;
             next = Some(n);
             Some((session_target(&items[n]), grants(&items[n])))
         });
@@ -1852,11 +2061,19 @@ pub async fn inference(
             headers,
             payload.clone(),
             &mut attempts,
-            new_saving,
+            first_send,
         )
         .await
         {
-            cause = DecisionCause::retry(&response);
+            cause = if response
+                .extensions()
+                .get::<FreshPolicyRejection>()
+                .is_some_and(|r| r.reserve)
+            {
+                DecisionCause::ReserveProtected
+            } else {
+                DecisionCause::retry(&response)
+            };
             i = next;
             (response, rejected) = reply;
         } else {
@@ -2017,11 +2234,18 @@ pub async fn explain(State(proxy): State<Proxy>, uri: Uri) -> impl IntoResponse 
         body: None,
     };
     let Prepared {
-        items, excluded, ..
+        items,
+        excluded,
+        policy,
+        ..
     } = prepare(&proxy, &settings, alias, mode, requirements);
-    let (decision, selected, _) = preview(&proxy, alias, mode, &items);
+    let (decision, selected, _) = preview_with_policy(&proxy, alias, mode, &items, policy.as_ref());
     let mut rows: Vec<_> = items.iter().zip(&decision.assessments).map(|(item, assessment)| {
-        let freshness = item.snapshot.freshness;
+        let freshness = if policy.is_some() {
+            assessment.quota_freshness.unwrap_or(item.snapshot.freshness)
+        } else {
+            item.snapshot.freshness
+        };
         let reason = if assessment.reason == "unknown_quota" && freshness == Freshness::Stale {
             "stale_quota"
         } else if assessment.reason == "unknown_quota" && item.note == Some(NO_BUDGET) {
@@ -2038,36 +2262,54 @@ pub async fn explain(State(proxy): State<Proxy>, uri: Uri) -> impl IntoResponse 
         if let Some(note) = item.note.filter(|note| *note != NO_BUDGET) {
             row["usage"] = note.into();
         }
+        if policy.is_some() {
+            if let Some(connection) = settings.connections.get(&item.spec.connection) {
+                row["model_provider"] = connection.logical_provider(&item.spec.model).as_str().into();
+            }
+            row["reserve_windows"] = json!(assessment.reserve_windows);
+            if let Some(rule) = &assessment.uncertainty {
+                row["uncertainty_policy"] = json!(rule);
+            }
+        }
         row
     }).collect();
     for (index, spec, reason) in excluded {
-        rows.insert(
-            index,
-            json!({
-                "connection": spec.connection, "model": spec.model, "effort": spec.effort,
-                "classification": "excluded", "reason": reason, "quota_freshness": "unavailable",
-                "limiting_buckets": [],
-            }),
-        );
+        let mut row = json!({
+            "connection": spec.connection, "model": spec.model, "effort": spec.effort,
+            "classification": "excluded", "reason": reason, "quota_freshness": "unavailable",
+            "limiting_buckets": [],
+        });
+        if policy.is_some()
+            && let Some(connection) = settings.connections.get(&spec.connection)
+        {
+            row["model_provider"] = connection.logical_provider(&spec.model).as_str().into();
+        }
+        rows.insert(index, row);
     }
-    Json(
-        json!({"alias":alias,"mode":mode_name(mode),"decision":selected.map(|i| json!({"connection":items[i].spec.connection,"model":items[i].spec.model})).unwrap_or(Value::Null),"candidates":rows}),
-    )
+    let mut result = json!({"alias":alias,"mode":mode_name(mode),"decision":selected.map(|i| json!({"connection":items[i].spec.connection,"model":items[i].spec.model})).unwrap_or(Value::Null),"candidates":rows});
+    if let Some(policy) = policy {
+        result["policy_context"] = json!(policy);
+    }
+    Json(result)
 }
 
 /// Predict a new coding session without reserving quota or taking a spread turn.
-fn preview(
+fn preview_with_policy(
     proxy: &Proxy,
     alias: &str,
     mode: RouteMode,
     items: &[OptionTarget],
+    effective: Option<&Effective>,
 ) -> (RouteDecision, Option<usize>, bool) {
-    let (candidates, snapshots, at) = assessable(proxy, items);
+    let (candidates, snapshots, at) = assessable(proxy, items, effective);
     let decide = |counts: &crate::session_routes::Counts| {
-        route_policy::select_route(mode, &candidates, &snapshots, counts, at)
+        select(mode, items, &candidates, &snapshots, counts, at, effective)
     };
     let decision = if let Some(sessions) = &proxy.sessions {
-        sessions.preview(now(), decide)
+        sessions.preview(
+            at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
+            decide,
+        )
     } else {
         decide(&Default::default())
     };
@@ -2076,149 +2318,8 @@ fn preview(
     (decision, selected, stale)
 }
 
-pub(crate) fn dashboard(
-    proxy: &Proxy,
-    settings: &Settings,
-    now: SystemTime,
-) -> dashboard::Dashboard {
-    let mut connections_by_provider: BTreeMap<&str, Vec<dashboard::Connection>> = BTreeMap::new();
-    for (name, connection) in &settings.connections {
-        let group = connections_by_provider
-            .entry(provider_name(connection.provider))
-            .or_default();
-        if group.len() == dashboard::MAX_CONNECTIONS {
-            continue;
-        }
-        let usage = connection_usage(proxy, settings, name, connection, now, true);
-        let windows: Vec<_> = usage
-            .buckets
-            .iter()
-            .filter(|(bucket, _)| bucket.id != crate::meridian_usage::CREDITS)
-            .take(dashboard::MAX_WINDOWS)
-            .map(|(bucket, serves)| {
-                let mut window = crate::status::usage::window(bucket, now).0;
-                window.serves = serves.map(str::to_owned);
-                window
-            })
-            .collect();
-        let observed_at_ms = windows
-            .iter()
-            .filter_map(|window| window.observed_at_ms)
-            .min();
-        let freshness = if observed_at_ms.is_none() || usage.state == "unknown" {
-            "unavailable"
-        } else if usage.state == "stale" || windows.iter().any(|window| window.freshness == "stale")
-        {
-            "stale"
-        } else {
-            "fresh"
-        };
-        group.push(dashboard::Connection {
-            freshness: freshness.into(),
-            observed_at_ms,
-            windows,
-            serves: usage.serves,
-            plans: usage.plans,
-            blocked: (usage.state == "exhausted").then_some(true),
-            resets_at_ms: usage
-                .reset
-                .and_then(|reset| reset.as_millis().try_into().ok()),
-        });
-    }
-    let providers = connections_by_provider
-        .into_iter()
-        .map(|(provider, connections)| dashboard::Provider {
-            provider: provider.into(),
-            connections,
-        })
-        .collect();
-    let target_view = |provider, model: &str, effort: Option<&str>| dashboard::Target {
-        provider: match provider {
-            ConnectionProvider::Meridian if crate::settings::is_gpt(model) => "chatgpt",
-            ConnectionProvider::Meridian => "claude",
-            _ => provider_name(provider),
-        }
-        .into(),
-        model: labels::model(model).into(),
-        effort: effort.and_then(dashboard::effort).map(str::to_owned),
-    };
-    let mut profiles: Vec<_> = dashboard::PROFILES
-        .into_iter()
-        .filter_map(|profile| {
-            let routes: Vec<_> = dashboard::TIERS
-                .into_iter()
-                .filter_map(|tier| {
-                    let alias = if profile == "default" {
-                        tier.into()
-                    } else {
-                        format!("{profile}-{tier}")
-                    };
-                    let route = settings.routes.get(&alias)?;
-                    if route.targets.is_empty() {
-                        return None;
-                    }
-                    let mode = settings.effective_mode(&alias, None);
-                    let requirements = Requirements {
-                        protocol: if settings.speaks_messages(&alias) {
-                            Protocol::Messages
-                        } else {
-                            Protocol::Responses
-                        },
-                        tools: true,
-                        binding: None,
-                        body: None,
-                    };
-                    let Prepared { items, .. } =
-                        prepare(proxy, settings, &alias, mode, requirements);
-                    let (_, selected, forecast_stale) = preview(proxy, &alias, mode, &items);
-                    let next = selected.map(|i| {
-                        let item = &items[i];
-                        target_view(item.provider, &item.spec.model, item.spec.effort.as_deref())
-                    });
-                    let configured =
-                        route
-                            .for_mode(mode)
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(index, spec)| {
-                                let connection = settings.connections.get(&spec.connection)?;
-                                Some((index, spec, connection.provider))
-                            });
-                    let next_position = selected.and_then(|selected| {
-                        configured
-                            .clone()
-                            .position(|(index, _, _)| index == items[selected].index)
-                    });
-                    let targets = configured
-                        .take(dashboard::MAX_TARGETS)
-                        .map(|(_, spec, provider)| {
-                            target_view(provider, &spec.model, spec.effort.as_deref())
-                        })
-                        .collect();
-                    Some(dashboard::Route {
-                        tier: tier.into(),
-                        mode: mode_name(mode).into(),
-                        next,
-                        next_position,
-                        forecast_stale,
-                        targets,
-                    })
-                })
-                .collect();
-            (!routes.is_empty()).then_some(dashboard::Profile {
-                name: profile.into(),
-                routes,
-            })
-        })
-        .collect();
-    if profiles.iter().any(|profile| profile.name != "default") {
-        profiles.retain(|profile| profile.name != "default");
-    }
-    dashboard::Dashboard {
-        providers,
-        profiles,
-    }
-}
+mod dashboard_projection;
+pub(crate) use dashboard_projection::dashboard;
 
 /// The cached usage of every connection. Reads nothing from a provider, and names no account.
 pub async fn quota(State(proxy): State<Proxy>) -> Response {
@@ -2232,7 +2333,7 @@ pub async fn quota(State(proxy): State<Proxy>) -> Response {
     let now = SystemTime::now();
     let rows: Vec<_> = (settings.connections.iter())
         .map(|(name, connection)| {
-            let usage = connection_usage(&proxy, &settings, name, connection, now, false);
+            let usage = connection_usage(&proxy, &settings, name, connection, now);
             let windows: Vec<_> = usage
                 .buckets
                 .iter()
@@ -2260,8 +2361,6 @@ struct ConnectionUsage {
     note: Option<&'static str>,
     reset: Option<std::time::Duration>,
     buckets: Vec<(QuotaBucket, Option<&'static str>)>,
-    plans: dashboard::Plans,
-    serves: Vec<String>,
 }
 
 fn connection_usage(
@@ -2270,7 +2369,6 @@ fn connection_usage(
     name: &str,
     connection: &Connection,
     now: SystemTime,
-    tag_meridian_windows: bool,
 ) -> ConnectionUsage {
     let uses: Vec<_> = (settings.routes.values())
         .flat_map(|route| route.all_targets().map(move |target| (route, target)))
@@ -2280,8 +2378,6 @@ fn connection_usage(
     let mut buckets = vec![];
     let mut unread: Option<Unread> = None;
     let mut block = None;
-    let mut plans = dashboard::Plans::default();
-    let mut providers = Vec::new();
     let mut add = |windows: Vec<QuotaBucket>, freshness, serves| {
         states.push(usage_state(freshness));
         buckets.extend(windows.into_iter().map(|b| (b, serves)));
@@ -2299,21 +2395,10 @@ fn connection_usage(
                 })
                 .collect();
             for &chatgpt in &kinds {
-                // The menu bar groups native allowances by the provider they serve.
                 let kind = if chatgpt { "chatgpt" } else { "claude" };
-                let grouped =
-                    tag_meridian_windows && connection.provider == ConnectionProvider::Meridian;
-                if grouped {
-                    providers.push(kind.to_owned());
-                }
-                let serves = (kinds.len() > 1 || grouped).then_some(kind);
+                let serves = (kinds.len() > 1).then_some(kind);
                 match (proxy.providers).native_windows(connection, chatgpt, now) {
-                    Ok((seen, problem, plan)) => {
-                        if chatgpt {
-                            plans.chatgpt = plan.map(str::to_owned);
-                        } else {
-                            plans.claude = plan.map(str::to_owned);
-                        }
+                    Ok((seen, problem)) => {
                         add(seen.buckets, seen.freshness, serves);
                         if seen.freshness != Freshness::Fresh && problem.is_some() {
                             unread = unread.or(Some(("unknown_quota", problem)));
@@ -2370,8 +2455,6 @@ fn connection_usage(
         note: usage.flatten(),
         reset,
         buckets,
-        plans,
-        serves: providers,
     }
 }
 
@@ -2408,6 +2491,10 @@ mod tests {
                         reason: "fixture",
                         limiting_buckets: vec![],
                         reset_at: None,
+                        fallback_only: false,
+                        reserve_windows: vec![],
+                        uncertainty: None,
+                        quota_freshness: None,
                     })
                     .collect(),
             };

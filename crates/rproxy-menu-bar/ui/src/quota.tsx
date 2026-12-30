@@ -1,21 +1,8 @@
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "@/components/ui/accordion"
 import { Card } from "@/components/ui/card"
-import { ageLabel, localTime, providerLabel } from "@/labels"
-import type { NativeProvider, PanelView, ProviderQuota, QuotaReading, Usage, UsageWindow } from "@/status"
+import { ageLabel, localTime, percent, providerLabel, windowLabels } from "@/labels"
+import type { NativeProvider, PanelView, ProviderQuota, QuotaReading, Usage } from "@/status"
 import "./quota.css"
-
-const windowLabels: Record<UsageWindow["kind"], string> = {
-  five_hour: "Five hours",
-  weekly: "Weekly",
-  weekly_family: "Weekly model family",
-  monthly: "Monthly",
-  key_limit: "Provider key limit",
-  budget: "Local budget estimate",
-  session: "Session",
-  rolling: "Rolling",
-  balance: "Balance",
-  unknown: "Unknown window",
-}
 
 const modelQuotaLabels = {
   claude: "Claude",
@@ -29,10 +16,6 @@ const freshnessLabels = {
   unknown: "Unknown",
   unavailable: "Unavailable",
   inapplicable: "Not applicable",
-}
-
-function percent(remaining: number) {
-  return remaining.toLocaleString(undefined, { maximumFractionDigits: 2 }) + "%"
 }
 
 function groupLegacyQuota(targets: NonNullable<PanelView["quota"]>["targets"]): ProviderQuota[] {
@@ -101,9 +84,9 @@ function quotaGroups(providers: ProviderQuota[]) {
         for (const group of modelGroups) {
           const { id } = group
           const windows = connection.windows.filter(({ serves }) => (serves ?? "unidentified") === id)
-          const hasLegacyWarning = id === "unidentified" && !connection.windows.length &&
-            (connection.waiting_for_usage || connection.blocked)
-          if (windows.length || hasLegacyWarning) {
+          const unidentified = id === "unidentified" && !connection.windows.length &&
+            !connection.serves?.length && !connection.plans?.claude && !connection.plans?.chatgpt
+          if (windows.length || unidentified) {
             group.connections.push({ ...connection, windows })
           } else if (isNativeProvider(id) && (connection.serves?.includes(id) || planFor(id, connection))) {
             group.connections.push({ ...connection, windows, freshness: "unavailable", observed_at_ms: null })
@@ -128,6 +111,9 @@ function weeklySummary({ id, connections }: QuotaGroup, legacy: boolean, lastKno
     freshness === "fresh" || freshness === "stale" || windows.length > 0,
   )) {
     return "Last known"
+  }
+  if (!legacy && connections.length > 1) {
+    return `${connections.length} connections`
   }
 
   const nativeProvider = isNativeProvider(id)
@@ -177,6 +163,7 @@ function QuotaWindows({
       {!connection.windows.length && (
         <p>{connection.freshness === "unavailable" ? `Quota ${reading(connection).toLowerCase()}` : reading(connection)}</p>
       )}
+      {connection.meridian_required && <p>Verify a Meridian ChatGPT seat to display quota.</p>}
       {connection.windows.map((window, index) => (
         <div className="quota-window" key={index}>
           <span>{windowLabels[window.kind]}</span>
