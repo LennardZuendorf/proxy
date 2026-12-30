@@ -34,7 +34,8 @@ tool results reach the provider that answers**, including a fallback.
 
 ## Install
 
-Proxy runs on macOS 15 or later and on Linux with glibc 2.39 or later, on arm64 and x86_64.
+Packaged releases support macOS 15 or later on Apple Silicon and Linux with
+glibc 2.39 or later on arm64 and x86_64.
 
 Homebrew installs the `rproxy` command and Node.js for Meridian setup.
 
@@ -42,7 +43,7 @@ Homebrew installs the `rproxy` command and Node.js for Meridian setup.
 brew install LennardZuendorf/tap/rproxy
 ```
 
-On a Mac, the cask adds the [menu bar app](#menu-bar-app) and installs `rproxy` with it:
+On Apple Silicon Macs, the cask adds the [menu bar app](#menu-bar-app) and installs `rproxy` with it:
 
 ```sh
 brew install --cask LennardZuendorf/tap/rproxy-ui

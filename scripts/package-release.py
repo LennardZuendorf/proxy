@@ -11,8 +11,8 @@ import sys
 import tarfile
 import tomllib
 
-TARGETS = ('aarch64-apple-darwin', 'x86_64-apple-darwin', 'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu')
-MAC_TARGETS = TARGETS[:2]
+MAC_TARGETS = ('aarch64-apple-darwin',)
+TARGETS = MAC_TARGETS + ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu')
 MEMBERS = ('rproxy', 'LICENSE', 'THIRD-PARTY-NOTICES.txt')
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 

@@ -18,7 +18,6 @@ verify_app() {
 command=$1 version=$2 target=$3
 case "$target" in
   aarch64-apple-darwin) arch=arm64 ;;
-  x86_64-apple-darwin) arch=x86_64 ;;
   *) echo "Unsupported menu bar target: $target" >&2; exit 1 ;;
 esac
 

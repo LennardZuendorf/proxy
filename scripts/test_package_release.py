@@ -6,7 +6,7 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / 'scripts/package-release.py'
-TARGETS = ['aarch64-apple-darwin', 'x86_64-apple-darwin', 'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu']
+TARGETS = ['aarch64-apple-darwin', 'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu']
 
 
 class ReleaseVersions(unittest.TestCase):
@@ -60,11 +60,14 @@ class Packaging(unittest.TestCase):
             dist = path / 'dist'
             for target in TARGETS:
                 subprocess.run(['python3', str(SCRIPT), 'package', '1.2.3', target, str(binary), str(license_file), str(notices), str(dist)], check=True)
-            for target in TARGETS[:2]:
-                (dist / f'rproxy-ui-1.2.3-{target}.dmg').write_bytes(b'image' + b'koly' + bytes(508))
+            dmg = dist / 'rproxy-ui-1.2.3-aarch64-apple-darwin.dmg'
+            dmg.write_bytes(b'image' + b'koly' + bytes(508))
             subprocess.run(['python3', str(SCRIPT), 'checksums', '1.2.3', str(dist)], check=True)
             subprocess.run(['python3', str(SCRIPT), 'verify', '1.2.3', str(dist)], check=True)
-            dmg = dist / 'rproxy-ui-1.2.3-aarch64-apple-darwin.dmg'
+            intel_dmg = dist / 'rproxy-ui-1.2.3-x86_64-apple-darwin.dmg'
+            shutil.copyfile(dmg, intel_dmg)
+            self.assertNotEqual(subprocess.run(['python3', str(SCRIPT), 'verify', '1.2.3', str(dist)]).returncode, 0)
+            intel_dmg.unlink()
             original = dmg.read_bytes()
             dmg.write_bytes(b'changed' + original[-512:])
             self.assertNotEqual(subprocess.run(['python3', str(SCRIPT), 'verify', '1.2.3', str(dist)]).returncode, 0)
