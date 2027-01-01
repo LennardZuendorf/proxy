@@ -202,7 +202,7 @@ export function QuotaStatus({ view }: { view: PanelView }) {
   }
 
   return (
-    <Card className="quota" aria-label="Provider quota">
+    <Card className="quota" role="region" aria-label="Provider quota">
       <div className="heading">
         <h2>Provider quota</h2>
         <small>Weekly remaining</small>
@@ -210,12 +210,12 @@ export function QuotaStatus({ view }: { view: PanelView }) {
       {!dashboard && quota?.truncated && <p>Partial list</p>}
       {lastKnown && <p>Last known usage. Waiting for an update.</p>}
       {groups.length ? (
-        <Accordion type="multiple">
+        <Accordion multiple>
           {groups.map((group) => {
             const { id, connections } = group
             const readingType = dashboard ? "Connection" : "Reading"
             return (
-              <AccordionItem key={id} value={id}>
+              <AccordionItem key={id} value={id} data-panel-item={`quota:${id}`}>
                 <AccordionTrigger className="row">
                   <span className="summary">
                     <strong>{groupLabel(group)}</strong>

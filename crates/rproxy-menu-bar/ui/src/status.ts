@@ -67,6 +67,7 @@ export type PanelView = {
   freshness: Freshness
   age_ms: number | null
   last_known: boolean
+  last_service?: Service
   observed_at_ms: number | null
   last_failure: { code: FailureCode; at_ms: number | null } | null
   history_available: boolean
@@ -82,6 +83,8 @@ export type PanelView = {
   pending: Action | null
   feedback?: { kind: "success" | "error"; message: string }
 }
+
+export type PanelUpdate = { type: "opened" | "status"; revision: string; model: PanelView }
 
 type Channel<T> = { onmessage: (value: T) => void }
 type TauriCore = {

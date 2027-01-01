@@ -79,7 +79,7 @@ function TierRoute({
   const presetLabel = preset ? presetLabels[preset] : undefined
 
   return (
-    <AccordionItem value={tierLabel}>
+    <AccordionItem value={tierLabel} data-panel-item={`tier:${tier}:${ordinal ?? ""}`}>
       <AccordionTrigger className="row profile-route">
         <span className="profile-route-summary">
           <span>
@@ -133,13 +133,13 @@ export function ProfileRoutes({ view }: { view: PanelView }) {
   const [selectedKey, setSelectedKey] = useState(() => fallback && profileKey(fallback))
   const selected = profiles?.find((profile) => profileKey(profile) === selectedKey) ?? fallback
   const key = selected && profileKey(selected)
-  if (selectedKey !== key) setSelectedKey(key)
+  if (key && selectedKey !== key) setSelectedKey(key)
 
   const forecastAvailable = view.service === "running" && view.freshness === "fresh" && !view.last_known
-  const forecastLabel = view.freshness === "stale"
-    ? "Stale forecast"
-    : view.last_known
-      ? "Last known setup"
+  const forecastLabel = view.last_known
+    ? "Last known setup"
+    : view.freshness === "stale"
+      ? "Stale forecast"
       : forecastAvailable
         ? "Next identified coding session"
         : "Forecast unavailable"
@@ -157,7 +157,7 @@ export function ProfileRoutes({ view }: { view: PanelView }) {
             <fieldset className="profile-picker">
               <legend className="sr-only">Routing profile</legend>
               {profiles.map((profile) => (
-                <label key={profileKey(profile)}>
+                <label key={profileKey(profile)} data-panel-item={`profile:${profileKey(profile)}`}>
                   <input
                     className="sr-only"
                     type="radio"
@@ -173,7 +173,7 @@ export function ProfileRoutes({ view }: { view: PanelView }) {
             <h3 className="profile-name">{profileLabel(selected)}</h3>
           )}
           {!selected.routes.length && <p className="profile-empty">No routes configured in this profile.</p>}
-          <Accordion key={key} type="multiple" className="profile-routes">
+          <Accordion key={key} multiple className="profile-routes">
             {selected.routes.map((route) => (
               <TierRoute key={`${route.tier}-${route.ordinal ?? ""}`} route={route} forecastAvailable={forecastAvailable} />
             ))}

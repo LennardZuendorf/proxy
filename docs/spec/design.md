@@ -1,9 +1,17 @@
 ---
 type: hub
-updated: 2026-12-28
+updated: 2027-01-01
 ---
 
 # Design
+
+## Menu bar layout
+
+The macOS accessories share a 416 pt preferred width. Fit the height to the content and the active display. Keep the header and footer visible while the grouped body scrolls. On unusually short screens every control must remain reachable. Use 12 px horizontal insets, 8 px between cards, a 17 px title, 13 px body, 12 px secondary text and controls at least 32 px high.
+
+Use the shadcn/ui Base UI preset (base-nova) for shared buttons and accordions. Use a 22 pt monochrome menu bar template and a 34 px header tile. Compare the painted edges and weight of the normal templates at 1× and 2×. Place source and freshness beneath the title and the outcome at the right. Reserve green for current success. Keep focus, scroll position and expanded rows stable during refresh. Escape dismisses the panel and returns keyboard focus to the menu bar. Quitting exits only the accessory.
+
+Use **rproxy** and **Quit rproxy**. Keep service lifecycle actions separate from quitting. A stale or last-known running observation must remain visibly historical.
 
 ## Clients
 

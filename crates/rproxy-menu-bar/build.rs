@@ -4,6 +4,7 @@ fn main() {
         tauri_build::AppManifest::new().commands(&[
             "subscribe_status",
             "dismiss_status",
+            "fit_status",
             "request_action",
             "quit_menu_bar",
         ]),

@@ -6,7 +6,7 @@ A macOS accessory for rproxy that shows service health, routing decisions and re
 
 Click the rproxy glyph to see service health, provider quota and the expected targets for a new coding session. Quota shows Claude and ChatGPT under their provider names even though both use Meridian. A verified seat is counted once, and separate accounts retain separate readings. Expand a provider to see quota windows and reset times. Switch routing profiles to see each tier's preset, expected model and effort. Expand a tier to see its configured targets, forecast reason and reserve source. Edit policies with `rproxy policy setup`.
 
-Use Start, Stop and Restart to control the service. Close UI closes the accessory. A lifecycle command already started can finish after the app exits.
+Use Start, Stop and Restart to control the service. Choose **Quit rproxy** to exit the accessory while leaving the service running. Escape dismisses the panel and keeps the menu bar icon. A lifecycle command already started can finish after the app exits.
 
 ### CLI integration
 
@@ -16,7 +16,7 @@ Opening the panel runs `rproxy status --json`. It polls every five seconds while
 
 ## Develop
 
-The accessory uses a native AppKit status item and a Tauri WebView that bundles React and shadcn/ui. Build the app from a full checkout. The adapter shares the CLI’s display labels and quota format without linking the server.
+The accessory uses a native AppKit status item and a Tauri WebView that bundles React and shadcn/ui components built on Base UI. Build the app from a full checkout. The adapter shares the CLI’s display labels and quota format without linking the server.
 
 ### Build locally
 

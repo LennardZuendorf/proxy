@@ -21,6 +21,7 @@ if [ "${MENU:-true}" = true ]; then
   # The UI build type checks first; on macOS clippy also needs the bundle it writes.
   run npm --prefix crates/rproxy-menu-bar/ui ci --no-audit --no-fund
   run npm --prefix crates/rproxy-menu-bar/ui run build
+  run npm --prefix crates/rproxy-menu-bar/ui test
   run cargo clippy --manifest-path "$manifest" --locked --all-targets -- -D warnings
 fi
 
