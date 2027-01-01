@@ -33,3 +33,9 @@
 .routes .summary {
   justify-content: flex-start;
 }
+
+.service-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}

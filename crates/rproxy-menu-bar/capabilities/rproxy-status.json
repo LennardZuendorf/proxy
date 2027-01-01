@@ -5,6 +5,7 @@
   "permissions": [
     "allow-subscribe-status",
     "allow-dismiss-status",
+    "allow-fit-status",
     "allow-request-action",
     "allow-quit-menu-bar"
   ]

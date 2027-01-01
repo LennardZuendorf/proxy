@@ -12,16 +12,17 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSAccessibility, NSApplicationDidChangeScreenParametersNotification, NSEvent, NSEventMask,
-    NSEventModifierFlags, NSImage, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
-    NSWindowDidResignKeyNotification,
+    NSAccessibility, NSApplication, NSApplicationDidChangeScreenParametersNotification, NSEvent,
+    NSEventMask, NSEventModifierFlags, NSImage, NSStatusBar, NSStatusItem,
+    NSVariableStatusItemLength, NSWindowDidResignKeyNotification,
 };
 use objc2_foundation::{
     NSData, NSNotificationCenter, NSObjectProtocol, NSOperationQueue, NSSize, NSString,
 };
 use rproxy_menu_bar::{
     cli::Action,
-    controller::{Controller, PanelView},
+    controller::Controller,
+    display::{Display, PanelUpdate, UpdateKind},
 };
 use tauri::{
     ActivationPolicy, AppHandle, Manager, WindowEvent,
@@ -83,7 +84,8 @@ struct NativeStatus {
     item: Retained<NSStatusItem>,
     panel: Panel,
     controller: Controller,
-    subscriber: RefCell<Option<Channel<PanelView>>>,
+    subscriber: RefCell<Option<Channel<PanelUpdate>>>,
+    display: RefCell<Display>,
     poll: RefCell<Option<JoinHandle<()>>>,
     expiry: RefCell<Option<JoinHandle<()>>>,
     // NSControl does not own its target.
@@ -115,7 +117,7 @@ impl NativeStatus {
             let button = self.button()?;
             self.panel.open(&button)?;
             self.controller.set_visible(true);
-            self.publish();
+            self.publish(UpdateKind::Opened);
             refresh(self.app.clone(), &self.controller);
             let app = self.app.clone();
             let controller = self.controller.clone();
@@ -145,12 +147,15 @@ impl NativeStatus {
         self.schedule_expiry(None);
     }
 
-    fn publish(&self) {
+    fn publish(&self, kind: UpdateKind) {
         let mut subscriber = self.subscriber.borrow_mut();
         if let Some(channel) = subscriber.as_ref() {
             let view = self.controller.view();
             let fresh_for = view.fresh_for;
-            if channel.send(view).is_ok() {
+            if channel
+                .send(self.display.borrow_mut().update(kind, view))
+                .is_ok()
+            {
                 self.schedule_expiry(fresh_for);
             } else {
                 *subscriber = None;
@@ -182,6 +187,25 @@ fn with_status<T>(action: impl FnOnce(&NativeStatus) -> Result<T, String>) -> Re
 
 fn dismiss_panel() -> Result<(), String> {
     with_status(|status| status.dismiss().map_err(|error| error.to_string()))
+}
+
+fn dismiss_from_keyboard() -> Result<(), String> {
+    with_status(|status| {
+        let focused = status
+            .panel
+            .window
+            .is_focused()
+            .map_err(|error| error.to_string())?;
+        status.dismiss().map_err(|error| error.to_string())?;
+        if focused
+            && let Some(marker) = MainThreadMarker::new()
+            && NSApplication::sharedApplication(marker).isActive()
+            && let Ok(button) = status.button()
+        {
+            button.setAccessibilityFocused(true);
+        }
+        Ok(())
+    })
 }
 
 fn defer(action: impl Fn() + 'static) {
@@ -276,9 +300,14 @@ fn install_status(
             .and_then(|marker| key.window(marker))
             .is_some_and(|window| Retained::as_ptr(&window) as usize == native_id);
         if in_panel && key.keyCode() == 53 {
-            defer(|| {
-                let _ = dismiss_panel();
-            });
+            if !key.isARepeat() {
+                let generation = INPUT_GENERATION.with(Cell::get);
+                defer(move || {
+                    if INPUT_GENERATION.with(Cell::get) == generation {
+                        let _ = dismiss_from_keyboard();
+                    }
+                });
+            }
             std::ptr::null_mut()
         } else {
             event.as_ptr()
@@ -325,6 +354,7 @@ fn install_status(
             panel,
             controller,
             subscriber: RefCell::new(None),
+            display: RefCell::new(Display::default()),
             poll: RefCell::new(None),
             expiry: RefCell::new(None),
             _target: target,
@@ -348,7 +378,7 @@ fn work_completed(app: AppHandle, refresh_needed: bool) {
     let refresh_app = app.clone();
     let _ = app.run_on_main_thread(move || {
         let _ = with_status(|status| {
-            status.publish();
+            status.publish(UpdateKind::Status);
             if refresh_needed {
                 refresh(refresh_app, &status.controller);
             }
@@ -363,6 +393,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .invoke_handler(tauri::generate_handler![
             subscribe_status,
             dismiss_status,
+            fit_status,
             request_action,
             quit_menu_bar
         ])
@@ -379,10 +410,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-async fn on_main(
+async fn on_main<T: Send + 'static>(
     webview: &tauri::Webview,
-    action: impl FnOnce(AppHandle) -> Result<(), String> + Send + 'static,
-) -> Result<(), String> {
+    action: impl FnOnce(AppHandle) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
     if webview.label() != LABEL {
         return Err("invalid webview".into());
     }
@@ -399,13 +430,25 @@ async fn on_main(
 #[tauri::command]
 async fn subscribe_status(
     webview: tauri::Webview,
-    channel: Channel<PanelView>,
+    channel: Channel<PanelUpdate>,
 ) -> Result<(), String> {
     on_main(&webview, |_| {
         with_status(|status| {
             let view = status.controller.view();
             let fresh_for = view.fresh_for;
-            channel.send(view).map_err(|error| error.to_string())?;
+            let kind = if status
+                .panel
+                .window
+                .is_visible()
+                .map_err(|error| error.to_string())?
+            {
+                UpdateKind::Opened
+            } else {
+                UpdateKind::Status
+            };
+            channel
+                .send(status.display.borrow_mut().update(kind, view))
+                .map_err(|error| error.to_string())?;
             status.subscriber.replace(Some(channel));
             status.schedule_expiry(fresh_for);
             Ok(())
@@ -416,7 +459,39 @@ async fn subscribe_status(
 
 #[tauri::command]
 async fn dismiss_status(webview: tauri::Webview) -> Result<(), String> {
-    on_main(&webview, |_| dismiss_panel()).await
+    on_main(&webview, |_| dismiss_from_keyboard()).await
+}
+
+#[tauri::command]
+async fn fit_status(
+    webview: tauri::Webview,
+    revision: String,
+    measurement: u32,
+    content_height: f64,
+) -> Result<bool, String> {
+    on_main(&webview, move |_| {
+        with_status(|status| {
+            if !status
+                .panel
+                .window
+                .is_visible()
+                .map_err(|error| error.to_string())?
+                || !status.display.borrow_mut().accept_measurement(
+                    &revision,
+                    measurement,
+                    content_height,
+                )
+            {
+                return Ok(false);
+            }
+            status
+                .button()
+                .and_then(|button| status.panel.fit(&button, content_height))
+                .map_err(|error| error.to_string())?;
+            Ok(true)
+        })
+    })
+    .await
 }
 
 #[tauri::command]
@@ -427,7 +502,7 @@ async fn request_action(webview: tauri::Webview, action: Action) -> Result<(), S
                 .controller
                 .request_action(action)
                 .map_err(|error| error.to_string())?;
-            status.publish();
+            status.publish(UpdateKind::Status);
             let worker = async_runtime::spawn_blocking(move || job.run());
             async_runtime::spawn(async move {
                 if let Ok(refresh_needed) = worker.await {

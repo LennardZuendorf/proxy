@@ -38,7 +38,7 @@ body {
   display: flex;
   flex-direction: column;
   height: 100vh;
-  overflow: hidden;
+  overflow: auto;
   border-radius: 12px;
   overflow-wrap: anywhere;
 }
@@ -86,33 +86,32 @@ time {
   font-size: 12px;
   font-weight: 550;
   margin-left: auto;
-  border: 1px solid var(--line);
-  border-radius: 16px;
-  padding: 4px 8px;
-  max-width: 45%;
+  max-width: 46%;
+  flex: none;
+  gap: 5px;
 }
-.health:has(.service-running) {
-  border: 0;
-  background: none;
-  box-shadow: none;
-}
-.service-running {
+.health[data-tone="success"] {
   color: #8bdbab;
 }
-.service-running::before {
+.health[data-tone="warning"] {
+  color: var(--warn);
+}
+.health[data-tone="success"]::before {
   content: "";
-  display: inline-block;
+  flex: none;
   width: 6px;
   height: 6px;
-  margin-right: 5px;
   border-radius: 50%;
   background: currentColor;
-  vertical-align: 1px;
+}
+.health[data-tone="warning"]::before {
+  content: "!";
+  font-weight: 750;
 }
 main {
   flex: 1;
   overflow: auto;
-  min-height: 0;
+  min-height: 64px;
   scrollbar-width: thin;
 }
 .stack {
@@ -180,28 +179,34 @@ footer {
 }
 .footer-controls {
   display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
+  flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
 }
-.footer-group {
-  display: grid;
-  justify-items: start;
+.actions {
+  flex-wrap: wrap;
+  gap: 5px;
 }
-.footer-group:last-child {
-  justify-items: end;
+.quit {
+  margin-left: auto;
+}
+.quit-note {
+  display: block;
+  margin-top: 4px;
   text-align: right;
 }
-.actions {
-  justify-content: center;
-  gap: 5px;
-}
-.actions [data-slot="button"] {
+footer [data-slot="button"] {
   font-size: 13px;
-  height: 30px;
+  min-height: 32px;
+  height: auto;
   gap: 5px;
-  padding: 0 9px;
+  padding: 4px 9px;
   border-radius: 7px;
+  white-space: normal;
+}
+footer [aria-disabled="true"] {
+  cursor: default;
+  opacity: 0.65;
 }
 [data-variant="outline"] {
   border-color: var(--control-border);
@@ -216,9 +221,6 @@ footer {
 [data-variant="default"]:focus-visible {
   outline-color: black;
   outline-offset: -4px;
-}
-.footer-group small {
-  margin-top: 4px;
 }
 .feedback:not(:empty) {
   margin-top: 5px;

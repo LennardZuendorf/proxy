@@ -252,6 +252,8 @@ pub struct StatusView {
     pub freshness: Freshness,
     pub age_ms: Option<u64>,
     pub last_known: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_service: Option<ServiceState>,
     pub observed_at_ms: Option<u64>,
     pub last_failure: Option<Failure>,
     pub history_available: bool,
@@ -337,6 +339,7 @@ impl StatusState {
             freshness,
             age_ms,
             last_known: !self.current,
+            last_service: (!self.current).then_some(snapshot.service),
             observed_at_ms: Some(snapshot.observed_at_ms),
             last_failure: snapshot.last_failure,
             history_available: snapshot.recent_routes.is_some(),

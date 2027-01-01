@@ -217,6 +217,7 @@ fn status_age_boundaries_and_last_known() {
     assert_eq!(state.view(NOW - 1).age_ms, None);
     assert!(!state.view(NOW - 1).quota.unwrap().current);
     assert_eq!(state.view(NOW + 10_000).freshness, Freshness::Fresh);
+    assert_eq!(state.view(NOW + 10_000).last_service, None);
     assert!(state.view(NOW + 10_000).quota.unwrap().current);
     assert_eq!(state.view(NOW + 10_001).freshness, Freshness::Stale);
     assert!(!state.view(NOW + 10_001).quota.unwrap().current);
@@ -224,6 +225,7 @@ fn status_age_boundaries_and_last_known() {
     state.update(None);
     let view = state.view(NOW);
     assert_eq!(view.service, ServiceState::Unavailable);
+    assert_eq!(view.last_service, Some(ServiceState::Running));
     assert_eq!(view.observed_at_ms, Some(NOW));
     assert!(view.last_known);
     assert!(!view.quota.unwrap().current);
